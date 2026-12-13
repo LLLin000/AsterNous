@@ -53,30 +53,8 @@ func SeedDemoTranscript(store *ChatStore) {
 			"Adjust replicates below to recalculate deterministically without calling the LLM.",
 	})
 
-	demoSpec := []byte(`{
-		"id": "if-reagent-prep",
-		"title": "IF Reagent Dilution & Prep",
-		"groups": ["Ctrl", "Treat A", "Treat B", "Treat C"],
-		"inputs": [
-			{"id": "replicates", "label": "Replicates / Group", "value": 4, "unit": "", "min": 1, "max": 24, "step": 1},
-			{"id": "well_vol", "label": "Vol / Well", "value": 100, "unit": "uL", "min": 20, "max": 500, "step": 25},
-			{"id": "overage", "label": "Overage", "value": 20, "unit": "%", "min": 0, "max": 50, "step": 5}
-		],
-		"derived": [
-			{"id": "total_wells", "label": "Total Wells", "expr": "4 * replicates", "unit": ""},
-			{"id": "net_vol", "label": "Net Volume", "expr": "4 * replicates * well_vol", "unit": "mL"},
-			{"id": "prep_vol", "label": "Prep Volume", "expr": "4 * replicates * well_vol * (1 + overage)", "unit": "mL"},
-			{"id": "stock_vol", "label": "Primary Ab (1:200)", "expr": "(4 * replicates * well_vol * (1 + overage)) / 200", "unit": "uL"}
-		],
-		"constraints": [
-			{"id": "tube_cap", "label": "Fits 5 mL Tube", "expr": "prep_vol <= 5 mL"}
-		],
-		"nodes": [
-			{"id": "master_mix", "kind": "vessel", "role": "primary", "label": "Master Mix Tube", "bind": "prep_vol", "fill_frac": 0.45},
-			{"id": "ab_aliquot", "kind": "vessel", "role": "secondary", "label": "Antibody Stock", "bind": "stock_vol", "fill_frac": 0.25}
-		]
-	}`)
-	if sc, err := asterviz.ComposeInteractiveScene("if-reagent-prep", demoSpec); err == nil {
+	if sc := asterviz.NewDilutionGalleryScene(); sc != nil {
+		sc.Spec.WidgetSize = asterviz.SizeMedium
 		store.AttachInteractiveScene("demo-1", sc)
 	}
 

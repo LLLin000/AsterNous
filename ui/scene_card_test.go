@@ -25,7 +25,7 @@ func TestInteractiveSceneCardStepperAndInsert(t *testing.T) {
 	tt.Frame()
 
 	derivedFmt := func(id string) string {
-		sc := store.sceneCards["if-reagent-prep"].Scene
+		sc := store.sceneCards["gallery-ab-dilution"].Scene
 		for _, d := range sc.Derived {
 			if d.ID == id {
 				return d.Formatted
@@ -33,29 +33,34 @@ func TestInteractiveSceneCardStepperAndInsert(t *testing.T) {
 		}
 		return ""
 	}
-	if !tt.HasText("4") || !tt.HasText("16") {
-		t.Fatalf("expected initial stepper 4 and total wells 16, got %v", tt.Texts())
-	}
-	if derivedFmt("prep_vol") != "1.92 mL" || derivedFmt("stock_vol") != "9.6 uL" {
-		t.Fatalf("expected initial derived values 1.92 mL and 9.6 uL, got prep_vol=%q stock_vol=%q", derivedFmt("prep_vol"), derivedFmt("stock_vol"))
+	if !tt.HasText("1.92 mL") || !tt.HasText("9.6 μL") {
+		t.Fatalf("expected initial RatioBar dilution 1.92 mL and 9.6 μL, got %v", tt.Texts())
 	}
 
-	if err := tt.Click("Increase Replicates / Group"); err != nil {
-		t.Fatalf("click + replicates: %v", err)
+	if err := tt.Click("Size L"); err != nil {
+		t.Fatalf("click Size L: %v", err)
 	}
 	tt.Frame()
-	if !tt.HasText("5") || !tt.HasText("20") {
-		t.Fatalf("expected updated stepper 5 and total wells 20 after + click, got %v", tt.Texts())
+	if err := tt.Click("1:100"); err != nil {
+		t.Fatalf("click 1:100: %v", err)
 	}
-	if derivedFmt("prep_vol") != "2.4 mL" || derivedFmt("stock_vol") != "12 uL" {
-		t.Fatalf("expected deterministic recompute 2.4 mL and 12 uL after + click, got prep_vol=%q stock_vol=%q", derivedFmt("prep_vol"), derivedFmt("stock_vol"))
+	tt.Frame()
+	if !tt.HasText("19.20 μL") || !tt.HasText("1900.80 μL") {
+		t.Fatalf("expected deterministic 1:100 recompute 19.20 μL and 1900.80 μL, got %v", tt.Texts())
+	}
+	if err := tt.Click("Increase Target Volume"); err != nil {
+		t.Fatalf("click Increase Target Volume: %v", err)
+	}
+	tt.Frame()
+	if !tt.HasText("2.16 mL") || derivedFmt("stock_vol") != "21.6 uL" {
+		t.Fatalf("expected deterministic recompute 2.16 mL / 21.6 uL after + click, got stock=%q texts=%v", derivedFmt("stock_vol"), tt.Texts())
 	}
 
 	if err := tt.Click("Insert into AsterML"); err != nil {
 		t.Fatalf("click Insert into AsterML: %v", err)
 	}
 	tt.Frame()
-	if !strings.Contains(inserted, `expr: "4 * replicates * well_vol * (1 + overage)"`) {
+	if !strings.Contains(inserted, `expr: "target_vol / ratio_denom"`) {
 		t.Fatalf("expected lossless expr in compiled AsterML, got %q", inserted)
 	}
 }

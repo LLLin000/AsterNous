@@ -1,7 +1,7 @@
-github.com/LLLin000/AsterCore v0.0.0-20261213105836-ccdd0f81dbfa h1:OIKUGFZT9Y1MNAuyXTPM/1dbCDhyE0WZ6ahLhNAhdoM=
-github.com/LLLin000/AsterCore v0.0.0-20261213105836-ccdd0f81dbfa/go.mod h1:ebA+R24jpbyS2YIRi4ljTPSBmHqHLxnrG10gyE6lNCE=
-github.com/LLLin000/AsterCore/vizui v0.3.0 h1:IkJ8U0nIrlm/tO1IHb1QC/M5ed5cF9vcT2QGxKtIJuo=
-github.com/LLLin000/AsterCore/vizui v0.3.0/go.mod h1:LtnP5gyHAQfOdrWmPtvp2Z90ptBksmmkBQbHqJUpVJM=
+github.com/LLLin000/AsterCore v0.0.0-20261213114144-db3a0439e656 h1:OC1NR3bty6VrZIeAkWzgyMEoMTWOCy85+Hj11RZdguo=
+github.com/LLLin000/AsterCore v0.0.0-20261213114144-db3a0439e656/go.mod h1:ebA+R24jpbyS2YIRi4ljTPSBmHqHLxnrG10gyE6lNCE=
+github.com/LLLin000/AsterCore/vizui v0.4.0 h1:9OKKYFQZrGM45810ymUY2VWrTBJC0HpMNv/0S2YIV3c=
+github.com/LLLin000/AsterCore/vizui v0.4.0/go.mod h1:ZR99p7wx8U1LbZcBjW8Qh7vImSk2TDrBlVz97wJsWhY=
 github.com/LLLin000/AsterUI v0.0.0-20261213101500-1876b44685bb h1:9vxgJzF0TaSQJfdcWOENcC/vzwDJp2xgxzEaMsFWCEc=
 github.com/LLLin000/AsterUI v0.0.0-20261213101500-1876b44685bb/go.mod h1:/VGGJ8XUi13EJugPvIA3mpya3XQII9FpTKdAV9PWk04=
 github.com/airbrake/gobrake v3.6.1+incompatible/go.mod h1:wM4gu3Cn0W0K7GUuVWnlXZU11AGBXMILnrdOU8Kn00o=

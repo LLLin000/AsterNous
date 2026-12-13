@@ -11,11 +11,12 @@ import (
 
 // FloatingOptions configures the floating 3D AsterOrb + glass assistant popover.
 type FloatingOptions struct {
-	Open      *ui.Signal[bool]
-	DocLabel  string
-	Callbacks ChatCallbacks
-	OnSave    func(SettingsState)
-	StaticOrb bool
+	Open        *ui.Signal[bool]
+	DocLabel    string
+	Callbacks   ChatCallbacks
+	OnSave      func(SettingsState)
+	StaticOrb   bool
+	RightOffset float32 // Distance from right edge (defaults to 22; e.g., 58 when right rail is present)
 }
 
 // RenderFloatingAssistant renders a bottom-right floating 3D AsterOrb launcher.
@@ -28,6 +29,10 @@ func RenderFloatingAssistant(store *ChatStore, opts FloatingOptions) ui.Element 
 		open = ui.NewSignal(false)
 	}
 	inSettings := ui.NewSignal(false)
+	rightOffset := opts.RightOffset
+	if rightOffset <= 0 {
+		rightOffset = 22
+	}
 
 	orbState := func() agent.OrbState {
 		if store.Streaming.Get() {
@@ -46,7 +51,7 @@ func RenderFloatingAssistant(store *ChatStore, opts FloatingOptions) ui.Element 
 
 	return ui.Column().Style(
 		s.Position(s.Absolute),
-		s.Right(22),
+		s.Right(rightOffset),
 		s.Bottom(44),
 		s.Align(s.End),
 		s.Gap(float32(tok.Spacing12)),

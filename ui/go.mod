@@ -4,7 +4,7 @@ go 1.27.3
 
 require (
 	github.com/LLLin000/AsterNous v0.0.0
-	github.com/LLLin000/AsterUI v0.0.0-20261213053906-638065efa2ad
+	github.com/LLLin000/AsterUI v0.0.0-20261213073854-061bf900631b
 	github.com/egoist/mygo v1.0.0-beta.4
 )
 

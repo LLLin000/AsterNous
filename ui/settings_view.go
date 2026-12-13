@@ -31,8 +31,8 @@ func settingsSections() []sectionMeta {
 }
 
 // RenderSettings renders the 5-section DeepSeek-Harness-inspired settings UI.
-// When compact is true (mobile 402x874), it uses Obsidian-style 2-level
-// navigation (grouped list -> full-canvas detail with Back | Title | Save).
+// When compact is true (mobile 402x874 / floating drawer), it uses Obsidian-style
+// 2-level navigation (grouped list -> detail with Back | Title | Save).
 func RenderSettings(store *ChatStore, compact bool, onSave func(SettingsState)) ui.Element {
 	tok := components.Tokens()
 	if compact {
@@ -48,7 +48,7 @@ func renderDesktopSettings(tok tokens.Tokens, store *ChatStore, onSave func(Sett
 		s.Background(tok.Canvas),
 	).Children(func() {
 		ui.Column().Style(
-			s.Width(240),
+			s.Width(232),
 			s.Height(s.Fill),
 			s.Background(tok.SidebarBackground),
 			s.Padding(float32(tok.Spacing12)),
@@ -57,28 +57,57 @@ func renderDesktopSettings(tok tokens.Tokens, store *ChatStore, onSave func(Sett
 			for _, sec := range settingsSections() {
 				sc := sec
 				active := store.SettingsPage.Get() == sc.ID
-				variant := components.ButtonGhost
+				bg := s.Transparent
+				fg := tok.TextMuted
+				iconCol := tok.TextMuted
 				if active {
-					variant = components.ButtonSecondary
+					bg = tok.AccentSoftBg
+					fg = tok.Accent
+					iconCol = tok.Accent
 				}
-				components.ButtonWith(sc.Title, components.ButtonOptions{
-					Variant:     variant,
-					LeadingIcon: sc.Icon,
-				}).Style(s.Width(s.Fill), s.Justify(s.Start)).OnClick(func() {
-					store.SettingsPage.Set(sc.ID)
-				})
+				ui.ButtonBase().
+					Label(sc.Title).
+					Style(
+						s.Width(s.Fill),
+						s.Direction(s.Horizontal),
+						s.Align(s.Center),
+						s.Justify(s.Start),
+						s.Gap(float32(tok.Spacing8)),
+						s.Padding(float32(tok.Spacing8), float32(tok.Spacing12)),
+						s.Radius(float32(tok.ControlRadius)),
+						s.Background(bg),
+						s.Hover(s.Background(tok.GhostHover)),
+						s.Cursor(s.CursorPointer),
+					).
+					Children(func() {
+						components.IconBoxSized(sc.Icon, tok.IconSm, iconCol)
+						ui.Text(sc.Title).Style(
+							s.FontSize(float32(tok.TextData)),
+							s.FontWeight(s.Medium),
+							s.TextColor(fg),
+							s.SingleLine(true),
+						)
+					}).
+					OnClick(func() {
+						store.SettingsPage.Set(sc.ID)
+					})
 			}
 		})
 
 		ui.Box().Style(s.Width(1), s.Height(s.Fill), s.Background(tok.BorderSubtle))
 
-		ui.Column().Style(
+		ui.ScrollView().Style(
 			s.Grow(1),
 			s.Height(s.Fill),
-			s.Padding(float32(tok.Spacing24)),
-			s.Gap(float32(tok.Spacing16)),
 		).Children(func() {
-			renderSectionBody(tok, store, store.SettingsPage.Get(), onSave)
+			ui.Column().Style(
+				s.Width(s.Fill),
+				s.MaxWidth(640),
+				s.Padding(float32(tok.Spacing24)),
+				s.Gap(float32(tok.Spacing16)),
+			).Children(func() {
+				renderSectionBody(tok, store, store.SettingsPage.Get(), onSave)
+			})
 		})
 	})
 }
@@ -115,12 +144,14 @@ func renderMobileSettings(tok tokens.Tokens, store *ChatStore, onSave func(Setti
 						store.MobileInDetail.Set(false)
 					},
 				})
-				ui.Column().Style(
-					s.Grow(1),
-					s.Padding(float32(tok.Spacing16)),
-					s.Gap(float32(tok.Spacing16)),
-				).Children(func() {
-					renderSectionBody(tok, store, sec, onSave)
+				ui.ScrollView().Style(s.Grow(1)).Children(func() {
+					ui.Column().Style(
+						s.Width(s.Fill),
+						s.Padding(float32(tok.Spacing16)),
+						s.Gap(float32(tok.Spacing16)),
+					).Children(func() {
+						renderSectionBody(tok, store, sec, onSave)
+					})
 				})
 			})
 		}, func() {
@@ -186,7 +217,7 @@ func renderSectionBody(tok tokens.Tokens, store *ChatStore, sec SettingsSection,
 			agent.WriteOnlySecretField(tok, "Model API Key", apiConfigured, apiDraft, store.SetAPIKey, store.ClearAPIKey)
 		})
 
-		components.ButtonWith("Apply Model Settings", components.ButtonOptions{Variant: components.ButtonPrimary}).OnClick(func() {
+		rightAlignedAction(tok, "Apply Model Settings", func() {
 			next := store.Settings.Peek()
 			next.Dialect = asternous.ModelDialect(dialect.Peek())
 			next.BaseURL = baseURL.Peek()
@@ -238,7 +269,7 @@ func renderSectionBody(tok tokens.Tokens, store *ChatStore, sec SettingsSection,
 			})
 		})
 
-		components.ButtonWith("Save Loop Settings", components.ButtonOptions{Variant: components.ButtonPrimary}).OnClick(func() {
+		rightAlignedAction(tok, "Save Loop Settings", func() {
 			next := store.Settings.Peek()
 			next.TranscriptMode = agent.TranscriptViewMode(transcript.Peek())
 			next.CollapseTiming = agent.CollapseTiming(collapse.Peek())
@@ -273,7 +304,7 @@ func renderSectionBody(tok tokens.Tokens, store *ChatStore, sec SettingsSection,
 			components.Switch(lazyMCP, "Enable Lazy Remote MCP Extensions (off by default)")
 		})
 
-		components.ButtonWith("Save Knowledge Settings", components.ButtonOptions{Variant: components.ButtonPrimary}).OnClick(func() {
+		rightAlignedAction(tok, "Save Knowledge Settings", func() {
 			next := store.Settings.Peek()
 			next.SearchProvider = provider.Peek()
 			next.EnablePubMed = pubMed.Peek()
@@ -297,7 +328,7 @@ func renderSectionBody(tok tokens.Tokens, store *ChatStore, sec SettingsSection,
 			components.Switch(maskSec, "Redact secrets in traces and exports")
 		})
 
-		components.ButtonWith("Save Safety Settings", components.ButtonOptions{Variant: components.ButtonPrimary}).OnClick(func() {
+		rightAlignedAction(tok, "Save Safety Settings", func() {
 			next := store.Settings.Peek()
 			next.ModeLabShield = modeLab.Peek()
 			next.AlwaysAskEdit = alwaysAsk.Peek()
@@ -318,6 +349,17 @@ func renderSectionBody(tok tokens.Tokens, store *ChatStore, sec SettingsSection,
 			ui.Text(fmt.Sprintf("KV Prompt Cache Hit Rate: %.1f%%", tr.CacheHitRate*100)).Style(s.FontSize(float32(tok.TextBody)), s.TextColor(tok.Text))
 		})
 	}
+}
+
+func rightAlignedAction(tok tokens.Tokens, label string, onClick func()) {
+	ui.Row().Style(
+		s.Width(s.Fill),
+		s.Justify(s.End),
+	).Children(func() {
+		components.ButtonWith(label, components.ButtonOptions{
+			Variant: components.ButtonPrimary,
+		}).OnClick(onClick)
+	})
 }
 
 func settingsGroupCard(tok tokens.Tokens, title string, children func()) {

@@ -5,6 +5,7 @@ import (
 	"log"
 	"os"
 
+	"github.com/LLLin000/AsterUI/agent"
 	"github.com/LLLin000/AsterUI/components"
 	"github.com/egoist/mygo"
 	s "github.com/egoist/mygo/style"
@@ -60,11 +61,14 @@ func main() {
 						s.Padding(float32(tok.Spacing8), float32(tok.Spacing16)),
 						s.Background(tok.Surface),
 					).Children(func() {
-						ui.Text("AsterNous").Style(
-							s.FontSize(float32(tok.TextSection)),
-							s.FontWeight(s.Semibold),
-							s.TextColor(tok.Text),
-						)
+						ui.Row().Style(s.Align(s.Center), s.Gap(float32(tok.Spacing8))).Children(func() {
+							agent.AsterOrb(tok, agent.OrbOptions{Size: 26, State: agent.OrbOpen})
+							ui.Text("AsterNous").Style(
+								s.FontSize(float32(tok.TextSection)),
+								s.FontWeight(s.Semibold),
+								s.TextColor(tok.Text),
+							)
+						})
 						components.Segmented(store.ActiveTab, "Chat", "Settings")
 						components.Switch(store.MobilePreview, "402×874 Mobile")
 					})

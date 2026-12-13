@@ -10,58 +10,68 @@ import (
 	"github.com/egoist/mygo/ui"
 )
 
-// TestExportAsterNousScreenshots renders 5 PNGs when
-// ASTERNOUS_EXPORT_SHOTS=<dir> is set. Dark shots rely on
-// TesterOptions{Dark: true}: NewTesterWith sets the engine theme before
-// mounting, so components.Tokens() (ui.Current().Theme()) is dark.
 func TestExportAsterNousScreenshots(t *testing.T) {
 	outDir := os.Getenv("ASTERNOUS_EXPORT_SHOTS")
 	if outDir == "" {
 		t.Skip("ASTERNOUS_EXPORT_SHOTS not set")
 	}
 	if err := os.MkdirAll(outDir, 0o755); err != nil {
-		t.Fatal(err)
+		t.Fatalf("mkdir %s: %v", outDir, err)
 	}
-	shot := func(name string, w, h float32, dark bool, view func(*ChatStore)) {
-		store := NewChatStore()
-		SeedDemoTranscript(store)
-		tt := ui.NewTesterWith(func() { view(store) }, w, h, ui.TesterOptions{Dark: dark})
-		tt.Advance(300 * time.Millisecond)
-		img := tt.Image()
-		if img == nil || img.Bounds().Dx() == 0 {
-			t.Fatalf("%s: empty tester image", name)
-		}
-		path := filepath.Join(outDir, name)
-		f, err := os.Create(path)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := png.Encode(f, img); err != nil {
-			_ = f.Close()
-			t.Fatal(err)
-		}
-		if err := f.Close(); err != nil {
-			t.Fatal(err)
-		}
-		st, err := os.Stat(path)
-		if err != nil || st.Size() == 0 {
-			t.Fatalf("%s: not written (%v)", path, err)
-		}
-		rf, err := os.Open(path)
-		if err != nil {
-			t.Fatal(err)
-		}
-		cfg, err := png.DecodeConfig(rf)
-		_ = rf.Close()
-		if err != nil {
-			t.Fatalf("%s: invalid PNG: %v", path, err)
-		}
-		t.Logf("%s: %dx%d (%d bytes)", name, cfg.Width, cfg.Height, st.Size())
+
+	shots := []struct {
+		filename string
+		w, h     float32
+		dark     bool
+		settings bool
+		empty    bool
+		compact  bool
+	}{
+		{"asternous_v2_desktop_chat_light.png", 1180, 760, false, false, false, false},
+		{"asternous_v2_desktop_chat_dark.png", 1180, 760, true, false, false, false},
+		{"asternous_v2_welcome_light.png", 1180, 760, false, false, true, false},
+		{"asternous_v2_desktop_settings_light.png", 1180, 760, false, true, false, false},
+		{"asternous_v2_mobile_chat_402x874.png", 402, 874, false, false, false, true},
 	}
-	chat := func(store *ChatStore) { _ = RenderChat(store, ChatCallbacks{}) }
-	shot("asternous_desktop_chat_light.png", 1180, 760, false, chat)
-	shot("asternous_desktop_chat_dark.png", 1180, 760, true, chat)
-	shot("asternous_desktop_settings_light.png", 1180, 760, false, func(s *ChatStore) { _ = RenderSettings(s, false, nil) })
-	shot("asternous_mobile_chat_402x874.png", 402, 874, false, chat)
-	shot("asternous_mobile_settings_402x874.png", 402, 874, false, func(s *ChatStore) { _ = RenderSettings(s, true, nil) })
+
+	for _, sh := range shots {
+		sh := sh
+		t.Run(sh.filename, func(t *testing.T) {
+			store := NewChatStore()
+			if !sh.empty {
+				SeedDemoTranscript(store)
+			}
+			tt := ui.NewTesterWith(func() {
+				if sh.settings {
+					RenderSettings(store, sh.compact, nil)
+				} else {
+					RenderChat(store, ChatCallbacks{StaticOrb: true})
+				}
+			}, sh.w, sh.h, ui.TesterOptions{Dark: sh.dark})
+			tt.Advance(300 * time.Millisecond)
+
+			img := tt.Image()
+			if img == nil {
+				t.Fatalf("nil rendered image for %s", sh.filename)
+			}
+			dest := filepath.Join(outDir, sh.filename)
+			f, err := os.Create(dest)
+			if err != nil {
+				t.Fatalf("create %s: %v", dest, err)
+			}
+			if err := png.Encode(f, img); err != nil {
+				_ = f.Close()
+				t.Fatalf("encode %s: %v", dest, err)
+			}
+			if err := f.Close(); err != nil {
+				t.Fatalf("close %s: %v", dest, err)
+			}
+			info, err := os.Stat(dest)
+			if err != nil || info.Size() == 0 {
+				t.Fatalf("invalid screenshot %s: err=%v", dest, err)
+			}
+			b := img.Bounds()
+			t.Logf("%s: %dx%d (%d bytes)", sh.filename, b.Dx(), b.Dy(), info.Size())
+		})
+	}
 }

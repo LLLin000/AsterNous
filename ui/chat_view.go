@@ -15,18 +15,34 @@ type ChatCallbacks struct {
 	OnStop         func()
 	OnApprove      func(interruptID string, approved bool)
 	OnOpenCitation func(agent.CitationItem)
+	StaticOrb      bool
+}
+
+var defaultStarters = []agent.StarterPrompt{
+	{
+		Title:  "配液稀释计算",
+		Prompt: "Calculate working buffer prep for 4 groups × 4 replicates × 100 uL with 20% overage.",
+	},
+	{
+		Title:  "审查实验设计遗漏",
+		Prompt: "Critique the current AsterML protocol for missing controls, unit errors, or timing conflicts.",
+	},
+	{
+		Title:  "查文献 / 抗体说明书",
+		Prompt: "Search PubMed and vendor datasheets for recommended IF blocking and primary antibody dilution.",
+	},
 }
 
 // RenderChat renders the full Scientific Harness conversation canvas:
-// virtualized Turn list (UserBubble + AssistantTurn with Trajectory,
-// streaming Markdown, CitationBar, ApprovalCard) and Composer + UsageBar.
+// WelcomeHero when empty, ScrollView conversation feed (UserBubble +
+// AssistantTurn with 3D AsterOrb, vertical Trajectory, Markdown, Citations,
+// semantic ApprovalCard), and elevated floating Composer capsule.
 func RenderChat(store *ChatStore, cb ChatCallbacks) ui.Element {
 	tok := components.Tokens()
 	mdOpts := &markdown.Options{
 		Reveal: &markdown.Reveal{Unit: markdown.ByWord},
 	}
 
-	var list *ui.ListElement[*agent.TurnModel, string]
 	return ui.Column().Style(
 		s.Width(s.Fill),
 		s.Height(s.Fill),
@@ -39,81 +55,70 @@ func RenderChat(store *ChatStore, cb ChatCallbacks) ui.Element {
 			s.Align(s.Center),
 		).Children(func() {
 			ui.Show(func() bool { return len(store.Turns.Get()) == 0 }, func() {
-				ui.Column().Style(
-					s.Grow(1),
-					s.Align(s.Center),
-					s.Justify(s.Center),
-					s.Gap(float32(tok.Spacing8)),
-					s.Padding(float32(tok.Spacing24)),
-				).Children(func() {
-					ui.Text("AsterNous Scientific Harness").Style(
-						s.FontSize(float32(tok.TextSection)),
-						s.FontWeight(s.Semibold),
-						s.TextColor(tok.Text),
-					)
-					ui.Text("Ask about experimental design, protocols, dilutions, or literature.").Style(
-						s.FontSize(float32(tok.TextBody)),
-						s.TextColor(tok.TextMuted),
-					)
-				})
+				agent.WelcomeHero(tok, defaultStarters, cb.StaticOrb, cb.OnSend)
 			}, func() {
-				list = ui.List(store.Turns, func(t *agent.TurnModel) string { return t.ID }, func(t *agent.TurnModel, _ ui.ListRow) {
+				ui.ScrollView().Style(
+					s.Width(s.Fill),
+					s.Grow(1),
+					s.MinHeight(0),
+				).Children(func() {
 					ui.Column().Style(
 						s.Width(s.Fill),
 						s.Align(s.Center),
+						s.Padding(float32(tok.Spacing16), float32(tok.Spacing16), float32(tok.Spacing24), float32(tok.Spacing16)),
 					).Children(func() {
 						ui.Column().Style(
 							s.Width(s.Fill),
 							s.MaxWidth(760),
+							s.Gap(float32(tok.Spacing16)),
 						).Children(func() {
-							if t.Mine {
-								agent.UserBubble(tok, t.Text)
-								return
+							for _, turn := range store.Turns.Get() {
+								t := turn
+								if t.Mine {
+									agent.UserBubble(tok, t.Text)
+									continue
+								}
+								agent.AssistantTurn(tok, t, agent.TurnOptions{
+									TranscriptMode: store.Settings.Get().TranscriptMode,
+									Markdown:       mdOpts,
+									StaticOrb:      cb.StaticOrb,
+									OnOpenCitation: cb.OnOpenCitation,
+									OnApprove: func(sp agent.ApprovalSpec) {
+										if cb.OnApprove != nil {
+											cb.OnApprove(sp.InterruptID, true)
+										}
+										store.ClearApproval(sp.InterruptID)
+									},
+									OnDecline: func(sp agent.ApprovalSpec) {
+										if cb.OnApprove != nil {
+											cb.OnApprove(sp.InterruptID, false)
+										}
+										store.ClearApproval(sp.InterruptID)
+									},
+								})
 							}
-							agent.AssistantTurn(tok, t, agent.TurnOptions{
-								TranscriptMode: store.Settings.Get().TranscriptMode,
-								Markdown:       mdOpts,
-								OnOpenCitation: cb.OnOpenCitation,
-								OnApprove: func(sp agent.ApprovalSpec) {
-									if cb.OnApprove != nil {
-										cb.OnApprove(sp.InterruptID, true)
-									}
-									store.ClearApproval(sp.InterruptID)
-								},
-								OnDecline: func(sp agent.ApprovalSpec) {
-									if cb.OnApprove != nil {
-										cb.OnApprove(sp.InterruptID, false)
-									}
-									store.ClearApproval(sp.InterruptID)
-								},
-							})
 						})
 					})
-				}).RowStyle(s.Padding(float32(tok.Spacing8), float32(tok.Spacing16))).Style(
-					s.Width(s.Fill),
-					s.Grow(1),
-				)
-				_ = list
+				})
 			})
 		})
-
-		components.HairlineDivider()
 
 		ui.Column().Style(
 			s.Width(s.Fill),
 			s.Align(s.Center),
-			s.Padding(float32(tok.Spacing12), float32(tok.Spacing16)),
+			s.Padding(float32(tok.Spacing8), float32(tok.Spacing16), float32(tok.Spacing12), float32(tok.Spacing16)),
 		).Children(func() {
 			ui.Column().Style(s.Width(s.Fill), s.MaxWidth(760)).Children(func() {
 				agent.Composer(tok, agent.ComposerOptions{
-					Input:     store.Input,
-					Streaming: store.Streaming,
-					Effort:    store.Effort,
-					Usage:     store.Usage,
-					UsageMode: store.Settings.Get().UsageMode,
-					OnSend:    cb.OnSend,
-					OnSteer:   cb.OnSteer,
-					OnStop:    cb.OnStop,
+					Input:      store.Input,
+					Streaming:  store.Streaming,
+					Effort:     store.Effort,
+					Usage:      store.Usage,
+					UsageMode:  store.Settings.Get().UsageMode,
+					ModelLabel: store.Settings.Get().ModelID,
+					OnSend:     cb.OnSend,
+					OnSteer:    cb.OnSteer,
+					OnStop:     cb.OnStop,
 				})
 			})
 		})

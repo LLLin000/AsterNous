@@ -211,7 +211,18 @@ func (s *Session) PatchScene(sceneID, inputID string, value float64) (string, er
 	if err := s.persistScenes(); err != nil {
 		return out, err
 	}
-	s.publish(control.HarnessEvent{Kind: control.EventSceneUpdated, ToolName: "viz", SceneID: sceneID, SceneJSON: out})
+	var meta struct {
+		Revision uint64 `json:"revision"`
+	}
+	_ = json.Unmarshal([]byte(out), &meta)
+	s.publish(control.HarnessEvent{
+		Kind:          control.EventSceneUpdated,
+		SessionID:     s.Config.SessionID,
+		ToolName:      "viz",
+		SceneID:       sceneID,
+		SceneRevision: meta.Revision,
+		SceneJSON:     out,
+	})
 	return out, nil
 }
 
@@ -497,6 +508,8 @@ func (s *Session) Send(ctx context.Context, userText string, focusStep string) (
 
 func (s *Session) SendContent(ctx context.Context, userText string, attachments []Attachment, focusStep string) (*TurnResult, error) {
 	turnID := newTurnID()
+	s.Harness.SetActiveTurn(s.Config.SessionID, turnID)
+	defer s.Harness.SetActiveTurn(s.Config.SessionID, "")
 	res := &TurnResult{TurnID: turnID}
 
 	if _, err := s.Harness.Tree.Append(tx.SessionEntry{
@@ -652,6 +665,8 @@ func (s *Session) RespondApproval(ctx context.Context, interruptID string, appro
 	// resume pauses again on a further interrupt.
 	s.deletePending()
 	turnID := newTurnID()
+	s.Harness.SetActiveTurn(s.Config.SessionID, turnID)
+	defer s.Harness.SetActiveTurn(s.Config.SessionID, "")
 	res := &TurnResult{TurnID: turnID}
 	start := time.Now()
 

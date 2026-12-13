@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/LLLin000/AsterCore/asterviz"
+	"github.com/LLLin000/AsterCore/vizui"
 	"github.com/LLLin000/AsterUI/agent"
 	"github.com/LLLin000/AsterUI/components"
 	"github.com/egoist/mygo/ui"
@@ -90,12 +91,13 @@ type TraceSnapshot struct {
 // ChatStore is the headless Signal-backed ViewModel connecting
 // control.EventBus and asternous.Session to asterui/agent views.
 type ChatStore struct {
-	mu      sync.Mutex
-	turns   map[string]*agent.TurnModel
-	turnOrd []string
-	nextSeq int
-	apiKey  string
-	exaKey  string
+	mu         sync.Mutex
+	turns      map[string]*agent.TurnModel
+	turnOrd    []string
+	sceneCards map[string]*vizui.SceneCardState
+	nextSeq    int
+	apiKey     string
+	exaKey     string
 
 	Turns            *ui.Signal[[]*agent.TurnModel]
 	Input            *ui.Signal[string]
@@ -120,8 +122,9 @@ type ChatStore struct {
 	OnInsertAsterML  func(string)
 	OnTestConnection func(SettingsState)
 	// OnPatchScene fires when a scene-card stepper patches an input locally;
-	// LiveController wires it to Session.PatchScene (persist + broadcast).
-	OnPatchScene func(sceneID, inputID string, value float64)
+	// LiveController wires it to Session.PatchScene (persist + broadcast)
+	// and returns the updated authoritative snapshot JSON (or error).
+	OnPatchScene func(sceneID, inputID string, value float64) (string, error)
 }
 
 // NewChatStore creates a reactive ChatStore ready for headless tests or MyGo rendering.
@@ -129,6 +132,7 @@ func NewChatStore() *ChatStore {
 	def := DefaultSettings()
 	return &ChatStore{
 		turns:           make(map[string]*agent.TurnModel),
+		sceneCards:      make(map[string]*vizui.SceneCardState),
 		Turns:           ui.NewSignalFunc[[]*agent.TurnModel](nil, nil),
 		Input:           ui.NewSignal(""),
 		Streaming:       ui.NewSignal(false),
@@ -478,6 +482,7 @@ func (s *ChatStore) NewSession(title, docID string) string {
 	s.ActiveSessionID.Set(id)
 	s.turns = make(map[string]*agent.TurnModel)
 	s.turnOrd = nil
+	s.sceneCards = make(map[string]*vizui.SceneCardState)
 	s.syncTurnsLocked()
 	return id
 }
@@ -491,9 +496,18 @@ func (s *ChatStore) SwitchSession(id string) {
 }
 
 // applySceneUpdatedLocked projects EventSceneUpdated onto the target turn.
-// Caller holds s.mu. VizTool events carry no TurnID: target latest assistant.
+// Caller holds s.mu. Reuses any existing SceneCardState by SceneID via
+// ApplyAuthoritativeSnapshot and mounts via TurnModel.UpsertPart so
+// multi-scene turns never overwrite earlier scenes.
 func (s *ChatStore) applySceneUpdatedLocked(ev control.HarnessEvent) {
 	if ev.SceneJSON == "" {
+		return
+	}
+	if s.sceneCards == nil {
+		s.sceneCards = make(map[string]*vizui.SceneCardState)
+	}
+	if existing := s.sceneCards[ev.SceneID]; existing != nil {
+		_ = existing.ApplyAuthoritativeSnapshot(ev.SceneJSON)
 		return
 	}
 	sc, err := asterviz.ComposeInteractiveScene(ev.SceneID, []byte(ev.SceneJSON))
@@ -517,9 +531,15 @@ func (s *ChatStore) applySceneUpdatedLocked(ev control.HarnessEvent) {
 	}
 	cardState := NewSceneCardState(sc)
 	cardState.OnPatch = s.OnPatchScene
-	tm.EmbedView = func() {
-		RenderInteractiveSceneCard(components.Tokens(), cardState, s.OnInsertAsterML)
-	}
+	s.sceneCards[ev.SceneID] = cardState
+	tm.UpsertPart(agent.TurnPart{
+		ID:   "scene:" + ev.SceneID,
+		Kind: agent.PartScene,
+		Size: string(sc.Spec.WidgetSize),
+		Render: func() {
+			RenderInteractiveSceneCard(components.Tokens(), cardState, s.OnInsertAsterML)
+		},
+	})
 }
 
 // ClearTurns drops all turns (used on session switch; restored scenes arrive
@@ -529,25 +549,35 @@ func (s *ChatStore) ClearTurns() {
 	defer s.mu.Unlock()
 	s.turns = make(map[string]*agent.TurnModel)
 	s.turnOrd = nil
+	s.sceneCards = make(map[string]*vizui.SceneCardState)
 	s.syncTurnsLocked()
 }
 
-// AttachInteractiveScene mounts an AsterCore/asterviz.InteractiveScene card on turnID's EmbedView.
+// AttachInteractiveScene mounts an AsterCore/asterviz.InteractiveScene card on turnID via UpsertPart.
 func (s *ChatStore) AttachInteractiveScene(turnID string, sc *asterviz.InteractiveScene) {
 	if sc == nil {
 		return
 	}
 	s.mu.Lock()
 	tm := s.turns[turnID]
+	if s.sceneCards == nil {
+		s.sceneCards = make(map[string]*vizui.SceneCardState)
+	}
+	cardState := NewSceneCardState(sc)
+	cardState.OnPatch = s.OnPatchScene
+	s.sceneCards[sc.SceneID] = cardState
 	s.mu.Unlock()
 	if tm == nil {
 		return
 	}
-	cardState := NewSceneCardState(sc)
-	cardState.OnPatch = s.OnPatchScene
-	tm.EmbedView = func() {
-		RenderInteractiveSceneCard(components.Tokens(), cardState, s.OnInsertAsterML)
-	}
+	tm.UpsertPart(agent.TurnPart{
+		ID:   "scene:" + sc.SceneID,
+		Kind: agent.PartScene,
+		Size: string(sc.Spec.WidgetSize),
+		Render: func() {
+			RenderInteractiveSceneCard(components.Tokens(), cardState, s.OnInsertAsterML)
+		},
+	})
 }
 
 // AttachInteractiveSceneWithPatch is AttachInteractiveScene with the store's

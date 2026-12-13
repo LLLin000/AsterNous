@@ -113,7 +113,7 @@ func TestLiveOpenRouterRC1ClosedLoop(t *testing.T) {
 	// Live scene card must be attached via EventSceneUpdated.
 	hasEmbed := false
 	for _, tm := range store.Turns.Peek() {
-		if !tm.Mine && tm.EmbedView != nil {
+		if !tm.Mine && (len(tm.Parts.Peek()) > 0 || tm.EmbedView != nil) {
 			hasEmbed = true
 		}
 	}
@@ -121,7 +121,7 @@ func TestLiveOpenRouterRC1ClosedLoop(t *testing.T) {
 		for i, tm := range store.Turns.Peek() {
 			t.Logf("turn[%d] mine=%v status=%v err=%q text=%q acts=%+v", i, tm.Mine, tm.Status.Peek(), tm.Error.Peek(), tm.Text.Peek(), tm.Activities.Peek())
 		}
-		t.Fatalf("no assistant turn got EmbedView after viz compose")
+		t.Fatalf("no assistant turn got scene part or EmbedView after viz compose")
 	}
 
 	sess := ctrl.session()

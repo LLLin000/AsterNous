@@ -49,10 +49,32 @@ func init() {
 }
 
 type toolTelemetry struct {
-	Bus    *control.EventBus
-	Doom   *control.DoomLoopGuard
-	Budget *control.BudgetGuard
-	Trace  *tx.TraceLogger
+	Bus       *control.EventBus
+	Doom      *control.DoomLoopGuard
+	Budget    *control.BudgetGuard
+	Trace     *tx.TraceLogger
+	mu        sync.Mutex
+	sessionID string
+	turnID    string
+}
+
+func (tt *toolTelemetry) SetActiveTurn(sessionID, turnID string) {
+	if tt == nil {
+		return
+	}
+	tt.mu.Lock()
+	tt.sessionID = sessionID
+	tt.turnID = turnID
+	tt.mu.Unlock()
+}
+
+func (tt *toolTelemetry) activeTurn() (string, string) {
+	if tt == nil {
+		return "", ""
+	}
+	tt.mu.Lock()
+	defer tt.mu.Unlock()
+	return tt.sessionID, tt.turnID
 }
 
 // codedErr is a structured diagnostic: [CODE] message | hint: ...
@@ -380,6 +402,7 @@ func (t *VizTool) Info(context.Context) (*schema.ToolInfo, error) {
 				SubParams: map[string]*schema.ParameterInfo{
 					"id":     {Type: schema.String, Desc: "Scene spec id"},
 					"title":  {Type: schema.String, Desc: "Scene title"},
+					"size":   {Type: schema.String, Enum: []string{"inline", "small", "medium", "large"}, Desc: "Widget size class: inline | small | medium | large"},
 					"groups": {Type: schema.Array, Desc: "Group names", ElemInfo: &schema.ParameterInfo{Type: schema.String}},
 					"inputs": {Type: schema.Array, Desc: "Inputs: [{id,label,value:number,unit,min:number,max:number,step:number}]", ElemInfo: &schema.ParameterInfo{Type: schema.Object, SubParams: map[string]*schema.ParameterInfo{
 						"id": {Type: schema.String}, "label": {Type: schema.String}, "value": {Type: schema.Number, Desc: "Initial numeric value"}, "unit": {Type: schema.String, Desc: "Unit e.g. uL, mL (empty for dimensionless counts)"}, "min": {Type: schema.Number}, "max": {Type: schema.Number}, "step": {Type: schema.Number},
@@ -429,7 +452,20 @@ func vizSpecSchema() map[string]any {
 
 func (t *VizTool) publishScene(sceneID, out string) {
 	if t.Telemetry != nil && t.Telemetry.Bus != nil && out != "" {
-		t.Telemetry.Bus.Publish(control.HarnessEvent{Kind: control.EventSceneUpdated, ToolName: "viz", SceneID: sceneID, SceneJSON: out})
+		sid, tid := t.Telemetry.activeTurn()
+		var meta struct {
+			Revision uint64 `json:"revision"`
+		}
+		_ = json.Unmarshal([]byte(out), &meta)
+		t.Telemetry.Bus.Publish(control.HarnessEvent{
+			Kind:          control.EventSceneUpdated,
+			SessionID:     sid,
+			TurnID:        tid,
+			ToolName:      "viz",
+			SceneID:       sceneID,
+			SceneRevision: meta.Revision,
+			SceneJSON:     out,
+		})
 	}
 }
 

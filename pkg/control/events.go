@@ -37,9 +37,11 @@ type HarnessEvent struct {
 	InterruptID string // ApprovalRequired: checkpoint/interrupt to resume
 	DiffPreview string // ApprovalRequired: pending diff preview
 	Error       string // EventError / actionable tool error text
-	Timestamp   string // RFC3339Nano; filled by Publish when empty
-	SceneID     string // SceneUpdated: scene identifier
-	SceneJSON   string // SceneUpdated: recomposable evaluated scene snapshot JSON
+	Timestamp     string // RFC3339Nano; filled by Publish when empty
+	SessionID     string // Session identifier for explicit scene/turn attribution
+	SceneID       string // SceneUpdated: scene identifier
+	SceneRevision uint64 // SceneUpdated: monotonic authoritative scene revision
+	SceneJSON     string // SceneUpdated: recomposable evaluated scene snapshot JSON
 }
 
 // EventBus is a thread-safe fan-out bus. Publish never blocks: a slow

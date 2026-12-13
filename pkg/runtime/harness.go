@@ -36,19 +36,27 @@ type HarnessConfig struct {
 }
 
 type ScientificHarness struct {
-	Agent    *adk.ChatModelAgent
-	Runner   *adk.Runner
-	Store    *tx.DiskCheckPointStore
-	Viz      *VizTool
-	Skills   *skills.Registry
-	MCP      *mcp.Registry
-	Bus      *control.EventBus
-	Steering *control.SteeringQueue
-	Doom     *control.DoomLoopGuard
-	Budget   *control.BudgetGuard
-	Tree     *tx.SessionTree
-	Trace    *tx.TraceLogger
-	Comp     *compaction.Compactor
+	Agent     *adk.ChatModelAgent
+	Runner    *adk.Runner
+	Store     *tx.DiskCheckPointStore
+	Viz       *VizTool
+	Skills    *skills.Registry
+	MCP       *mcp.Registry
+	Bus       *control.EventBus
+	Steering  *control.SteeringQueue
+	Doom      *control.DoomLoopGuard
+	Budget    *control.BudgetGuard
+	Tree      *tx.SessionTree
+	Trace     *tx.TraceLogger
+	Comp      *compaction.Compactor
+	telemetry *toolTelemetry
+}
+
+// SetActiveTurn updates the active SessionID and TurnID for tool event attribution.
+func (h *ScientificHarness) SetActiveTurn(sessionID, turnID string) {
+	if h != nil && h.telemetry != nil {
+		h.telemetry.SetActiveTurn(sessionID, turnID)
+	}
 }
 
 func NewScientificHarness(ctx context.Context, cfg HarnessConfig) (*ScientificHarness, error) {
@@ -134,8 +142,9 @@ func NewScientificHarness(ctx context.Context, cfg HarnessConfig) (*ScientificHa
 		Doom:     doom,
 		Budget:   budget,
 		Tree:     tree,
-		Trace:    trace,
-		Comp:     compaction.NewCompactor(compaction.Config{}),
+		Trace:     trace,
+		Comp:      compaction.NewCompactor(compaction.Config{}),
+		telemetry: tt,
 	}, nil
 }
 

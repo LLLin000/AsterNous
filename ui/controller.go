@@ -57,8 +57,8 @@ func NewLiveController(store *ChatStore, cfg ControllerConfig) *LiveController {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	ctrl := &LiveController{store: store, cfg: cfg, ctx: ctx, cancel: cancel}
-	store.OnPatchScene = func(sceneID, inputID string, value float64) {
-		_, _ = ctrl.PatchScene(sceneID, inputID, value)
+	store.OnPatchScene = func(sceneID, inputID string, value float64) (string, error) {
+		return ctrl.PatchScene(sceneID, inputID, value)
 	}
 	store.OnTestConnection = func(st SettingsState) {
 		go func() {

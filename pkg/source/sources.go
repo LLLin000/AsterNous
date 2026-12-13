@@ -4,9 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"encoding/xml"
+	"errors"
 	"fmt"
 	"html"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
@@ -30,11 +32,98 @@ func cleanTitle(s string) string {
 	return stripXMLTags(html.UnescapeString(s))
 }
 
+func isTimeoutErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	var ne net.Error
+	return errors.As(err, &ne) && ne.Timeout()
+}
+
+func formatBackendWarning(name string, err error) string {
+	if isTimeoutErr(err) {
+		return fmt.Sprintf("%s timed out: %v", name, err)
+	}
+	return fmt.Sprintf("%s failed: %v", name, err)
+}
+
 func (r *Router) handleLitSearch(ctx context.Context, rawURI string, o ReadOptions) (*SourceRecord, error) {
 	q, err := resolveQuery(rawURI, o)
 	if err != nil {
 		return nil, err
 	}
+
+	type litBackend struct {
+		name string
+		fn   func(context.Context, string) ([]LitHit, error)
+	}
+	backends := []litBackend{
+		{name: "europepmc", fn: r.searchEuropePMC},
+		{name: "openalex", fn: r.searchOpenAlex},
+		{name: "crossref", fn: r.searchCrossref},
+	}
+	if provider := r.searchProvider(); provider != nil {
+		backends = append(backends, litBackend{
+			name: "search_provider",
+			fn: func(ctx context.Context, query string) ([]LitHit, error) {
+				return r.searchProviderLit(ctx, provider, query)
+			},
+		})
+	}
+
+	var (
+		hits        []LitHit
+		usedBackend string
+		warnings    []string
+	)
+	for _, b := range backends {
+		if ctx.Err() != nil {
+			warnings = append(warnings, formatBackendWarning(b.name, ctx.Err()))
+			break
+		}
+		res, bErr := b.fn(ctx, q)
+		if bErr == nil {
+			hits = res
+			usedBackend = b.name
+			break
+		}
+		warnings = append(warnings, formatBackendWarning(b.name, bErr))
+	}
+	if usedBackend == "" {
+		return nil, fmt.Errorf("literature search failed across all backends: %s", strings.Join(warnings, "; "))
+	}
+
+	var summary strings.Builder
+	for i, h := range hits {
+		fmt.Fprintf(&summary, "%d. %s (%d) [%s] -> %s\n", i+1, h.Title, h.Year, h.Source, h.URI)
+	}
+	rawJSON, _ := json.MarshalIndent(hits, "", "  ")
+	extra := map[string]any{
+		"query":   q,
+		"count":   len(hits),
+		"hits":    hits,
+		"backend": usedBackend,
+	}
+	if len(warnings) > 0 {
+		extra["warnings"] = warnings
+	}
+	rec := &SourceRecord{
+		URI:       rawURI,
+		Kind:      "search_results",
+		Trust:     TrustUntrustedExternal,
+		FetchedAt: nowUTC(),
+		Title:     "Literature Search: " + q,
+		Metadata:  Metadata{Extra: extra},
+		FullText:  string(rawJSON),
+		Excerpt:   summary.String(),
+	}
+	return r.finish(rec, o)
+}
+
+func (r *Router) searchEuropePMC(ctx context.Context, q string) ([]LitHit, error) {
 	base := baseOr(r.Config.EuropePMCBase, defaultEuropePMCBase)
 	epmcURL := base + "/search?query=" + url.QueryEscape(q) + "&format=json&pageSize=5&resultType=core"
 	body, _, status, err := r.getBytes(ctx, epmcURL, "application/json")
@@ -64,8 +153,7 @@ func (r *Router) handleLitSearch(ctx context.Context, rawURI string, o ReadOptio
 		return nil, err
 	}
 	hits := make([]LitHit, 0, len(parsed.ResultList.Result))
-	var summary strings.Builder
-	for i, item := range parsed.ResultList.Result {
+	for _, item := range parsed.ResultList.Result {
 		yr := 0
 		fmt.Sscanf(item.PubYear, "%d", &yr)
 		isPre := strings.EqualFold(item.Source, "PPR") || strings.Contains(strings.ToLower(item.PubType), "preprint")
@@ -78,7 +166,7 @@ func (r *Router) handleLitSearch(ctx context.Context, rawURI string, o ReadOptio
 		case item.PMID != "":
 			uri = "pmid://" + item.PMID
 		}
-		h := LitHit{
+		hits = append(hits, LitHit{
 			Title:        cleanTitle(item.Title),
 			DOI:          item.DOI,
 			PMID:         item.PMID,
@@ -89,26 +177,143 @@ func (r *Router) handleLitSearch(ctx context.Context, rawURI string, o ReadOptio
 			PeerReviewed: !isPre,
 			HasFullXML:   item.PMCID != "" && item.InEPMC == "Y",
 			URI:          uri,
+		})
+	}
+	return hits, nil
+}
+
+func (r *Router) searchOpenAlex(ctx context.Context, q string) ([]LitHit, error) {
+	base := baseOr(r.Config.OpenAlexBase, defaultOpenAlexBase)
+	oaURL := base + "?search=" + url.QueryEscape(q) + "&per-page=5&mailto=" + url.QueryEscape(r.email())
+	body, _, status, err := r.getBytes(ctx, oaURL, "application/json")
+	if err != nil {
+		return nil, err
+	}
+	if status != http.StatusOK {
+		return nil, fmt.Errorf("openalex search http %d", status)
+	}
+	var parsed struct {
+		Results []struct {
+			ID              string `json:"id"`
+			DOI             string `json:"doi"`
+			Title           string `json:"title"`
+			PublicationYear int    `json:"publication_year"`
+			Type            string `json:"type"`
+		} `json:"results"`
+	}
+	if err := json.Unmarshal(body, &parsed); err != nil {
+		return nil, err
+	}
+	hits := make([]LitHit, 0, len(parsed.Results))
+	for _, item := range parsed.Results {
+		doi := strings.TrimPrefix(item.DOI, "https://doi.org/")
+		doi = strings.TrimPrefix(doi, "http://doi.org/")
+		uri := ""
+		if doi != "" {
+			uri = "doi://" + doi
+		} else if item.ID != "" {
+			uri = item.ID
 		}
-		hits = append(hits, h)
-		fmt.Fprintf(&summary, "%d. %s (%d) [%s] -> %s\n", i+1, h.Title, h.Year, h.Source, h.URI)
+		isPre := strings.EqualFold(item.Type, "preprint") || strings.EqualFold(item.Type, "posted-content")
+		hits = append(hits, LitHit{
+			Title:        cleanTitle(item.Title),
+			DOI:          doi,
+			Year:         item.PublicationYear,
+			Source:       "OPENALEX",
+			IsPreprint:   isPre,
+			PeerReviewed: !isPre,
+			URI:          uri,
+		})
 	}
-	rawJSON, _ := json.MarshalIndent(hits, "", "  ")
-	rec := &SourceRecord{
-		URI:       rawURI,
-		Kind:      "search_results",
-		Trust:     TrustUntrustedExternal,
-		FetchedAt: nowUTC(),
-		Title:     "Literature Search: " + q,
-		Metadata: Metadata{Extra: map[string]any{
-			"query": q,
-			"count": len(hits),
-			"hits":  hits,
-		}},
-		FullText: string(rawJSON),
-		Excerpt:  summary.String(),
+	return hits, nil
+}
+
+func (r *Router) searchCrossref(ctx context.Context, q string) ([]LitHit, error) {
+	base := baseOr(r.Config.CrossrefBase, defaultCrossrefBase)
+	crURL := base + "?query=" + url.QueryEscape(q) + "&rows=5&mailto=" + url.QueryEscape(r.email())
+	body, _, status, err := r.getBytes(ctx, crURL, "application/json")
+	if err != nil {
+		return nil, err
 	}
-	return r.finish(rec, o)
+	if status != http.StatusOK {
+		return nil, fmt.Errorf("crossref search http %d", status)
+	}
+	var parsed struct {
+		Message struct {
+			Items []struct {
+				DOI       string   `json:"DOI"`
+				Title     []string `json:"title"`
+				Type      string   `json:"type"`
+				Published struct {
+					DateParts [][]int `json:"date-parts"`
+				} `json:"published"`
+				Issued struct {
+					DateParts [][]int `json:"date-parts"`
+				} `json:"issued"`
+			} `json:"items"`
+		} `json:"message"`
+	}
+	if err := json.Unmarshal(body, &parsed); err != nil {
+		return nil, err
+	}
+	hits := make([]LitHit, 0, len(parsed.Message.Items))
+	for _, item := range parsed.Message.Items {
+		title := ""
+		if len(item.Title) > 0 {
+			title = item.Title[0]
+		}
+		yr := 0
+		if len(item.Published.DateParts) > 0 && len(item.Published.DateParts[0]) > 0 {
+			yr = item.Published.DateParts[0][0]
+		} else if len(item.Issued.DateParts) > 0 && len(item.Issued.DateParts[0]) > 0 {
+			yr = item.Issued.DateParts[0][0]
+		}
+		isPre := strings.EqualFold(item.Type, "posted-content")
+		uri := ""
+		if item.DOI != "" {
+			uri = "doi://" + item.DOI
+		}
+		hits = append(hits, LitHit{
+			Title:        cleanTitle(title),
+			DOI:          item.DOI,
+			Year:         yr,
+			Source:       "CROSSREF",
+			IsPreprint:   isPre,
+			PeerReviewed: !isPre,
+			URI:          uri,
+		})
+	}
+	return hits, nil
+}
+
+func (r *Router) searchProviderLit(ctx context.Context, provider SearchProvider, q string) ([]LitHit, error) {
+	shits, err := provider.Search(ctx, q, 5)
+	if err != nil {
+		return nil, err
+	}
+	hits := make([]LitHit, 0, len(shits))
+	for _, sh := range shits {
+		yr := 0
+		if len(sh.PublishedDate) >= 4 {
+			fmt.Sscanf(sh.PublishedDate[:4], "%d", &yr)
+		}
+		doi := ""
+		uri := sh.URL
+		if idx := strings.Index(sh.URL, "doi.org/"); idx >= 0 {
+			doi = strings.TrimSpace(sh.URL[idx+len("doi.org/"):])
+			if doi != "" {
+				uri = "doi://" + doi
+			}
+		}
+		hits = append(hits, LitHit{
+			Title:  cleanTitle(sh.Title),
+			DOI:    doi,
+			Year:   yr,
+			Source: "EXA",
+			URI:    uri,
+		})
+	}
+	return hits, nil
 }
 
 // --- PubMed pmid:// ---------------------------------------------------------

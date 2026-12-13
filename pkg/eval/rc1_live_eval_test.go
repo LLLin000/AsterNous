@@ -256,7 +256,7 @@ type parsedScene struct {
 
 func TestRC1LiveScientificGeneration(t *testing.T) {
 	apiKey, baseURL, modelID, dialect, exaKey := resolveLiveConfig(t)
-	ctx, cancel := context.WithTimeout(context.Background(), 270*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 900*time.Second)
 	defer cancel()
 
 	export := rc1EvalExport{
@@ -268,6 +268,8 @@ func TestRC1LiveScientificGeneration(t *testing.T) {
 
 	// Task 1: Multilayer Material Structure + Live Parameter Binding
 	t.Run("Task1_MultilayerScaffold", func(t *testing.T) {
+		taskCtx, taskCancel := context.WithTimeout(ctx, 210*time.Second)
+		defer taskCancel()
 		sess, _ := openLiveEvalSession(t, "task1-multilayer", "Multilayer osteochondral scaffold design", apiKey, baseURL, modelID, dialect, exaKey)
 		defer sess.Close()
 
@@ -285,7 +287,7 @@ func TestRC1LiveScientificGeneration(t *testing.T) {
 			"and enforce a constraint that the total functional layer thickness stays <= 500 um. " +
 			"Report the initial total functional layer thickness."
 
-		resp, err := runLiveTurnWithTelemetry(ctx, sess, prompt, &tel)
+		resp, err := runLiveTurnWithTelemetry(taskCtx, sess, prompt, &tel)
 		if err != nil {
 			t.Fatalf("Task 1 Send failed: %v", err)
 		}
@@ -373,6 +375,8 @@ func TestRC1LiveScientificGeneration(t *testing.T) {
 
 	// Task 2: Sample & Assay Planning Change
 	t.Run("Task2_AssayPlanningChange", func(t *testing.T) {
+		taskCtx, taskCancel := context.WithTimeout(ctx, 210*time.Second)
+		defer taskCancel()
 		sess, _ := openLiveEvalSession(t, "task2-assay", "IF staining assay planning", apiKey, baseURL, modelID, dialect, exaKey)
 		defer sess.Close()
 
@@ -386,14 +390,14 @@ func TestRC1LiveScientificGeneration(t *testing.T) {
 
 		p1 := "Plan an immunofluorescence (IF) staining assay with 4 experimental groups, 3 replicates per group, " +
 			"100 uL staining solution per well, and a 15% overage. Calculate the total working volume and plate allocation."
-		if _, err := runLiveTurnWithTelemetry(ctx, sess, p1, &tel); err != nil {
+		if _, err := runLiveTurnWithTelemetry(taskCtx, sess, p1, &tel); err != nil {
 			t.Fatalf("Task 2 Turn 1 failed: %v", err)
 		}
 
 		p2 := "Change the plan from 3 replicates per group to 5 replicates per group (keeping 4 groups, 100 uL/well, and 15% overage). " +
 			"Check whether the updated sample count fits in a single 96-well plate and whether the updated total working volume " +
 			"fits within a 5 mL tube limit, and commit the updated plan and decisions to ledger://current."
-		resp2, err := runLiveTurnWithTelemetry(ctx, sess, p2, &tel)
+		resp2, err := runLiveTurnWithTelemetry(taskCtx, sess, p2, &tel)
 		if err != nil {
 			t.Fatalf("Task 2 Turn 2 failed: %v", err)
 		}
@@ -438,6 +442,8 @@ func TestRC1LiveScientificGeneration(t *testing.T) {
 
 	// Task 3: Literature / Datasheet Lookup & Evidence Citation
 	t.Run("Task3_LiteratureEvidence", func(t *testing.T) {
+		taskCtx, taskCancel := context.WithTimeout(ctx, 210*time.Second)
+		defer taskCancel()
 		sess, _ := openLiveEvalSession(t, "task3-lit", "CD31 IF antibody & blocking lookup", apiKey, baseURL, modelID, dialect, exaKey)
 		defer sess.Close()
 
@@ -454,7 +460,7 @@ func TestRC1LiveScientificGeneration(t *testing.T) {
 			"record the retrieved evidence as EvidenceRef entries in ledger://current, and record any unresolved protocol parameters " +
 			"(such as exact antibody dilution or host species compatibility) as OpenQuestion entries in ledger://current."
 
-		resp, err := runLiveTurnWithTelemetry(ctx, sess, prompt, &tel)
+		resp, err := runLiveTurnWithTelemetry(taskCtx, sess, prompt, &tel)
 		if err != nil {
 			t.Fatalf("Task 3 Send failed: %v", err)
 		}
@@ -505,6 +511,8 @@ func TestRC1LiveScientificGeneration(t *testing.T) {
 
 	// Task 4: User Real-Data-Driven Standard Curve
 	t.Run("Task4_StandardCurve", func(t *testing.T) {
+		taskCtx, taskCancel := context.WithTimeout(ctx, 210*time.Second)
+		defer taskCancel()
 		sess, _ := openLiveEvalSession(t, "task4-bca", "BCA protein assay standard curve", apiKey, baseURL, modelID, dialect, exaKey)
 		defer sess.Close()
 
@@ -522,7 +530,7 @@ func TestRC1LiveScientificGeneration(t *testing.T) {
 			"Build an interactive visualization of the standard curve and unknown samples binding my exact data points, " +
 			"report the concentration for OD 0.510, and explicitly flag how OD 2.450 must be handled without silently clamping it to 2000."
 
-		resp, err := runLiveTurnWithTelemetry(ctx, sess, prompt, &tel)
+		resp, err := runLiveTurnWithTelemetry(taskCtx, sess, prompt, &tel)
 		if err != nil {
 			t.Fatalf("Task 4 Send failed: %v", err)
 		}

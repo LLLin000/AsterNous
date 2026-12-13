@@ -171,6 +171,13 @@ func (g *BudgetGuard) Stats() BudgetStats {
 	return g.stats
 }
 
+// ResetTurnSteps resets the per-turn tool step counter while preserving SessionTokens.
+func (g *BudgetGuard) ResetTurnSteps() {
+	g.mu.Lock()
+	g.stats.ToolSteps = 0
+	g.mu.Unlock()
+}
+
 func (g *BudgetGuard) Config() BudgetConfig {
 	g.mu.Lock()
 	defer g.mu.Unlock()

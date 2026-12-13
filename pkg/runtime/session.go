@@ -587,6 +587,9 @@ func (s *Session) Send(ctx context.Context, userText string, focusStep string) (
 }
 
 func (s *Session) SendContent(ctx context.Context, userText string, attachments []Attachment, focusStep string) (*TurnResult, error) {
+	if s.Harness != nil && s.Harness.Budget != nil {
+		s.Harness.Budget.ResetTurnSteps()
+	}
 	turnID := newTurnID()
 	s.Harness.SetActiveTurn(s.Config.SessionID, turnID)
 	defer s.Harness.SetActiveTurn(s.Config.SessionID, "")

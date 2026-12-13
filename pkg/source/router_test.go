@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func writeFile(t *testing.T, path, content string) {
@@ -681,5 +682,91 @@ func TestPDFTextExtractionWebAndVault(t *testing.T) {
 	}
 	if vscan.Metadata.Extra["needs_vision"] != "true" {
 		t.Fatalf("vault scanned meta=%+v", vscan.Metadata.Extra)
+	}
+}
+
+func TestLitSearchFallbackAndWarnings(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. EuropePMC times out -> falls back to OpenAlex, records timeout warning.
+	slowEPMC := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(150 * time.Millisecond)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer slowEPMC.Close()
+
+	oaSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"results":[{"id":"https://openalex.org/W1","doi":"https://doi.org/10.1000/oa1","title":"OpenAlex Biofilm","publication_year":2024,"type":"article"}]}`))
+	}))
+	defer oaSrv.Close()
+
+	r1 := NewRouter(RouterConfig{
+		EuropePMCBase: slowEPMC.URL,
+		OpenAlexBase:  oaSrv.URL,
+		HTTPClient:    &http.Client{Timeout: 40 * time.Millisecond},
+	})
+	rec1, err := r1.Read(ctx, "source://search/lit?q=biofilm")
+	if err != nil {
+		t.Fatalf("expected OpenAlex fallback, got err: %v", err)
+	}
+	if rec1.Metadata.Extra["backend"] != "openalex" {
+		t.Fatalf("backend=%v, want openalex", rec1.Metadata.Extra["backend"])
+	}
+	warnings, ok := rec1.Metadata.Extra["warnings"].([]string)
+	if !ok || len(warnings) == 0 || !strings.Contains(strings.ToLower(warnings[0]), "timed out") {
+		t.Fatalf("expected timeout warning, got %+v", rec1.Metadata.Extra["warnings"])
+	}
+	hits1, _ := rec1.Metadata.Extra["hits"].([]LitHit)
+	if len(hits1) != 1 || hits1[0].URI != "doi://10.1000/oa1" || hits1[0].Source != "OPENALEX" {
+		t.Fatalf("bad OpenAlex hits: %+v", hits1)
+	}
+
+	// 2. EuropePMC + OpenAlex fail -> falls back to Crossref.
+	errSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusBadGateway)
+	}))
+	defer errSrv.Close()
+
+	crSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"message":{"items":[{"DOI":"10.1000/cr1","title":["Crossref Study"],"type":"journal-article","published":{"date-parts":[[2023,5,1]]}}]}}`))
+	}))
+	defer crSrv.Close()
+
+	r2 := NewRouter(RouterConfig{
+		EuropePMCBase: errSrv.URL,
+		OpenAlexBase:  errSrv.URL,
+		CrossrefBase:  crSrv.URL,
+	})
+	rec2, err := r2.Read(ctx, "source://search/lit?q=biofilm")
+	if err != nil {
+		t.Fatalf("expected Crossref fallback, got err: %v", err)
+	}
+	if rec2.Metadata.Extra["backend"] != "crossref" {
+		t.Fatalf("backend=%v, want crossref", rec2.Metadata.Extra["backend"])
+	}
+	hits2, _ := rec2.Metadata.Extra["hits"].([]LitHit)
+	if len(hits2) != 1 || hits2[0].URI != "doi://10.1000/cr1" || hits2[0].Year != 2023 {
+		t.Fatalf("bad Crossref hits: %+v", hits2)
+	}
+
+	// 3. All HTTP lit backends fail -> falls back to SearchProvider (Exa).
+	r3 := NewRouter(RouterConfig{
+		EuropePMCBase:  errSrv.URL,
+		OpenAlexBase:   errSrv.URL,
+		CrossrefBase:   errSrv.URL,
+		SearchProvider: stubProvider{},
+	})
+	rec3, err := r3.Read(ctx, "source://search/lit?q=biofilm")
+	if err != nil {
+		t.Fatalf("expected SearchProvider fallback, got err: %v", err)
+	}
+	if rec3.Metadata.Extra["backend"] != "search_provider" {
+		t.Fatalf("backend=%v, want search_provider", rec3.Metadata.Extra["backend"])
+	}
+	hits3, _ := rec3.Metadata.Extra["hits"].([]LitHit)
+	if len(hits3) != 1 || hits3[0].URI != "https://stub.example/a" || hits3[0].Title != "Stub" {
+		t.Fatalf("bad SearchProvider hits: %+v", hits3)
 	}
 }

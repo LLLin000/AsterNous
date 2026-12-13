@@ -187,9 +187,9 @@ type ReadTool struct {
 func (t *ReadTool) Info(context.Context) (*schema.ToolInfo, error) {
 	return &schema.ToolInfo{
 		Name: "read",
-		Desc: "Unified read over workspace state (ledger://{current|open_questions|decisions|evidence|constraints|facts}, cmd://, calendar://, pantry://, vivarium://, timer://, vault://index), vault://<relpath>, asterml://current/{raw|objects|graph|schedule|assess}, skill://, mcp://, source://, doi://, pmid://, pmc://, rrid://, pubchem://, https://",
+		Desc: "Unified read over sources and workspace state. Valid URI formats: source://search/web?q=<query> (Exa web search), source://search/lit?q=<query> (PubMed/EuropePMC/OpenAlex), source://ref-xxx, skill://index, skill://<name>, ledger://current (or open_questions|decisions|evidence|constraints|facts), doi://<doi>, pmid://<pmid>, pmc://<pmcid>, vault://<relpath>, vault://index, asterml://current/{raw|objects|graph|schedule|assess}, cmd://list, calendar://..., pantry://..., vivarium://..., timer://active, mcp://..., rrid://..., pubchem://..., https://...",
 		ParamsOneOf: schema.NewParamsOneOfByParams(map[string]*schema.ParameterInfo{
-			"uri":     {Type: schema.String, Required: true, Desc: "URI: ledger://{current|open_questions|decisions|evidence|constraints|facts}, cmd://{list|describe/<id>}, calendar://{today|upcoming|date/YYYY-MM-DD|range|all}, pantry://{all|low|expiring|expired|matched|search?q=...}, vivarium://{all|cages|alerts}, timer://active, vault://index, vault://<relpath>, asterml://current/{raw|objects|graph|schedule|assess}, skill://, mcp://, source://, doi://, pmid://, pmc://, rrid://, pubchem://, https://"},
+			"uri":     {Type: schema.String, Required: true, Desc: "Valid URI formats: source://search/web?q=<query> (Exa web search), source://search/lit?q=<query> (PubMed/EuropePMC/OpenAlex), source://ref-xxx, skill://index, skill://<name>, ledger://{current|open_questions|decisions|evidence|constraints|facts}, doi://<doi>, pmid://<pmid>, pmc://<pmcid>, vault://<relpath>, vault://index, asterml://current/{raw|objects|graph|schedule|assess}, cmd://{list|describe/<id>}, calendar://{today|upcoming|date/YYYY-MM-DD|range|all}, pantry://{all|low|expiring|expired|matched|search?q=...}, vivarium://{all|cages|alerts}, timer://active, mcp://..., rrid://..., pubchem://..., https://..."},
 			"section": {Type: schema.String, Desc: "Section heading to read within the resource"},
 			"offset":  {Type: schema.Integer, Desc: "Line/record offset"},
 			"limit":   {Type: schema.Integer, Desc: "Maximum lines/records to return"},
@@ -215,6 +215,9 @@ func (t *ReadTool) InvokableRun(ctx context.Context, argsJSON string, _ ...tool.
 	}
 	if req.URI == "" {
 		return "", t.Telemetry.record("read", argsJSON, start, codedErr("INVALID_ARGS", "uri is required", `set uri, e.g. "vault://exp.asterml"`))
+	}
+	if req.URI == "source://" || req.URI == "source://search" || req.URI == "source://search/" {
+		return "", t.Telemetry.record("read", argsJSON, start, codedErr("INVALID_URI", fmt.Sprintf("incomplete source URI %q", req.URI), "use source://search/web?q=<query> for web/datasheet search or source://search/lit?q=<query> for literature search"))
 	}
 
 	if strings.HasPrefix(req.URI, "ledger://") {
@@ -709,10 +712,16 @@ func (t *VizTool) InvokableRun(_ context.Context, argsJSON string, _ ...tool.Opt
 				return "", t.Telemetry.record("viz", argsJSON, start, codedErr("VIZ_SCHEMA_ERROR", strings.Join(diags, "; "), "fix the invalid fields or call viz(action='schema') and retry"))
 			}
 			out, err := t.Viz.Compose(req.SceneID, specJSON)
-			if err == nil {
-				t.publishScene(req.SceneID, out)
+			if err != nil {
+				return "", t.Telemetry.record("viz", argsJSON, start, err)
 			}
-			return out, t.Telemetry.record("viz", argsJSON, start, err)
+			if sc, scErr := asterviz.ComposeInteractiveScene(req.SceneID, []byte(out)); scErr == nil {
+				if diags := asterviz.ValidateComposedScene(sc); len(diags) > 0 {
+					return "", t.Telemetry.record("viz", argsJSON, start, codedErr("VIZ_BINDING_ERROR", strings.Join(diags, "; "), "fix the component bindings/data_ref and call viz compose again"))
+				}
+			}
+			t.publishScene(req.SceneID, out)
+			return out, t.Telemetry.record("viz", argsJSON, start, nil)
 		case "patch":
 			targetID := req.InputID
 			if targetID == "" {

@@ -229,3 +229,16 @@ func TestBudgetGuardWarnAndExceededControlSpec(t *testing.T) {
 		t.Fatal("default MaxToolSteps=24 not exceeded at step 24")
 	}
 }
+
+func TestBudgetGuardResetTurnSteps(t *testing.T) {
+	g := NewBudgetGuard(BudgetConfig{MaxToolSteps: 5, MaxSessionTokens: 1000})
+	g.RecordStep(150)
+	g.RecordStep(200)
+	if s := g.Stats(); s.ToolSteps != 2 || s.SessionTokens != 350 {
+		t.Fatalf("before reset: Stats=%+v", s)
+	}
+	g.ResetTurnSteps()
+	if s := g.Stats(); s.ToolSteps != 0 || s.SessionTokens != 350 {
+		t.Fatalf("after reset: Stats=%+v, want ToolSteps=0 SessionTokens=350", s)
+	}
+}

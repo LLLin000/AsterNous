@@ -6,11 +6,15 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/cloudwego/eino/components/tool"
 	"github.com/cloudwego/eino/schema"
 
+	"github.com/LLLin000/AsterNous/pkg/asterml"
+	"github.com/LLLin000/AsterNous/pkg/control"
 	"github.com/LLLin000/AsterNous/pkg/scimath"
+	"github.com/LLLin000/AsterNous/pkg/skills"
 	"github.com/LLLin000/AsterNous/pkg/source"
 	"github.com/LLLin000/AsterNous/pkg/tx"
 )
@@ -38,16 +42,70 @@ func init() {
 	schema.Register[*ApprovalDecision]()
 }
 
+type toolTelemetry struct {
+	Bus    *control.EventBus
+	Doom   *control.DoomLoopGuard
+	Budget *control.BudgetGuard
+	Trace  *tx.TraceLogger
+}
+
+func (tt *toolTelemetry) record(toolName, argsJSON string, start time.Time, err error) error {
+	durMs := time.Since(start).Milliseconds()
+	errCode := ""
+	if err != nil {
+		errCode = err.Error()
+	}
+	if tt != nil && tt.Bus != nil {
+		tt.Bus.Publish(control.HarnessEvent{
+			Kind:     control.EventToolResult,
+			ToolName: toolName,
+			IsError:  err != nil,
+			Error:    errCode,
+		})
+	}
+	if tt != nil && tt.Trace != nil {
+		_ = tt.Trace.Record(tx.TraceEvent{
+			Kind:       "tool",
+			ToolName:   toolName,
+			DurationMs: durMs,
+			IsError:    err != nil,
+			ErrorCode:  errCode,
+		})
+	}
+	if tt != nil && tt.Budget != nil {
+		warn, exceeded := tt.Budget.RecordStep(0)
+		if warn && tt.Bus != nil {
+			tt.Bus.Publish(control.HarnessEvent{Kind: control.EventBudgetWarning, ToolName: toolName})
+		}
+		if exceeded {
+			return fmt.Errorf("tool step budget exceeded")
+		}
+	}
+	if tt != nil && tt.Doom != nil {
+		tripped, hint := tt.Doom.Record(toolName, argsJSON, errCode)
+		if tripped {
+			if tt.Bus != nil {
+				tt.Bus.Publish(control.HarnessEvent{Kind: control.EventDoomLoopTriggered, ToolName: toolName, Error: hint})
+			}
+			return fmt.Errorf("doom loop circuit breaker: %s", hint)
+		}
+	}
+	return err
+}
+
 // --- 1. read ---
 
 type ReadTool struct {
-	Router *source.Router
+	Router    *source.Router
+	Doc       *tx.LiveDocument
+	Skills    *skills.Registry
+	Telemetry *toolTelemetry
 }
 
 func (t *ReadTool) Info(context.Context) (*schema.ToolInfo, error) {
 	return &schema.ToolInfo{
 		Name: "read",
-		Desc: "Unified read over vault://, asterml://, source://, doi://, pmid://, pmc://, rrid://, pubchem://, https://",
+		Desc: "Unified read over vault://, asterml://current/*, skill://, source://, doi://, pmid://, pmc://, rrid://, pubchem://, https://",
 		ParamsOneOf: schema.NewParamsOneOfByParams(map[string]*schema.ParameterInfo{
 			"uri":     {Type: schema.String, Required: true},
 			"section": {Type: schema.String},
@@ -59,6 +117,7 @@ func (t *ReadTool) Info(context.Context) (*schema.ToolInfo, error) {
 }
 
 func (t *ReadTool) InvokableRun(ctx context.Context, argsJSON string, _ ...tool.Option) (string, error) {
+	start := time.Now()
 	var req struct {
 		URI     string `json:"uri"`
 		Section string `json:"section"`
@@ -67,8 +126,24 @@ func (t *ReadTool) InvokableRun(ctx context.Context, argsJSON string, _ ...tool.
 		Query   string `json:"query"`
 	}
 	if err := json.Unmarshal([]byte(argsJSON), &req); err != nil {
-		return "", err
+		return "", t.Telemetry.record("read", argsJSON, start, err)
 	}
+
+	if strings.HasPrefix(req.URI, "asterml://") {
+		if t.Doc == nil {
+			return "", t.Telemetry.record("read", argsJSON, start, fmt.Errorf("no active LiveDocument"))
+		}
+		out, err := asterml.ReadURI(t.Doc.Buffer, req.URI)
+		return out, t.Telemetry.record("read", argsJSON, start, err)
+	}
+	if strings.HasPrefix(req.URI, "skill://") {
+		if t.Skills == nil {
+			return "", t.Telemetry.record("read", argsJSON, start, fmt.Errorf("no active skills registry"))
+		}
+		out, err := t.Skills.ReadURI(req.URI)
+		return out, t.Telemetry.record("read", argsJSON, start, err)
+	}
+
 	rec, err := t.Router.Read(ctx, req.URI, source.ReadOptions{
 		Section: req.Section,
 		Offset:  req.Offset,
@@ -76,15 +151,17 @@ func (t *ReadTool) InvokableRun(ctx context.Context, argsJSON string, _ ...tool.
 		Query:   req.Query,
 	})
 	if err != nil {
-		return "", err
+		return "", t.Telemetry.record("read", argsJSON, start, err)
 	}
 	out, err := json.Marshal(rec)
-	return string(out), err
+	return string(out), t.Telemetry.record("read", argsJSON, start, err)
 }
 
 // --- 2. calc ---
 
-type CalcTool struct{}
+type CalcTool struct {
+	Telemetry *toolTelemetry
+}
 
 func (t *CalcTool) Info(context.Context) (*schema.ToolInfo, error) {
 	return &schema.ToolInfo{
@@ -98,6 +175,7 @@ func (t *CalcTool) Info(context.Context) (*schema.ToolInfo, error) {
 }
 
 func (t *CalcTool) InvokableRun(_ context.Context, argsJSON string, _ ...tool.Option) (string, error) {
+	start := time.Now()
 	var req struct {
 		Expr        string `json:"expr"`
 		DisplayUnit string `json:"display_unit"`
@@ -107,41 +185,42 @@ func (t *CalcTool) InvokableRun(_ context.Context, argsJSON string, _ ...tool.Op
 		} `json:"vars"`
 	}
 	if err := json.Unmarshal([]byte(argsJSON), &req); err != nil {
-		return "", err
+		return "", t.Telemetry.record("calc", argsJSON, start, err)
 	}
 	vars := make(map[string]scimath.Quantity, len(req.Vars))
 	for k, v := range req.Vars {
 		q, err := scimath.NewQuantity(v.Value, v.Unit)
 		if err != nil {
-			return "", fmt.Errorf("var %s: %w", k, err)
+			return "", t.Telemetry.record("calc", argsJSON, start, fmt.Errorf("var %s: %w", k, err))
 		}
 		vars[k] = q
 	}
 	q, err := scimath.Eval(req.Expr, vars)
 	if err != nil {
-		return "", err
+		return "", t.Telemetry.record("calc", argsJSON, start, err)
 	}
 	formatted := fmt.Sprintf("%g (%s)", q.Base, q.Dim.String())
 	if req.DisplayUnit != "" {
 		f, err := q.Format(req.DisplayUnit)
 		if err != nil {
-			return "", err
+			return "", t.Telemetry.record("calc", argsJSON, start, err)
 		}
 		formatted = f
 	}
 	b, _ := json.Marshal(map[string]any{"formatted": formatted, "base": q.Base, "dim": q.Dim.String()})
-	return string(b), nil
+	return string(b), t.Telemetry.record("calc", argsJSON, start, nil)
 }
 
 // --- 3. viz ---
 
 type VizTool struct {
-	mu     sync.Mutex
-	scenes map[string]*scimath.RuntimeScene
+	mu        sync.Mutex
+	scenes    map[string]*scimath.RuntimeScene
+	Telemetry *toolTelemetry
 }
 
-func NewVizTool() *VizTool {
-	return &VizTool{scenes: make(map[string]*scimath.RuntimeScene)}
+func NewVizTool(tt *toolTelemetry) *VizTool {
+	return &VizTool{scenes: make(map[string]*scimath.RuntimeScene), Telemetry: tt}
 }
 
 func (t *VizTool) Info(context.Context) (*schema.ToolInfo, error) {
@@ -156,6 +235,7 @@ func (t *VizTool) Info(context.Context) (*schema.ToolInfo, error) {
 }
 
 func (t *VizTool) InvokableRun(_ context.Context, argsJSON string, _ ...tool.Option) (string, error) {
+	start := time.Now()
 	var req struct {
 		Action  string             `json:"action"`
 		SceneID string             `json:"scene_id"`
@@ -164,7 +244,7 @@ func (t *VizTool) InvokableRun(_ context.Context, argsJSON string, _ ...tool.Opt
 		Value   float64            `json:"value"`
 	}
 	if err := json.Unmarshal([]byte(argsJSON), &req); err != nil {
-		return "", err
+		return "", t.Telemetry.record("viz", argsJSON, start, err)
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -172,42 +252,43 @@ func (t *VizTool) InvokableRun(_ context.Context, argsJSON string, _ ...tool.Opt
 	switch req.Action {
 	case "compose":
 		if req.Spec == nil {
-			return "", fmt.Errorf("compose requires spec")
+			return "", t.Telemetry.record("viz", argsJSON, start, fmt.Errorf("compose requires spec"))
 		}
 		rs, err := scimath.NewRuntimeScene(*req.Spec)
 		if err != nil {
-			return "", err
+			return "", t.Telemetry.record("viz", argsJSON, start, err)
 		}
 		t.scenes[req.SceneID] = rs
 		b, _ := json.Marshal(map[string]any{"scene_id": req.SceneID, "formatted": rs.LastEval.Formatted, "violations": rs.LastEval.Violations, "wells": len(rs.LastEval.Wells)})
-		return string(b), nil
+		return string(b), t.Telemetry.record("viz", argsJSON, start, nil)
 	case "patch":
 		rs, ok := t.scenes[req.SceneID]
 		if !ok {
-			return "", fmt.Errorf("unknown scene_id %q", req.SceneID)
+			return "", t.Telemetry.record("viz", argsJSON, start, fmt.Errorf("unknown scene_id %q", req.SceneID))
 		}
 		if err := rs.Patch(req.InputID, req.Value); err != nil {
-			return "", err
+			return "", t.Telemetry.record("viz", argsJSON, start, err)
 		}
 		b, _ := json.Marshal(map[string]any{"scene_id": req.SceneID, "formatted": rs.LastEval.Formatted, "violations": rs.LastEval.Violations, "wells": len(rs.LastEval.Wells)})
-		return string(b), nil
+		return string(b), t.Telemetry.record("viz", argsJSON, start, nil)
 	case "compile_to":
 		rs, ok := t.scenes[req.SceneID]
 		if !ok {
-			return "", fmt.Errorf("unknown scene_id %q", req.SceneID)
+			return "", t.Telemetry.record("viz", argsJSON, start, fmt.Errorf("unknown scene_id %q", req.SceneID))
 		}
 		b, _ := json.Marshal(map[string]any{"scene_id": req.SceneID, "asterml": rs.CompileToAsterML()})
-		return string(b), nil
+		return string(b), t.Telemetry.record("viz", argsJSON, start, nil)
 	default:
-		return "", fmt.Errorf("unsupported viz action %q", req.Action)
+		return "", t.Telemetry.record("viz", argsJSON, start, fmt.Errorf("unsupported viz action %q", req.Action))
 	}
 }
 
 // --- 4. edit (wrapped by Harness Gate) ---
 
 type EditTool struct {
-	Doc  *tx.LiveDocument
-	Gate *tx.HarnessGate
+	Doc       *tx.LiveDocument
+	Gate      *tx.HarnessGate
+	Telemetry *toolTelemetry
 }
 
 func (t *EditTool) Info(context.Context) (*schema.ToolInfo, error) {
@@ -223,6 +304,7 @@ func (t *EditTool) Info(context.Context) (*schema.ToolInfo, error) {
 }
 
 func (t *EditTool) InvokableRun(ctx context.Context, argsJSON string, _ ...tool.Option) (string, error) {
+	start := time.Now()
 	wasInterrupted, hasState, st := tool.GetInterruptState[*EditInterruptState](ctx)
 	if !wasInterrupted {
 		var req struct {
@@ -232,25 +314,23 @@ func (t *EditTool) InvokableRun(ctx context.Context, argsJSON string, _ ...tool.
 			Ops            []tx.EditOp `json:"ops"`
 		}
 		if err := json.Unmarshal([]byte(argsJSON), &req); err != nil {
-			return "", err
+			return "", t.Telemetry.record("edit", argsJSON, start, err)
 		}
 		if t.Gate.ModeLab {
-			return "", tx.ErrModeLabShield
+			return "", t.Telemetry.record("edit", argsJSON, start, tx.ErrModeLabShield)
 		}
 		if t.Doc.Dirty {
-			return "", tx.ErrUnsavedDraft
+			return "", t.Telemetry.record("edit", argsJSON, start, tx.ErrUnsavedDraft)
 		}
-		notice, err := t.Doc.RefreshContext()
-		if err != nil {
-			return "", err
+		if _, err := t.Doc.RefreshContext(); err != nil {
+			return "", t.Telemetry.record("edit", argsJSON, start, err)
 		}
-		_ = notice
 		if t.Doc.DiskHash != req.ExpectedHash {
-			return "", fmt.Errorf("%w: disk=%s expected=%s", tx.ErrConflict, t.Doc.DiskHash[:8], safeShort(req.ExpectedHash))
+			return "", t.Telemetry.record("edit", argsJSON, start, fmt.Errorf("%w: disk=%s expected=%s", tx.ErrConflict, t.Doc.DiskHash[:8], safeShort(req.ExpectedHash)))
 		}
 		nextSrc, err := tx.ApplyHybridEdit(t.Doc.Buffer, req.Ops)
 		if err != nil {
-			return "", err
+			return "", t.Telemetry.record("edit", argsJSON, start, err)
 		}
 		diff := tx.UnifiedDiff(t.Doc.Buffer, nextSrc, t.Doc.Path)
 		return "", tool.StatefulInterrupt(ctx,
@@ -263,18 +343,17 @@ func (t *EditTool) InvokableRun(ctx context.Context, argsJSON string, _ ...tool.
 	}
 	isResume, hasData, ans := tool.GetResumeContext[*ApprovalDecision](ctx)
 	if !isResume || !hasData || !ans.Approved {
-		return "edit_declined_by_user", nil
+		return "edit_declined_by_user", t.Telemetry.record("edit", argsJSON, start, nil)
 	}
-	// ApproveFn returns true here because Harness Gate already confirmed approval via ResumeWithParams.
 	prevApprove := t.Gate.ApproveFn
 	t.Gate.ApproveFn = func(string) bool { return true }
 	res, err := t.Gate.ExecuteEdit(t.Doc, st.ExpectedHash, st.IdempotencyKey, st.Ops)
 	t.Gate.ApproveFn = prevApprove
 	if err != nil {
-		return "", err
+		return "", t.Telemetry.record("edit", argsJSON, start, err)
 	}
 	out, _ := json.Marshal(res)
-	return string(out), nil
+	return string(out), t.Telemetry.record("edit", argsJSON, start, nil)
 }
 
 func safeShort(s string) string {

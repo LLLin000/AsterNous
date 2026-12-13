@@ -1,6 +1,6 @@
-// Package skills provides the Composable Scientific Skills Registry:
-// eight embedded Markdown skills, optionally shadowed by workspace
-// overrides in a directory such as .asterlab/skills.
+// Package skills provides the Scientific Skills Registry: four
+// embedded agentskills.io directory skills, optionally shadowed
+// by workspace overrides in a directory such as .asterlab/skills.
 package skills
 
 import (
@@ -14,7 +14,7 @@ import (
 	"strings"
 )
 
-//go:embed builtin/*.md
+//go:embed all:builtin
 var builtinFS embed.FS
 
 // SkillMeta is the catalog metadata of a skill.
@@ -23,6 +23,7 @@ type SkillMeta struct {
 	Version     string
 	Description string
 	Triggers    []string
+	References  []string // reference filenames, e.g. "microplate-layout-rules.md"
 	Overridden  bool
 }
 
@@ -31,6 +32,7 @@ type Skill struct {
 	SkillMeta
 	Body string
 	Raw  string
+	refs map[string]string // filename -> content (Level 3)
 }
 
 // Registry holds the loaded skills, keyed by name.
@@ -38,68 +40,139 @@ type Registry struct {
 	skills map[string]*Skill
 }
 
-// NewRegistry loads the embedded builtin skills and, when overrideDir
-// exists, *.md overrides from it (same frontmatter name shadows the
-// builtin and is marked Overridden).
+// NewRegistry loads embedded builtin skills from
+// builtin/
+// (name/SKILL.md plus references).
 func NewRegistry(overrideDir string) (*Registry, error) {
 	r := &Registry{skills: make(map[string]*Skill)}
-	entries, err := fs.ReadDir(builtinFS, "builtin")
+	dirs, err := fs.ReadDir(builtinFS, "builtin")
 	if err != nil {
 		return nil, fmt.Errorf("skills: read embedded builtin: %w", err)
+	}
+	for _, d := range dirs {
+		if !d.IsDir() {
+			continue
+		}
+		data, err := fs.ReadFile(builtinFS, "builtin/"+d.Name()+"/SKILL.md")
+		if err != nil {
+			return nil, fmt.Errorf("skills: read builtin %s: %w", d.Name(), err)
+		}
+		s, err := parseSkill(string(data), d.Name())
+		if err != nil {
+			return nil, fmt.Errorf("skills: builtin %s: %w", d.Name(), err)
+		}
+		s.refs = map[string]string{}
+		refs, err := fs.ReadDir(builtinFS, "builtin/"+d.Name()+"/references")
+		if err == nil {
+			for _, rf := range refs {
+				if rf.IsDir() || !strings.HasSuffix(rf.Name(), ".md") {
+					continue
+				}
+				b, err := fs.ReadFile(builtinFS, "builtin/"+d.Name()+"/references/"+rf.Name())
+				if err != nil {
+					return nil, fmt.Errorf("skills: read builtin reference %s/%s: %w", d.Name(), rf.Name(), err)
+				}
+				s.refs[rf.Name()] = string(b)
+			}
+		} else if !errors.Is(err, fs.ErrNotExist) {
+			return nil, fmt.Errorf("skills: read builtin references %s: %w", d.Name(), err)
+		}
+		s.finishRefs()
+		r.skills[s.Name] = s
+	}
+	if overrideDir != "" {
+		if err := r.loadOverrides(overrideDir); err != nil {
+			return nil, err
+		}
+	}
+	return r, nil
+}
+
+func (s *Skill) finishRefs() {
+	s.References = make([]string, 0, len(s.refs))
+	for name := range s.refs {
+		s.References = append(s.References, name)
+	}
+	sort.Strings(s.References)
+}
+
+func (r *Registry) loadOverrides(dir string) error {
+	entries, err := os.ReadDir(dir)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("skills: read override dir %s: %w", dir, err)
+	}
+	for _, e := range entries {
+		if !e.IsDir() {
+			continue
+		}
+		skillPath := filepath.Join(dir, e.Name(), "SKILL.md")
+		data, err := os.ReadFile(skillPath)
+		refs, rerr := readOverrideRefs(filepath.Join(dir, e.Name(), "references"))
+		if rerr != nil {
+			return rerr
+		}
+		if errors.Is(err, fs.ErrNotExist) {
+			if old, ok := r.skills[e.Name()]; ok && len(refs) > 0 {
+				old.refs = refs
+				old.finishRefs()
+				old.Overridden = true
+			}
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("skills: read override %s: %w", skillPath, err)
+		}
+		s, err := parseSkill(string(data), e.Name())
+		if err != nil {
+			return fmt.Errorf("skills: override %s: %w", skillPath, err)
+		}
+		s.refs = refs
+		s.finishRefs()
+		s.Overridden = true
+		r.skills[s.Name] = s
+	}
+	return nil
+}
+
+func readOverrideRefs(dir string) (map[string]string, error) {
+	out := map[string]string{}
+	entries, err := os.ReadDir(dir)
+	if errors.Is(err, fs.ErrNotExist) {
+		return out, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("skills: read override references %s: %w", dir, err)
 	}
 	for _, e := range entries {
 		if e.IsDir() || !strings.HasSuffix(e.Name(), ".md") {
 			continue
 		}
-		data, err := fs.ReadFile(builtinFS, "builtin/"+e.Name())
+		b, err := os.ReadFile(filepath.Join(dir, e.Name()))
 		if err != nil {
-			return nil, fmt.Errorf("skills: read builtin %s: %w", e.Name(), err)
+			return nil, fmt.Errorf("skills: read override reference %s: %w", e.Name(), err)
 		}
-		s, err := parseSkill(string(data), strings.TrimSuffix(e.Name(), ".md"))
-		if err != nil {
-			return nil, fmt.Errorf("skills: builtin %s: %w", e.Name(), err)
-		}
-		r.skills[s.Name] = s
+		out[e.Name()] = string(b)
 	}
-	if overrideDir != "" {
-		if _, err := os.Stat(overrideDir); err == nil {
-			err := filepath.WalkDir(overrideDir, func(path string, d fs.DirEntry, err error) error {
-				if err != nil {
-					return err
-				}
-				if d.IsDir() || !strings.HasSuffix(strings.ToLower(d.Name()), ".md") {
-					return nil
-				}
-				data, err := os.ReadFile(path)
-				if err != nil {
-					return fmt.Errorf("skills: read override %s: %w", path, err)
-				}
-				s, err := parseSkill(string(data), strings.TrimSuffix(d.Name(), ".md"))
-				if err != nil {
-					return fmt.Errorf("skills: override %s: %w", path, err)
-				}
-				s.Overridden = true
-				r.skills[s.Name] = s
-				return nil
-			})
-			if err != nil {
-				return nil, err
-			}
-		} else if !errors.Is(err, fs.ErrNotExist) {
-			return nil, fmt.Errorf("skills: stat override dir %s: %w", overrideDir, err)
-		}
-	}
-	return r, nil
+	return out, nil
 }
 
 // List returns all skill metadata sorted by name.
 func (r *Registry) List() []SkillMeta {
 	out := make([]SkillMeta, 0, len(r.skills))
 	for _, s := range r.skills {
-		out = append(out, s.SkillMeta)
+		out = append(out, cloneMeta(s.SkillMeta))
 	}
 	sort.Slice(out, func(i, j int) bool { return strings.Compare(out[i].Name, out[j].Name) == -1 })
 	return out
+}
+
+func cloneMeta(m SkillMeta) SkillMeta {
+	m.Triggers = append([]string(nil), m.Triggers...)
+	m.References = append([]string(nil), m.References...)
+	return m
 }
 
 // Get returns the named skill.
@@ -109,12 +182,16 @@ func (r *Registry) Get(name string) (*Skill, error) {
 		return nil, fmt.Errorf("skills: unknown skill %q", name)
 	}
 	cp := *s
+	cp.SkillMeta = cloneMeta(s.SkillMeta)
+	cp.refs = make(map[string]string, len(s.refs))
+	for k, v := range s.refs {
+		cp.refs[k] = v
+	}
 	return &cp, nil
 }
 
-// Match scores skills against query terms appearing in the name,
-// description, or triggers, and returns hits best-first (ties by name).
-// A trigger containing the whole query scores highest.
+// Match scores skills against query terms in name, description, or
+// triggers, best-first (ties by name). Whole-query trigger hit scores highest.
 func (r *Registry) Match(query string) []SkillMeta {
 	q := strings.ToLower(strings.TrimSpace(query))
 	if q == "" {
@@ -148,12 +225,12 @@ func (r *Registry) Match(query string) []SkillMeta {
 			}
 		}
 		if score > 0 {
-			hits = append(hits, hit{s.SkillMeta, score})
+			hits = append(hits, hit{cloneMeta(s.SkillMeta), score})
 		}
 	}
 	sort.Slice(hits, func(i, j int) bool {
 		if hits[i].score != hits[j].score {
-			return hits[i].score > hits[j].score
+			return hits[i].score-hits[j].score > 0
 		}
 		return strings.Compare(hits[i].meta.Name, hits[j].meta.Name) == -1
 	})
@@ -164,26 +241,64 @@ func (r *Registry) Match(query string) []SkillMeta {
 	return out
 }
 
-// ReadURI resolves skill://index (compact catalog) and skill://NAME (full markdown).
+// ReadURI resolves skill://index (Level 1), skill://NAME (Level 2),
+// and skill://NAME/references/FILE (Level 3).
 func (r *Registry) ReadURI(uri string) (string, error) {
 	const prefix = "skill://"
 	if !strings.HasPrefix(uri, prefix) {
-		return "", fmt.Errorf("skills: unsupported URI %q: want skill://index or skill://NAME", uri)
+		return "", fmt.Errorf("skills: unsupported URI %q", uri)
 	}
-	name := strings.TrimSpace(uri[len(prefix):])
-	if name == "index" {
+	rest := strings.TrimSpace(uri[len(prefix):])
+	if strings.Contains(rest, "\\") || strings.Contains(rest, "..") {
+		return "", fmt.Errorf("skills: invalid URI %q: path traversal not allowed", uri)
+	}
+	if rest == "index" {
 		var b strings.Builder
 		b.WriteString("# Scientific Skills Index\n\n")
 		for _, m := range r.List() {
-			fmt.Fprintf(&b, "- %s (v%s): %s [triggers: %s]\n", m.Name, m.Version, m.Description, strings.Join(m.Triggers, ", "))
+			b.WriteString("- " + m.Name + ": " + m.Description + "\n")
 		}
 		return b.String(), nil
 	}
-	s, err := r.Get(name)
-	if err != nil {
-		return "", err
+	parts := strings.Split(rest, "/")
+	for _, p := range parts {
+		if p == "" || p == "." {
+			return "", fmt.Errorf("skills: invalid URI %q", uri)
+		}
 	}
-	return s.Raw, nil
+	if len(parts) == 1 {
+		s, err := r.Get(parts[0])
+		if err != nil {
+			return "", err
+		}
+		if len(s.References) == 0 {
+			return s.Raw, nil
+		}
+		out := s.Raw
+		if !strings.HasSuffix(out, "\n") {
+			out += "\n"
+		}
+		out += "\n## References\n\n"
+		for _, ref := range s.References {
+			out += "- skill://" + parts[0] + "/references/" + ref + "\n"
+		}
+		return out, nil
+	}
+	if len(parts) == 3 && parts[1] == "references" {
+		if !strings.HasSuffix(parts[2], ".md") {
+			return "", fmt.Errorf("skills: invalid reference URI %q", uri)
+		}
+		s, err := r.Get(parts[0])
+		if err != nil {
+			return "", err
+		}
+		content, ok := s.refs[parts[2]]
+		if !ok {
+			return "", fmt.Errorf("skills: unknown reference %q for skill %q", parts[2], parts[0])
+		}
+		return content, nil
+	}
+	return "", fmt.Errorf("skills: unsupported URI %q", uri)
 }
 
 func unquote(v string) string {
@@ -196,9 +311,6 @@ func unquote(v string) string {
 	return v
 }
 
-// parseSkill parses YAML-style frontmatter between --- fences. Body is
-// everything after the closing fence. Triggers accept an inline
-// bracketed list or "- item" lines following the triggers key.
 func parseSkill(raw, fallbackName string) (*Skill, error) {
 	text := strings.ReplaceAll(raw, "\r\n", "\n")
 	lines := strings.Split(text, "\n")

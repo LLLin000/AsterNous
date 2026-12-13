@@ -139,6 +139,193 @@ func TestErrorStatusDialects(t *testing.T) {
 	}
 }
 
+func cacheTools() []*schema.ToolInfo {
+	mk := func(name string) *schema.ToolInfo {
+		return &schema.ToolInfo{Name: name, Desc: name, ParamsOneOf: schema.NewParamsOneOfByParams(map[string]*schema.ParameterInfo{"k": {Type: schema.String, Required: true}})}
+	}
+	return []*schema.ToolInfo{mk("a"), mk("b")}
+}
+
+func TestAnthropicPromptCache(t *testing.T) {
+	var got map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		json.NewDecoder(r.Body).Decode(&got)
+		io.WriteString(w, `{"content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{"input_tokens":5,"output_tokens":2,"cache_read_input_tokens":11,"cache_creation_input_tokens":3}}`)
+	}))
+	defer srv.Close()
+	a, err := NewAdapter(Config{Dialect: DialectAnthropic, BaseURL: srv.URL + "/v1", Model: "test", EnablePromptCache: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bound, err := a.WithTools(cacheTools())
+	if err != nil {
+		t.Fatal(err)
+	}
+	msg, err := bound.Generate(context.Background(), []*schema.Message{{Role: schema.System, Content: "sys"}, schema.UserMessage("hi")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sys, ok := got["system"].([]any)
+	if !ok || len(sys) != 1 {
+		t.Fatalf("system=%#v", got["system"])
+	}
+	block := sys[0].(map[string]any)
+	if block["type"] != "text" || block["text"] != "sys" || block["cache_control"].(map[string]any)["type"] != "ephemeral" {
+		t.Fatalf("system block=%v", block)
+	}
+	tools := got["tools"].([]any)
+	if _, bad := tools[0].(map[string]any)["cache_control"]; bad {
+		t.Fatalf("first tool unexpectedly cached: %v", tools[0])
+	}
+	if tools[1].(map[string]any)["cache_control"].(map[string]any)["type"] != "ephemeral" {
+		t.Fatalf("last tool=%v", tools[1])
+	}
+	u := msg.ResponseMeta.Usage
+	if u.PromptTokenDetails.CachedTokens != 11 || u.PromptTokenDetails.CacheWriteTokens != 3 {
+		t.Fatalf("cached=%+v", u.PromptTokenDetails)
+	}
+
+	// Disabled: plain string system, no cache_control on tools.
+	got = nil
+	a2, _ := NewAdapter(Config{Dialect: DialectAnthropic, BaseURL: srv.URL + "/v1", Model: "test"})
+	bound2, _ := a2.WithTools(cacheTools())
+	if _, err := bound2.Generate(context.Background(), []*schema.Message{{Role: schema.System, Content: "sys"}, schema.UserMessage("hi")}); err != nil {
+		t.Fatal(err)
+	}
+	if got["system"] != "sys" {
+		t.Fatalf("system (cache off)=%#v", got["system"])
+	}
+	if _, bad := got["tools"].([]any)[1].(map[string]any)["cache_control"]; bad {
+		t.Fatalf("last tool cached while disabled: %v", got["tools"])
+	}
+}
+
+func TestAnthropicStreamCacheTokens(t *testing.T) {
+	events := "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":5,\"output_tokens\":1,\"cache_read_input_tokens\":7,\"cache_creation_input_tokens\":2}}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"a\"}}\n\nevent: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":3,\"cache_read_input_tokens\":7,\"cache_creation_input_tokens\":2}}\n\n"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { io.WriteString(w, events) }))
+	defer srv.Close()
+	a, err := NewAdapter(Config{Dialect: DialectAnthropic, BaseURL: srv.URL + "/v1", Model: "test", EnablePromptCache: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sr, err := a.Stream(context.Background(), []*schema.Message{schema.UserMessage("hi")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sr.Close()
+	var chunks []*schema.Message
+	for {
+		m, e := sr.Recv()
+		if e == io.EOF {
+			break
+		}
+		if e != nil {
+			t.Fatal(e)
+		}
+		chunks = append(chunks, m)
+	}
+	got, e := schema.ConcatMessages(chunks)
+	if e != nil {
+		t.Fatal(e)
+	}
+	if got.Content != "a" || got.ResponseMeta.Usage.PromptTokenDetails.CachedTokens != 7 || got.ResponseMeta.Usage.PromptTokenDetails.CacheWriteTokens != 2 {
+		t.Fatalf("content=%q usage=%+v", got.Content, got.ResponseMeta.Usage)
+	}
+}
+
+func TestOpenAIPromptCacheKeyAndCachedTokens(t *testing.T) {
+	var got map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		json.NewDecoder(r.Body).Decode(&got)
+		io.WriteString(w, `{"choices":[{"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":20,"completion_tokens":1,"total_tokens":21,"prompt_tokens_details":{"cached_tokens":9}}}`)
+	}))
+	defer srv.Close()
+	a, err := NewAdapter(Config{Dialect: DialectOpenAI, BaseURL: srv.URL + "/v1", Model: "test", EnablePromptCache: true, PromptCacheKey: "ses-1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	msg, err := a.Generate(context.Background(), []*schema.Message{schema.UserMessage("hi")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got["prompt_cache_key"] != "ses-1" {
+		t.Fatalf("prompt_cache_key=%v in %v", got["prompt_cache_key"], got)
+	}
+	if msg.ResponseMeta.Usage.PromptTokenDetails.CachedTokens != 9 {
+		t.Fatalf("cached=%+v", msg.ResponseMeta.Usage.PromptTokenDetails)
+	}
+
+	// No key: field omitted even when cache enabled.
+	got = nil
+	a2, _ := NewAdapter(Config{Dialect: DialectOpenAI, BaseURL: srv.URL + "/v1", Model: "test", EnablePromptCache: true})
+	if _, err := a2.Generate(context.Background(), []*schema.Message{schema.UserMessage("hi")}); err != nil {
+		t.Fatal(err)
+	}
+	if _, bad := got["prompt_cache_key"]; bad {
+		t.Fatalf("prompt_cache_key present without key: %v", got)
+	}
+}
+
+func TestOpenAIStreamCachedTokens(t *testing.T) {
+	events := "data: {\"choices\":[{\"delta\":{\"content\":\"a\"}}]}\n\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":1,\"total_tokens\":11,\"prompt_tokens_details\":{\"cached_tokens\":4}}}\n\ndata: [DONE]\n\n"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { io.WriteString(w, events) }))
+	defer srv.Close()
+	a, err := NewAdapter(Config{Dialect: DialectOpenAI, BaseURL: srv.URL + "/v1", Model: "test", PromptCacheKey: "ses-1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sr, err := a.Stream(context.Background(), []*schema.Message{schema.UserMessage("hi")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sr.Close()
+	var chunks []*schema.Message
+	for {
+		m, e := sr.Recv()
+		if e == io.EOF {
+			break
+		}
+		if e != nil {
+			t.Fatal(e)
+		}
+		chunks = append(chunks, m)
+	}
+	got, e := schema.ConcatMessages(chunks)
+	if e != nil {
+		t.Fatal(e)
+	}
+	if got.ResponseMeta.Usage.PromptTokenDetails.CachedTokens != 4 {
+		t.Fatalf("cached=%+v", got.ResponseMeta.Usage)
+	}
+}
+
+func TestDefaultProfile(t *testing.T) {
+	cases := []struct {
+		dialect    Dialect
+		model      string
+		wantCtx    int
+		wantRatio  float64
+		wantEffort string
+		wantInject bool
+	}{
+		{DialectAnthropic, "claude-opus-4-1", 200000, 0.75, "high", false},
+		{DialectAnthropic, "claude-haiku-3-5", 200000, 0.65, "low", true},
+		{DialectGemini, "gemini-2.5-pro", 1000000, 0.80, "medium", true},
+		{DialectOpenAI, "gpt-4o-mini", 128000, 0.65, "low", true},
+		{DialectOpenAI, "gpt-5", 400000, 0.75, "high", false},
+		{DialectOpenAI, "unknown-model", 128000, 0.65, "medium", true},
+	}
+	for _, tc := range cases {
+		p := DefaultProfile(tc.dialect, tc.model)
+		if p.Name != tc.model || p.Dialect != tc.dialect || p.ContextWindow != tc.wantCtx || p.CompactThresholdRatio != tc.wantRatio || p.ThinkingEffort != tc.wantEffort || p.InjectStepReminder != tc.wantInject {
+			t.Fatalf("DefaultProfile(%q)=%+v want ctx=%d ratio=%v effort=%s inject=%v", tc.model, p, tc.wantCtx, tc.wantRatio, tc.wantEffort, tc.wantInject)
+		}
+	}
+	if p := DefaultProfile(DialectOpenAI, ""); p.Name != string(DialectOpenAI) {
+		t.Fatalf("empty-name profile=%+v", p)
+	}
+}
+
 func TestWithToolsAndOptions(t *testing.T) {
 	var got map[string]any
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

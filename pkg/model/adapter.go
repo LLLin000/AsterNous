@@ -31,6 +31,12 @@ type Config struct {
 	Temperature float32
 	HTTPClient  *http.Client
 	Headers     map[string]string
+	// EnablePromptCache turns on provider prompt caching (Anthropic
+	// cache_control blocks; for OpenAI it is a no-op without PromptCacheKey).
+	EnablePromptCache bool
+	// PromptCacheKey, when non-empty, is sent as OpenAI prompt_cache_key
+	// for stable cache routing (e.g. per-session).
+	PromptCacheKey string
 }
 
 type Adapter struct {
@@ -165,6 +171,9 @@ func (a *Adapter) request(input []*schema.Message, opts []einomodel.Option, stre
 			}
 			p["tools"] = defs
 		}
+		if config.PromptCacheKey != "" {
+			p["prompt_cache_key"] = config.PromptCacheKey
+		}
 		value, endpoint = p, strings.TrimRight(config.BaseURL, "/")+"/chat/completions"
 	case DialectAnthropic:
 		messages, system, err := anthropicMessages(input)
@@ -176,7 +185,11 @@ func (a *Adapter) request(input []*schema.Message, opts []einomodel.Option, stre
 			p["max_tokens"] = 1024
 		}
 		if system != "" {
-			p["system"] = system
+			if config.EnablePromptCache {
+				p["system"] = []any{map[string]any{"type": "text", "text": system, "cache_control": map[string]any{"type": "ephemeral"}}}
+			} else {
+				p["system"] = system
+			}
 		}
 		if config.Temperature != 0 {
 			p["temperature"] = config.Temperature
@@ -185,6 +198,11 @@ func (a *Adapter) request(input []*schema.Message, opts []einomodel.Option, stre
 			defs, err := anthropicTools(tools)
 			if err != nil {
 				return nil, "", err
+			}
+			if config.EnablePromptCache && len(defs) > 0 {
+				if last, ok := defs[len(defs)-1].(map[string]any); ok {
+					last["cache_control"] = map[string]any{"type": "ephemeral"}
+				}
 			}
 			p["tools"] = defs
 		}
@@ -466,6 +484,9 @@ func (a *Adapter) decode(data []byte) (*schema.Message, error) {
 				Prompt     int `json:"prompt_tokens"`
 				Completion int `json:"completion_tokens"`
 				Total      int `json:"total_tokens"`
+				Details    struct {
+					Cached int `json:"cached_tokens"`
+				} `json:"prompt_tokens_details"`
 			} `json:"usage"`
 		}
 		if err := json.Unmarshal(data, &r); err != nil {
@@ -481,7 +502,7 @@ func (a *Adapter) decode(data []byte) (*schema.Message, error) {
 			idx := i
 			m.ToolCalls = append(m.ToolCalls, schema.ToolCall{Index: &idx, ID: t.ID, Type: t.Type, Function: t.Function})
 		}
-		m.ResponseMeta = &schema.ResponseMeta{FinishReason: c.Finish, Usage: &schema.TokenUsage{PromptTokens: r.Usage.Prompt, CompletionTokens: r.Usage.Completion, TotalTokens: r.Usage.Total}}
+		m.ResponseMeta = &schema.ResponseMeta{FinishReason: c.Finish, Usage: &schema.TokenUsage{PromptTokens: r.Usage.Prompt, CompletionTokens: r.Usage.Completion, TotalTokens: r.Usage.Total, PromptTokenDetails: schema.PromptTokenDetails{CachedTokens: r.Usage.Details.Cached}}}
 	case DialectAnthropic:
 		var r struct {
 			Content []struct {
@@ -490,8 +511,10 @@ func (a *Adapter) decode(data []byte) (*schema.Message, error) {
 			} `json:"content"`
 			Stop  string `json:"stop_reason"`
 			Usage struct {
-				Input  int `json:"input_tokens"`
-				Output int `json:"output_tokens"`
+				Input         int `json:"input_tokens"`
+				Output        int `json:"output_tokens"`
+				CacheRead     int `json:"cache_read_input_tokens"`
+				CacheCreation int `json:"cache_creation_input_tokens"`
 			} `json:"usage"`
 		}
 		if err := json.Unmarshal(data, &r); err != nil {
@@ -506,7 +529,7 @@ func (a *Adapter) decode(data []byte) (*schema.Message, error) {
 				m.ToolCalls = append(m.ToolCalls, schema.ToolCall{ID: b.ID, Type: "function", Function: schema.FunctionCall{Name: b.Name, Arguments: string(b.Input)}})
 			}
 		}
-		m.ResponseMeta = &schema.ResponseMeta{FinishReason: r.Stop, Usage: &schema.TokenUsage{PromptTokens: r.Usage.Input, CompletionTokens: r.Usage.Output, TotalTokens: r.Usage.Input + r.Usage.Output}}
+		m.ResponseMeta = &schema.ResponseMeta{FinishReason: r.Stop, Usage: &schema.TokenUsage{PromptTokens: r.Usage.Input, CompletionTokens: r.Usage.Output, TotalTokens: r.Usage.Input + r.Usage.Output, PromptTokenDetails: schema.PromptTokenDetails{CachedTokens: r.Usage.CacheRead, CacheWriteTokens: r.Usage.CacheCreation}}}
 	case DialectGemini:
 		var r struct {
 			Candidates []struct {
@@ -620,6 +643,9 @@ func (a *Adapter) streamEvent(raw []byte) ([]*schema.Message, error) {
 				Prompt     int `json:"prompt_tokens"`
 				Completion int `json:"completion_tokens"`
 				Total      int `json:"total_tokens"`
+				Details    struct {
+					Cached int `json:"cached_tokens"`
+				} `json:"prompt_tokens_details"`
 			} `json:"usage"`
 		}
 		if err := json.Unmarshal(raw, &r); err != nil {
@@ -640,7 +666,7 @@ func (a *Adapter) streamEvent(raw []byte) ([]*schema.Message, error) {
 			if m.ResponseMeta == nil {
 				m.ResponseMeta = &schema.ResponseMeta{}
 			}
-			m.ResponseMeta.Usage = &schema.TokenUsage{PromptTokens: r.Usage.Prompt, CompletionTokens: r.Usage.Completion, TotalTokens: r.Usage.Total}
+			m.ResponseMeta.Usage = &schema.TokenUsage{PromptTokens: r.Usage.Prompt, CompletionTokens: r.Usage.Completion, TotalTokens: r.Usage.Total, PromptTokenDetails: schema.PromptTokenDetails{CachedTokens: r.Usage.Details.Cached}}
 		}
 	case DialectAnthropic:
 		var e struct {
@@ -653,9 +679,19 @@ func (a *Adapter) streamEvent(raw []byte) ([]*schema.Message, error) {
 				Partial string `json:"partial_json"`
 				Stop    string `json:"stop_reason"`
 			} `json:"delta"`
+			Message struct {
+				Usage struct {
+					Input         int `json:"input_tokens"`
+					Output        int `json:"output_tokens"`
+					CacheRead     int `json:"cache_read_input_tokens"`
+					CacheCreation int `json:"cache_creation_input_tokens"`
+				} `json:"usage"`
+			} `json:"message"`
 			Usage struct {
-				Input  int `json:"input_tokens"`
-				Output int `json:"output_tokens"`
+				Input         int `json:"input_tokens"`
+				Output        int `json:"output_tokens"`
+				CacheRead     int `json:"cache_read_input_tokens"`
+				CacheCreation int `json:"cache_creation_input_tokens"`
 			} `json:"usage"`
 		}
 		if err := json.Unmarshal(raw, &e); err != nil {
@@ -675,8 +711,11 @@ func (a *Adapter) streamEvent(raw []byte) ([]*schema.Message, error) {
 				i := e.Index
 				m.ToolCalls = append(m.ToolCalls, schema.ToolCall{Index: &i, Function: schema.FunctionCall{Arguments: e.Delta.Partial}})
 			}
+		case "message_start":
+			u := e.Message.Usage
+			m.ResponseMeta = &schema.ResponseMeta{Usage: &schema.TokenUsage{PromptTokens: u.Input, CompletionTokens: u.Output, TotalTokens: u.Input + u.Output, PromptTokenDetails: schema.PromptTokenDetails{CachedTokens: u.CacheRead, CacheWriteTokens: u.CacheCreation}}}
 		case "message_delta":
-			m.ResponseMeta = &schema.ResponseMeta{FinishReason: e.Delta.Stop, Usage: &schema.TokenUsage{CompletionTokens: e.Usage.Output}}
+			m.ResponseMeta = &schema.ResponseMeta{FinishReason: e.Delta.Stop, Usage: &schema.TokenUsage{PromptTokens: e.Usage.Input, CompletionTokens: e.Usage.Output, TotalTokens: e.Usage.Input + e.Usage.Output, PromptTokenDetails: schema.PromptTokenDetails{CachedTokens: e.Usage.CacheRead, CacheWriteTokens: e.Usage.CacheCreation}}}
 		}
 	case DialectGemini:
 		var r struct {

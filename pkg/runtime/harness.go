@@ -2,48 +2,92 @@ package runtime
 
 import (
 	"context"
+	"fmt"
+	"path/filepath"
 
 	"github.com/cloudwego/eino/adk"
 	"github.com/cloudwego/eino/components/model"
 	"github.com/cloudwego/eino/components/tool"
 	"github.com/cloudwego/eino/compose"
+	"github.com/cloudwego/eino/schema"
 
+	"github.com/LLLin000/AsterNous/pkg/compaction"
+	"github.com/LLLin000/AsterNous/pkg/control"
+	"github.com/LLLin000/AsterNous/pkg/skills"
 	"github.com/LLLin000/AsterNous/pkg/source"
 	"github.com/LLLin000/AsterNous/pkg/tx"
 )
 
 type HarnessConfig struct {
 	VaultRoot   string
+	SessionID   string
 	Model       model.ToolCallingChatModel
 	Doc         *tx.LiveDocument
 	Gate        *tx.HarnessGate
 	Router      *source.Router
+	Skills      *skills.Registry
 	Instruction string
 }
 
 type ScientificHarness struct {
-	Agent  *adk.ChatModelAgent
-	Runner *adk.Runner
-	Store  *tx.DiskCheckPointStore
-	Viz    *VizTool
+	Agent    *adk.ChatModelAgent
+	Runner   *adk.Runner
+	Store    *tx.DiskCheckPointStore
+	Viz      *VizTool
+	Skills   *skills.Registry
+	Bus      *control.EventBus
+	Steering *control.SteeringQueue
+	Doom     *control.DoomLoopGuard
+	Budget   *control.BudgetGuard
+	Tree     *tx.SessionTree
+	Trace    *tx.TraceLogger
+	Comp     *compaction.Compactor
 }
 
 func NewScientificHarness(ctx context.Context, cfg HarnessConfig) (*ScientificHarness, error) {
-	if cfg.Instruction == "" {
-		cfg.Instruction = "You are AsterNous, a Scientific Design Harness. Use read, calc, viz, and edit."
+	reg := cfg.Skills
+	if reg == nil {
+		var err error
+		reg, err = skills.NewRegistry(filepath.Join(cfg.VaultRoot, ".asterlab", "skills"))
+		if err != nil {
+			return nil, err
+		}
 	}
-	viz := NewVizTool()
+	skillIdx, err := reg.ReadURI("skill://index")
+	if err != nil {
+		return nil, err
+	}
+	instr := cfg.Instruction
+	if instr == "" {
+		instr = BuildStaticPrefix(skillIdx)
+	}
+
+	bus := control.NewEventBus()
+	doom := control.NewDoomLoopGuard(3)
+	budget := control.NewBudgetGuard(control.BudgetConfig{})
+	sid := cfg.SessionID
+	if sid == "" {
+		sid = "default"
+	}
+	tree, err := tx.OpenSessionTree(cfg.VaultRoot, sid)
+	if err != nil {
+		return nil, err
+	}
+	trace := tx.NewTraceLogger(cfg.VaultRoot, sid)
+
+	tt := &toolTelemetry{Bus: bus, Doom: doom, Budget: budget, Trace: trace}
+	viz := NewVizTool(tt)
 	tools := []tool.BaseTool{
-		&ReadTool{Router: cfg.Router},
-		&CalcTool{},
+		&ReadTool{Router: cfg.Router, Doc: cfg.Doc, Skills: reg, Telemetry: tt},
+		&CalcTool{Telemetry: tt},
 		viz,
-		&EditTool{Doc: cfg.Doc, Gate: cfg.Gate},
+		&EditTool{Doc: cfg.Doc, Gate: cfg.Gate, Telemetry: tt},
 	}
 
 	agent, err := adk.NewChatModelAgent(ctx, &adk.ChatModelAgentConfig{
 		Name:        "asternous",
 		Description: "AsterLab Scientific Design Harness",
-		Instruction: cfg.Instruction,
+		Instruction: instr,
 		Model:       cfg.Model,
 		ToolsConfig: adk.ToolsConfig{
 			ToolsNodeConfig: compose.ToolsNodeConfig{
@@ -61,11 +105,84 @@ func NewScientificHarness(ctx context.Context, cfg HarnessConfig) (*ScientificHa
 		CheckPointStore: store,
 	})
 	return &ScientificHarness{
-		Agent:  agent,
-		Runner: runner,
-		Store:  store,
-		Viz:    viz,
+		Agent:    agent,
+		Runner:   runner,
+		Store:    store,
+		Viz:      viz,
+		Skills:   reg,
+		Bus:      bus,
+		Steering: control.NewSteeringQueue(),
+		Doom:     doom,
+		Budget:   budget,
+		Tree:     tree,
+		Trace:    trace,
+		Comp:     compaction.NewCompactor(compaction.Config{}),
 	}, nil
+}
+
+// CompactHistory compacts conversation messages while anchoring L1 invariants
+// from WorkspaceLedger so units, sample counts, constraints, and rejected
+// options are never dropped.
+func (h *ScientificHarness) CompactHistory(ctx context.Context, messages []*schema.Message, wl *WorkspaceLedger, extra []compaction.Invariant) (*compaction.CompactionResult, error) {
+	pinned := append([]compaction.Invariant(nil), extra...)
+	if wl != nil {
+		for _, e := range wl.Entries {
+			switch e.Kind {
+			case StateUserConstraint:
+				pinned = append(pinned, compaction.Invariant{Kind: "user_constraint", Value: e.Summary, Source: "workspace"})
+			case StateConfirmedDecision:
+				pinned = append(pinned, compaction.Invariant{Kind: "confirmed_decision", Value: e.Summary, Source: "workspace"})
+			case StateOpenQuestion:
+				pinned = append(pinned, compaction.Invariant{Kind: "open_question", Value: e.Summary, Source: "workspace"})
+			case StateRejectedOption:
+				pinned = append(pinned, compaction.Invariant{Kind: "rejected_option", Value: e.Summary, Source: "workspace"})
+			}
+		}
+	}
+	return h.Comp.Compact(ctx, messages, pinned)
+}
+
+// RunResearchSubContext executes an isolated read-only sub-context (read + calc
+// only, zero edit permission) to digest multi-source evidence without polluting
+// the main conversation window.
+func RunResearchSubContext(ctx context.Context, m model.ToolCallingChatModel, router *source.Router, reg *skills.Registry, query string) (string, error) {
+	tools := []tool.BaseTool{
+		&ReadTool{Router: router, Skills: reg},
+		&CalcTool{},
+	}
+	agent, err := adk.NewChatModelAgent(ctx, &adk.ChatModelAgentConfig{
+		Name:        "asternous-research-subcontext",
+		Description: "Read-only evidence synthesis sub-context",
+		Instruction: "Read-only research sub-context. Use read and calc to verify evidence with verbatim quotes. Never fabricate citations.",
+		Model:       m,
+		ToolsConfig: adk.ToolsConfig{
+			ToolsNodeConfig: compose.ToolsNodeConfig{
+				Tools: tools,
+			},
+		},
+	})
+	if err != nil {
+		return "", err
+	}
+	runner := adk.NewRunner(ctx, adk.RunnerConfig{Agent: agent})
+	iter := runner.Query(ctx, query)
+	var last string
+	for {
+		ev, ok := iter.Next()
+		if !ok {
+			break
+		}
+		if ev.Err != nil {
+			return "", ev.Err
+		}
+		if ev.Output != nil && ev.Output.MessageOutput != nil && ev.Output.MessageOutput.Message != nil {
+			last = ev.Output.MessageOutput.Message.Content
+		}
+	}
+	if last == "" {
+		return "", fmt.Errorf("research sub-context produced empty output")
+	}
+	return last, nil
 }
 
 func ExtractToolInterruptID(ev *adk.AgentEvent) string {

@@ -91,10 +91,26 @@ func (wl *WorkspaceLedger) Upsert(entry WorkspaceEntry) error {
 	return os.Rename(tmp, wl.path)
 }
 
-// AssembleContext builds L0-L5 scientific context while anchoring L1 invariants
-// (UserConstraint, ConfirmedDecision, OpenQuestion, RejectedOption) and surfacing
-// LiveDocument dirty/undo notices.
-func AssembleContext(wl *WorkspaceLedger, doc *tx.LiveDocument, focusStep string) (string, tx.ContextNotice, error) {
+// BuildStaticPrefix constructs the byte-immutable cold system prefix for
+// KV-cache stability: L0 rules + Level 1 Skill index only (no timestamps,
+// hashes, dirty flags, or mutable workspace entries).
+func BuildStaticPrefix(skillIndex string) string {
+	var b strings.Builder
+	b.WriteString("## L0 · AsterNous Scientific Harness Rules\n")
+	b.WriteString("Use the 4 orthogonal primitives (read, edit, calc, viz).\n")
+	b.WriteString("Never fabricate numbers, citations, DOIs, or RRIDs. Never do unit conversions mentally; use calc.\n")
+	if strings.TrimSpace(skillIndex) != "" {
+		b.WriteString("\n")
+		b.WriteString(strings.TrimSpace(skillIndex))
+		b.WriteByte('\n')
+	}
+	return b.String()
+}
+
+// BuildTailReminder constructs the hot tail <system-reminder> appended to the
+// latest user turn so KV-cache prefixes remain intact while keeping L1 invariants
+// and L2 LiveDocument status salient.
+func BuildTailReminder(wl *WorkspaceLedger, doc *tx.LiveDocument, focusStep string) (string, tx.ContextNotice, error) {
 	var notice tx.ContextNotice
 	if doc != nil {
 		var err error
@@ -105,9 +121,7 @@ func AssembleContext(wl *WorkspaceLedger, doc *tx.LiveDocument, focusStep string
 	}
 
 	var b strings.Builder
-	b.WriteString("## L0 · Scientific Harness Rules\n")
-	b.WriteString("Use orthogonal primitives (read, edit, calc, viz). Never fabricate numbers or citations.\n\n")
-
+	b.WriteString("<system-reminder>\n")
 	if wl != nil {
 		b.WriteString(fmt.Sprintf("## L1 · Scientific Design Workspace (%s)\n", wl.DocID))
 		if wl.Goal != "" {
@@ -123,22 +137,28 @@ func AssembleContext(wl *WorkspaceLedger, doc *tx.LiveDocument, focusStep string
 				b.WriteByte('\n')
 			}
 		}
-		b.WriteByte('\n')
 	}
-
 	if doc != nil {
 		b.WriteString("## L2 · LiveDocument State\n")
 		b.WriteString(fmt.Sprintf("- Path: %s\n- DiskHash: %s\n- Dirty: %v\n", doc.Path, doc.DiskHash, doc.Dirty))
 		if notice.Message != "" {
 			b.WriteString(fmt.Sprintf("- Notice: %s\n", notice.Message))
 		}
-		b.WriteByte('\n')
 	}
-
 	if focusStep != "" {
 		b.WriteString("## L3 · Focus\n")
 		b.WriteString(focusStep + "\n")
 	}
-
+	b.WriteString("</system-reminder>")
 	return b.String(), notice, nil
+}
+
+// AssembleContext combines the cold prefix and hot tail reminder for callers
+// inspecting the full effective context.
+func AssembleContext(wl *WorkspaceLedger, doc *tx.LiveDocument, focusStep string) (string, tx.ContextNotice, error) {
+	tail, notice, err := BuildTailReminder(wl, doc, focusStep)
+	if err != nil {
+		return "", notice, err
+	}
+	return BuildStaticPrefix("") + "\n" + tail, notice, nil
 }

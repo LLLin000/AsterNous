@@ -42,12 +42,23 @@ type (
 	MCPServerCfg   = mcp.ServerConfig
 	MCPRegistry    = mcp.Registry
 	SkillsRegistry = skills.Registry
+	WorkspaceEntry = runtime.WorkspaceEntry
+	InfoStateKind  = runtime.InfoStateKind
 )
 
 const (
 	DialectOpenAI    = model.DialectOpenAI
 	DialectAnthropic = model.DialectAnthropic
 	DialectGemini    = model.DialectGemini
+
+	StateConfirmedFact     = runtime.StateConfirmedFact
+	StateUserConstraint    = runtime.StateUserConstraint
+	StateCandidateOption   = runtime.StateCandidateOption
+	StateEvidenceRef       = runtime.StateEvidenceRef
+	StateAISuggestion      = runtime.StateAISuggestion
+	StateConfirmedDecision = runtime.StateConfirmedDecision
+	StateOpenQuestion      = runtime.StateOpenQuestion
+	StateRejectedOption    = runtime.StateRejectedOption
 )
 
 func OpenSession(ctx context.Context, cfg SessionConfig) (*Session, error) {

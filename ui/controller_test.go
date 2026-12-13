@@ -5,10 +5,13 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/LLLin000/AsterCore/asterviz"
 	"github.com/LLLin000/AsterUI/agent"
 
 	asternous "github.com/LLLin000/AsterNous"
@@ -185,5 +188,85 @@ func TestLiveControllerApprovalAndCancel(t *testing.T) {
 	}
 	if err := ctrl.Close(); err != nil {
 		t.Fatalf("second Close: %v", err)
+	}
+}
+
+func TestLiveControllerWave3A_LedgerSceneMutateRestoreAndEnvFallback(t *testing.T) {
+	// Ensure explicit env fallback works in-memory without persisting the key.
+	for _, k := range []string{"ASTERNOUS_API_KEY", "DEEPSEEK_API_KEY", "OPENAI_API_KEY", "OPENROUTER_API_KEY"} {
+		t.Setenv(k, "")
+	}
+	t.Setenv("ASTERNOUS_API_KEY", "env-fallback-key")
+
+	vault := t.TempDir()
+	docPath := filepath.Join(vault, "exp.asterml")
+	if err := os.WriteFile(docPath, []byte("title: Test\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	store1 := NewChatStore()
+	ctrl1 := NewLiveController(store1, ControllerConfig{
+		VaultRoot: vault,
+		SessionID: "sess-w3a",
+		DocID:     "exp-01",
+		Goal:      "wave3a",
+		DocPath:   docPath,
+	})
+	st := DefaultSettings()
+	if err := ctrl1.ApplySettings(context.Background(), st); err != nil {
+		t.Fatalf("ApplySettings with env fallback failed: %v", err)
+	}
+	if store1.APIKey() != "" {
+		t.Fatalf("env fallback must stay in-memory and not mutate store.APIKey()")
+	}
+
+	// Upsert a CandidateOption then promote it via OnUpsertLedger.
+	if err := store1.OnUpsertLedger(asternous.WorkspaceEntry{
+		ID:      "cand-1",
+		Kind:    asternous.StateCandidateOption,
+		Summary: "96-well plate",
+	}); err != nil {
+		t.Fatalf("OnUpsertLedger: %v", err)
+	}
+	waitFor(t, "ledger updated from bus", func() bool {
+		l := store1.Ledger.Peek()
+		return len(l) == 1 && l[0].Kind == asternous.StateCandidateOption
+	})
+
+	// Mutate a scene via OnMutateScene so it persists to .scenes.json.
+	sc, err := asterviz.ComposeInteractiveScene("sc-w3a", []byte(`{"id":"sc-w3a","title":"Dilution","size":"small","inputs":[{"id":"n","label":"N","value":4,"step":1}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap, _ := sc.SnapshotJSON()
+	if err := store1.OnMutateScene("sc-w3a", string(snap)); err != nil {
+		t.Fatalf("OnMutateScene: %v", err)
+	}
+	if err := ctrl1.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Restarted controller/store on same VaultRoot + SessionID + DocID + DocPath
+	// must immediately hydrate both Ledger and restored scenes.
+	store2 := NewChatStore()
+	ctrl2 := NewLiveController(store2, ControllerConfig{
+		VaultRoot: vault,
+		SessionID: "sess-w3a",
+		DocID:     "exp-01",
+		Goal:      "wave3a",
+		DocPath:   docPath,
+	})
+	defer func() { _ = ctrl2.Close() }()
+	if err := ctrl2.ApplySettings(context.Background(), st); err != nil {
+		t.Fatalf("reopened ApplySettings: %v", err)
+	}
+	if len(store2.Ledger.Peek()) != 1 || store2.Ledger.Peek()[0].ID != "cand-1" {
+		t.Fatalf("expected hydrated ledger on restart, got %+v", store2.Ledger.Peek())
+	}
+	if len(store2.Turns.Peek()) == 0 || store2.sceneCards["sc-w3a"] == nil {
+		t.Fatalf("expected restored scene sc-w3a mounted immediately on restart")
+	}
+	if store2.sceneCards["sc-w3a"].Scene.Inputs["n"].Value != 4 {
+		t.Fatalf("expected restored scene value n=4, got %v", store2.sceneCards["sc-w3a"].Scene.Inputs["n"].Value)
 	}
 }

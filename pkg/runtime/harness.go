@@ -28,6 +28,7 @@ type HarnessConfig struct {
 	Host            *host.Host
 	Doc             *tx.LiveDocument
 	Gate            *tx.HarnessGate
+	Workspace       *WorkspaceLedger
 	Router          *source.Router
 	Skills          *skills.Registry
 	MCP             *mcp.Registry
@@ -103,10 +104,10 @@ func NewScientificHarness(ctx context.Context, cfg HarnessConfig) (*ScientificHa
 	tt := &toolTelemetry{Bus: bus, Doom: doom, Budget: budget, Trace: trace}
 	viz := &VizTool{Viz: effectiveHost.Viz, Telemetry: tt}
 	tools := []tool.BaseTool{
-		&ReadTool{Router: cfg.Router, Doc: cfg.Doc, Docs: effectiveHost.Docs, Workspace: effectiveHost.Workspace, Skills: reg, MCP: mcpReg, SpillMaxByte: 16384, Telemetry: tt},
+		&ReadTool{Router: cfg.Router, Doc: cfg.Doc, Docs: effectiveHost.Docs, Workspace: effectiveHost.Workspace, WorkspaceLedger: cfg.Workspace, Skills: reg, MCP: mcpReg, SpillMaxByte: 16384, Telemetry: tt},
 		&CalcTool{Compute: effectiveHost.Compute, Telemetry: tt},
 		viz,
-		&EditTool{Doc: cfg.Doc, Docs: effectiveHost.Docs, Gate: cfg.Gate, Telemetry: tt},
+		&EditTool{Doc: cfg.Doc, Docs: effectiveHost.Docs, Gate: cfg.Gate, WorkspaceLedger: cfg.Workspace, Telemetry: tt},
 	}
 
 	agent, err := adk.NewChatModelAgent(ctx, &adk.ChatModelAgentConfig{

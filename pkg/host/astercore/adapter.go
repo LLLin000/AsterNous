@@ -37,6 +37,7 @@ var (
 	_ host.VizHost        = (*coreHost)(nil)
 	_ host.StateVizHost   = (*coreHost)(nil)
 	_ host.SceneStoreHost = (*coreHost)(nil)
+	_ host.SceneMutateHost = (*coreHost)(nil)
 	_ host.WorkspaceHost  = (*coreHost)(nil)
 )
 
@@ -378,18 +379,28 @@ func (h *coreHost) Eval(expr string, vars map[string]host.QuantityInput, display
 // --- VizHost ---
 
 func (h *coreHost) Catalog() (string, error) {
+	vizCat := asterviz.BuiltinCapabilityCatalog()
+	catBytes, err := json.Marshal(vizCat)
+	if err != nil {
+		return "", err
+	}
+	var out map[string]any
+	if err := json.Unmarshal(catBytes, &out); err != nil {
+		return "", err
+	}
 	reg := asterdoc.BuiltinRegistry()
 	descs := reg.Descriptors()
-	items := make([]map[string]any, 0, len(descs))
+	docModules := make([]map[string]any, 0, len(descs))
 	for _, d := range descs {
-		items = append(items, map[string]any{
+		docModules = append(docModules, map[string]any{
 			"name":        d.Kind,
 			"schema":      d.Schema,
 			"category":    d.Category,
 			"description": d.Description,
 		})
 	}
-	b, err := json.Marshal(items)
+	out["doc_modules"] = docModules
+	b, err := json.Marshal(out)
 	if err != nil {
 		return "", err
 	}
@@ -398,6 +409,16 @@ func (h *coreHost) Catalog() (string, error) {
 
 func (h *coreHost) Schema(component string) (string, error) {
 	want := strings.ToLower(strings.TrimSpace(component))
+	if want == "" {
+		b, err := asterviz.InteractiveSceneSchemaJSON()
+		if err != nil {
+			return "", err
+		}
+		return string(b), nil
+	}
+	if b, err := asterviz.ComponentSchemaJSON(want); err == nil {
+		return string(b), nil
+	}
 	for _, d := range asterdoc.BuiltinRegistry().Descriptors() {
 		if strings.EqualFold(d.Kind, want) {
 			b, err := json.Marshal(d)
@@ -408,6 +429,24 @@ func (h *coreHost) Schema(component string) (string, error) {
 		}
 	}
 	return h.fallback.Viz.Schema(component)
+}
+
+func (h *coreHost) ReplaceSceneSnapshot(sceneID string, snapshotJSON []byte) (string, error) {
+	sc, err := asterviz.ComposeInteractiveScene(sceneID, snapshotJSON)
+	if err != nil {
+		return "", err
+	}
+	h.mu.Lock()
+	if h.scenes == nil {
+		h.scenes = make(map[string]*asterviz.InteractiveScene)
+	}
+	h.scenes[sceneID] = sc
+	h.mu.Unlock()
+	b, err := sc.SnapshotJSON()
+	if err != nil {
+		return "", err
+	}
+	return string(b), nil
 }
 
 func (h *coreHost) Compose(sceneID string, specJSON json.RawMessage) (string, error) {

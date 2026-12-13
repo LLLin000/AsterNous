@@ -25,11 +25,13 @@ const (
 )
 
 type WorkspaceEntry struct {
-	ID        string        `json:"id"`
-	Kind      InfoStateKind `json:"kind"`
-	Summary   string        `json:"summary"`
-	SourceURI string        `json:"source_uri,omitempty"`
-	UpdatedAt string        `json:"updated_at"`
+	ID            string        `json:"id"`
+	Kind          InfoStateKind `json:"kind"`
+	Summary       string        `json:"summary"`
+	SourceURI     string        `json:"source_uri,omitempty"`
+	LinkedBlockID string        `json:"linked_block_id,omitempty"`
+	Resolved      bool          `json:"resolved,omitempty"`
+	UpdatedAt     string        `json:"updated_at"`
 }
 
 // WorkspaceLedger persists the 8 scientific design states per document under
@@ -62,6 +64,9 @@ func OpenWorkspaceLedger(vaultRoot, docID, goal string) (*WorkspaceLedger, error
 }
 
 func (wl *WorkspaceLedger) Upsert(entry WorkspaceEntry) error {
+	if wl == nil {
+		return fmt.Errorf("workspace ledger is nil")
+	}
 	entry.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
 	replaced := false
 	for i := range wl.Entries {
@@ -74,6 +79,53 @@ func (wl *WorkspaceLedger) Upsert(entry WorkspaceEntry) error {
 	if !replaced {
 		wl.Entries = append(wl.Entries, entry)
 	}
+	return wl.save()
+}
+
+func (wl *WorkspaceLedger) Remove(id string) error {
+	if wl == nil {
+		return fmt.Errorf("workspace ledger is nil")
+	}
+	if id == "" {
+		return fmt.Errorf("entry id is required")
+	}
+	next := make([]WorkspaceEntry, 0, len(wl.Entries))
+	removed := false
+	for _, e := range wl.Entries {
+		if e.ID == id {
+			removed = true
+			continue
+		}
+		next = append(next, e)
+	}
+	if !removed {
+		return nil
+	}
+	wl.Entries = next
+	return wl.save()
+}
+
+func (wl *WorkspaceLedger) Filter(kind InfoStateKind) []WorkspaceEntry {
+	if wl == nil {
+		return nil
+	}
+	var out []WorkspaceEntry
+	for _, e := range wl.Entries {
+		if e.Kind == kind {
+			out = append(out, e)
+		}
+	}
+	return out
+}
+
+func (wl *WorkspaceLedger) SnapshotJSON() ([]byte, error) {
+	if wl == nil {
+		return []byte("{}"), nil
+	}
+	return json.MarshalIndent(wl, "", "  ")
+}
+
+func (wl *WorkspaceLedger) save() error {
 	if wl.path == "" {
 		return nil
 	}
@@ -100,6 +152,7 @@ func BuildStaticPrefix(skillIndex string) string {
 	b.WriteString("Use the 4 orthogonal primitives (read, edit, calc, viz).\n")
 	b.WriteString("Never fabricate numbers, citations, DOIs, or RRIDs. Never do unit conversions mentally; use calc.\n")
 	b.WriteString("Read built-in workspace state via read (calendar://, pantry://, vivarium://, timer://, vault://index, cmd://list, cmd://describe/<id>); execute structured document commands in-process via edit command_id ops (never shell/CLI).\n")
+	b.WriteString("Use read(\"ledger://current\") and edit(uri=\"ledger://current\", ...) to track facts, constraints, evidence, candidates, open questions, and confirmed decisions; use viz(action=\"schema\") before composing complex scenes.\n")
 	if strings.TrimSpace(skillIndex) != "" {
 		b.WriteString("\n")
 		b.WriteString(strings.TrimSpace(skillIndex))
@@ -129,11 +182,17 @@ func BuildTailReminder(wl *WorkspaceLedger, doc *tx.LiveDocument, focusStep stri
 			b.WriteString(fmt.Sprintf("- Goal: %s\n", wl.Goal))
 		}
 		for _, e := range wl.Entries {
+			if e.Resolved {
+				continue
+			}
 			switch e.Kind {
-			case StateUserConstraint, StateConfirmedDecision, StateOpenQuestion, StateRejectedOption, StateConfirmedFact:
-				b.WriteString(fmt.Sprintf("- [%s] %s", e.Kind, e.Summary))
+			case StateConfirmedFact, StateUserConstraint, StateEvidenceRef, StateCandidateOption, StateConfirmedDecision, StateOpenQuestion, StateRejectedOption:
+				b.WriteString(fmt.Sprintf("- [%s] (%s) %s", e.Kind, e.ID, e.Summary))
 				if e.SourceURI != "" {
 					b.WriteString(fmt.Sprintf(" (%s)", e.SourceURI))
+				}
+				if e.LinkedBlockID != "" {
+					b.WriteString(fmt.Sprintf(" [block:%s]", e.LinkedBlockID))
 				}
 				b.WriteByte('\n')
 			}

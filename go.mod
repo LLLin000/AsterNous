@@ -3,7 +3,7 @@ module github.com/LLLin000/AsterNous
 go 1.27.0
 
 require (
-	github.com/LLLin000/AsterCore v0.0.0-20261213132415-ef510afdbb94
+	github.com/LLLin000/AsterCore v0.0.0-20261213135730-12354fd36cc2
 	github.com/cloudwego/eino v0.9.23
 )
 

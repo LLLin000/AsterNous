@@ -16,6 +16,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/LLLin000/AsterCore/asterviz"
 	"github.com/LLLin000/AsterNous/pkg/asterml"
 	"github.com/LLLin000/AsterNous/pkg/host"
 	"github.com/LLLin000/AsterNous/pkg/scimath"
@@ -183,6 +184,13 @@ func (h *standaloneHost) Catalog() (string, error) {
 }
 
 func (h *standaloneHost) Schema(component string) (string, error) {
+	if strings.TrimSpace(component) == "" {
+		b, err := asterviz.InteractiveSceneSchemaJSON()
+		if err != nil {
+			return "", err
+		}
+		return string(b), nil
+	}
 	schemas := map[string]map[string]any{
 		"calculator": {
 			"component":   "calculator",

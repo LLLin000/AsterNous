@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -12,6 +13,7 @@ import (
 	"github.com/LLLin000/AsterUI/agent"
 
 	asternous "github.com/LLLin000/AsterNous"
+	asterhost "github.com/LLLin000/AsterNous/pkg/host"
 )
 
 // ControllerConfig configures a LiveController.
@@ -63,6 +65,13 @@ func NewLiveController(store *ChatStore, cfg ControllerConfig) *LiveController {
 	store.OnPatchSceneState = func(sceneID, stateID string, value any) (string, error) {
 		return ctrl.PatchSceneState(sceneID, stateID, value)
 	}
+	store.OnMutateScene = func(sceneID, snapshotJSON string) error {
+		_, err := ctrl.MutateScene(sceneID, snapshotJSON)
+		return err
+	}
+	store.OnUpsertLedger = func(entry asternous.WorkspaceEntry) error {
+		return ctrl.UpsertLedgerEntry(entry)
+	}
 	store.OnTestConnection = func(st SettingsState) {
 		go func() {
 			_, _ = ctrl.TestConnection(ctrl.ctx, st)
@@ -84,13 +93,26 @@ func (c *LiveController) session() *asternous.Session {
 	return c.sess
 }
 
+func (c *LiveController) effectiveAPIKey() string {
+	if k := c.store.APIKey(); k != "" {
+		return k
+	}
+	for _, envName := range []string{"ASTERNOUS_API_KEY", "DEEPSEEK_API_KEY", "OPENAI_API_KEY", "OPENROUTER_API_KEY"} {
+		if v := strings.TrimSpace(os.Getenv(envName)); v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
 // ApplySettings (re)opens the live session from st. Raw keys are read from
-// the store under its mutex and never logged or serialized here.
+// the store under its mutex (or env fallback in memory) and never logged or serialized here.
 func (c *LiveController) ApplySettings(ctx context.Context, st SettingsState) error {
 	if ctx == nil {
 		ctx = c.ctx
 	}
-	if c.store.APIKey() == "" {
+	apiKey := c.effectiveAPIKey()
+	if apiKey == "" {
 		// Still persist settings so the UI reflects the save; opening is
 		// deferred until a key exists (Send reports an informative error).
 		c.store.Settings.Set(st)
@@ -99,7 +121,7 @@ func (c *LiveController) ApplySettings(ctx context.Context, st SettingsState) er
 	primary, err := asternous.NewModel(asternous.ModelConfig{
 		Dialect:           st.Dialect,
 		BaseURL:           st.BaseURL,
-		APIKey:            c.store.APIKey(),
+		APIKey:            apiKey,
 		Model:             st.ModelID,
 		EnablePromptCache: true,
 		PromptCacheKey:    c.cfg.SessionID,
@@ -112,7 +134,7 @@ func (c *LiveController) ApplySettings(ctx context.Context, st SettingsState) er
 		fb, err := asternous.NewModel(asternous.ModelConfig{
 			Dialect:           st.Dialect,
 			BaseURL:           st.BaseURL,
-			APIKey:            c.store.APIKey(),
+			APIKey:            apiKey,
 			Model:             st.FailoverModel,
 			EnablePromptCache: true,
 			PromptCacheKey:    c.cfg.SessionID,
@@ -180,6 +202,14 @@ func (c *LiveController) ApplySettings(ctx context.Context, st SettingsState) er
 	c.postFn()(func() {
 		unsub := c.store.BindBus(sess.Harness.Bus, c.postFn())
 		c.store.HydratePending(sess.PendingApproval())
+		c.store.Ledger.Set(sess.LedgerSnapshot())
+		if sess.Host != nil && sess.Host.Viz != nil {
+			if sh, ok := sess.Host.Viz.(asterhost.SceneStoreHost); ok {
+				if raw, err := sh.SnapshotScenes(); err == nil && len(raw) > 0 {
+					c.store.HydrateScenes(raw)
+				}
+			}
+		}
 		c.mu.Lock()
 		c.unsub = unsub
 		c.mu.Unlock()
@@ -203,7 +233,7 @@ func (c *LiveController) TestConnection(ctx context.Context, st SettingsState) (
 	if ctx == nil {
 		ctx = c.ctx
 	}
-	key := c.store.APIKey()
+	key := c.effectiveAPIKey()
 	if key == "" {
 		err := errNoAPIKey
 		c.store.ConnStatus.Set("error")
@@ -299,6 +329,26 @@ func (c *LiveController) PatchSceneState(sceneID, stateID string, value any) (st
 		return "", errors.New("no live session: configure a model key first")
 	}
 	return sess.PatchSceneState(sceneID, stateID, value)
+}
+
+// MutateScene replaces/recomposes a live scene from a full snapshot JSON
+// via the session: persists .scenes.json and broadcasts EventSceneUpdated.
+func (c *LiveController) MutateScene(sceneID, snapshotJSON string) (string, error) {
+	sess := c.session()
+	if sess == nil {
+		return "", errors.New("no live session: configure a model key first")
+	}
+	return sess.MutateScene(sceneID, []byte(snapshotJSON))
+}
+
+// UpsertLedgerEntry upserts a WorkspaceEntry into the active session's
+// WorkspaceLedger and broadcasts EventLedgerUpdated.
+func (c *LiveController) UpsertLedgerEntry(entry asternous.WorkspaceEntry) error {
+	sess := c.session()
+	if sess == nil {
+		return errors.New("no live session: configure a model key first")
+	}
+	return sess.UpsertLedgerEntry(entry)
 }
 
 // SwitchSession points the controller at a different persisted session id,

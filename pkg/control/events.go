@@ -22,6 +22,7 @@ const (
 	EventTurnCancelled     EventKind = "TurnCancelled"
 	EventError             EventKind = "Error"
 	EventSceneUpdated      EventKind = "SceneUpdated"
+	EventLedgerUpdated     EventKind = "LedgerUpdated"
 )
 
 // HarnessEvent is the single strong-typed event stream consumed by UI (§3.1).
@@ -44,6 +45,7 @@ type HarnessEvent struct {
 	SceneID       string // SceneUpdated: scene identifier
 	SceneRevision uint64 // SceneUpdated: monotonic authoritative scene revision
 	SceneJSON     string // SceneUpdated: recomposable evaluated scene snapshot JSON
+	LedgerJSON    string // LedgerUpdated: serialized WorkspaceLedger JSON
 }
 
 // EventBus is a thread-safe fan-out bus. Publish never blocks: a slow

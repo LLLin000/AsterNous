@@ -4,7 +4,9 @@
 package ui
 
 import (
+	"encoding/json"
 	"fmt"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -112,6 +114,8 @@ type ChatStore struct {
 	MobileInDetail   *ui.Signal[bool]
 	Sessions         *ui.Signal[[]SessionMeta]
 	ActiveSessionID  *ui.Signal[string]
+	Ledger           *ui.Signal[[]asternous.WorkspaceEntry]
+	LedgerExpanded   *ui.Signal[bool]
 	Attachments      *ui.Signal[[]PendingAttachment]
 	AttachmentChips  *ui.Signal[[]agent.AttachmentChip]
 	SelectedModel    *ui.Signal[string]
@@ -126,6 +130,8 @@ type ChatStore struct {
 	// and returns the updated authoritative snapshot JSON (or error).
 	OnPatchScene      func(sceneID, inputID string, value float64) (string, error)
 	OnPatchSceneState func(sceneID, stateID string, value any) (string, error)
+	OnMutateScene     func(sceneID, snapshotJSON string) error
+	OnUpsertLedger    func(asternous.WorkspaceEntry) error
 }
 
 // NewChatStore creates a reactive ChatStore ready for headless tests or MyGo rendering.
@@ -147,6 +153,8 @@ func NewChatStore() *ChatStore {
 		MobileInDetail:  ui.NewSignal(false),
 		Sessions:        ui.NewSignalFunc[[]SessionMeta](nil, nil),
 		ActiveSessionID: ui.NewSignal("default"),
+		Ledger:          ui.NewSignalFunc[[]asternous.WorkspaceEntry](nil, nil),
+		LedgerExpanded:  ui.NewSignal(false),
 		Attachments:     ui.NewSignalFunc[[]PendingAttachment](nil, nil),
 		AttachmentChips: ui.NewSignalFunc[[]agent.AttachmentChip](nil, nil),
 		SelectedModel:   ui.NewSignal(def.ModelID),
@@ -268,6 +276,10 @@ func (s *ChatStore) ApplyEvent(ev control.HarnessEvent) {
 
 	if ev.Kind == control.EventSceneUpdated {
 		s.applySceneUpdatedLocked(ev)
+		return
+	}
+	if ev.Kind == control.EventLedgerUpdated {
+		s.applyLedgerUpdatedLocked(ev.LedgerJSON)
 		return
 	}
 	turnID := ev.TurnID
@@ -562,6 +574,7 @@ func (s *ChatStore) applySceneUpdatedLocked(ev control.HarnessEvent) {
 	cardState := NewSceneCardState(sc)
 	cardState.OnPatch = s.OnPatchScene
 	cardState.OnPatchState = s.OnPatchSceneState
+	cardState.OnSceneMutated = s.OnMutateScene
 	s.sceneCards[ev.SceneID] = cardState
 	tm.UpsertPart(agent.TurnPart{
 		ID:   "scene:" + ev.SceneID,
@@ -571,6 +584,67 @@ func (s *ChatStore) applySceneUpdatedLocked(ev control.HarnessEvent) {
 			RenderInteractiveSceneCard(components.Tokens(), cardState, s.OnInsertAsterML)
 		},
 	})
+}
+
+func (s *ChatStore) applyLedgerUpdatedLocked(raw string) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return
+	}
+	if strings.HasPrefix(trimmed, "[") {
+		var entries []asternous.WorkspaceEntry
+		if err := json.Unmarshal([]byte(trimmed), &entries); err == nil {
+			s.Ledger.Set(entries)
+		}
+		return
+	}
+	var wl struct {
+		Entries []asternous.WorkspaceEntry `json:"entries"`
+	}
+	if err := json.Unmarshal([]byte(trimmed), &wl); err == nil {
+		s.Ledger.Set(wl.Entries)
+	}
+}
+
+// HydrateScenes mounts restored scenes from SceneStoreHost.SnapshotScenes() JSON
+// onto the latest assistant turn (or a "restored-scenes" turn if none exists).
+func (s *ChatStore) HydrateScenes(raw []byte) {
+	if len(raw) == 0 {
+		return
+	}
+	var scenes map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &scenes); err != nil || len(scenes) == 0 {
+		return
+	}
+	ids := make([]string, 0, len(scenes))
+	for id := range scenes {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var turnID string
+	for i := len(s.turnOrd) - 1; i >= 0; i-- {
+		if cand := s.turns[s.turnOrd[i]]; cand != nil && !cand.Mine {
+			turnID = cand.ID
+			break
+		}
+	}
+	if turnID == "" {
+		tm := s.ensureAssistantTurnLocked("restored-scenes")
+		tm.Done.Set(true)
+		tm.Status.Set(agent.StatusCompleted)
+		turnID = tm.ID
+	}
+	for _, id := range ids {
+		s.applySceneUpdatedLocked(control.HarnessEvent{
+			Kind:      control.EventSceneUpdated,
+			TurnID:    turnID,
+			SceneID:   id,
+			SceneJSON: string(scenes[id]),
+		})
+	}
 }
 
 // ClearTurns drops all turns (used on session switch; restored scenes arrive
@@ -597,6 +671,7 @@ func (s *ChatStore) AttachInteractiveScene(turnID string, sc *asterviz.Interacti
 	cardState := NewSceneCardState(sc)
 	cardState.OnPatch = s.OnPatchScene
 	cardState.OnPatchState = s.OnPatchSceneState
+	cardState.OnSceneMutated = s.OnMutateScene
 	s.sceneCards[sc.SceneID] = cardState
 	s.mu.Unlock()
 	if tm == nil {

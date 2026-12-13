@@ -128,6 +128,7 @@ func OpenSession(ctx context.Context, cfg SessionConfig) (*Session, error) {
 		Host:            effectiveHost,
 		Doc:             cfg.Doc,
 		Gate:            cfg.Gate,
+		Workspace:       wl,
 		Router:          cfg.Router,
 		Skills:          cfg.Skills,
 		MCP:             cfg.MCP,
@@ -247,6 +248,70 @@ func (s *Session) CompileSceneToAsterML(sceneID string) (string, error) {
 		return "", codedErr("NO_VIZ_HOST", "no viz host configured", "configure Host.Viz")
 	}
 	return s.Host.Viz.CompileToAsterML(sceneID)
+}
+
+// MutateScene replaces/recomposes a live scene from a full snapshot JSON,
+// persists scenes atomically, and broadcasts EventSceneUpdated.
+func (s *Session) MutateScene(sceneID string, snapshotJSON []byte) (string, error) {
+	if s.Host == nil || s.Host.Viz == nil {
+		return "", codedErr("NO_VIZ_HOST", "no viz host configured", "configure Host.Viz")
+	}
+	sm, ok := s.Host.Viz.(host.SceneMutateHost)
+	if !ok {
+		return "", codedErr("NO_SCENE_MUTATE_HOST", "host does not support scene snapshot mutation", "use astercore host")
+	}
+	out, err := sm.ReplaceSceneSnapshot(sceneID, snapshotJSON)
+	if err != nil {
+		return "", err
+	}
+	if err := s.persistScenes(); err != nil {
+		return out, err
+	}
+	var meta struct {
+		Revision uint64 `json:"revision"`
+	}
+	_ = json.Unmarshal([]byte(out), &meta)
+	s.publish(control.HarnessEvent{
+		Kind:          control.EventSceneUpdated,
+		SessionID:     s.Config.SessionID,
+		ToolName:      "viz",
+		SceneID:       sceneID,
+		SceneRevision: meta.Revision,
+		SceneJSON:     out,
+	})
+	return out, nil
+}
+
+// UpsertLedgerEntry upserts a WorkspaceEntry into the session's WorkspaceLedger
+// and publishes EventLedgerUpdated.
+func (s *Session) UpsertLedgerEntry(entry WorkspaceEntry) error {
+	if s.Workspace == nil {
+		return codedErr("LEDGER_UNAVAILABLE", "workspace ledger is not configured", "open session with DocID/VaultRoot")
+	}
+	if err := s.Workspace.Upsert(entry); err != nil {
+		return err
+	}
+	snap, err := s.Workspace.SnapshotJSON()
+	if err != nil {
+		return err
+	}
+	s.publish(control.HarnessEvent{
+		Kind:       control.EventLedgerUpdated,
+		SessionID:  s.Config.SessionID,
+		ToolName:   "edit",
+		LedgerJSON: string(snap),
+	})
+	return nil
+}
+
+// LedgerSnapshot returns a copy of all entries currently in the WorkspaceLedger.
+func (s *Session) LedgerSnapshot() []WorkspaceEntry {
+	if s.Workspace == nil || len(s.Workspace.Entries) == 0 {
+		return nil
+	}
+	out := make([]WorkspaceEntry, len(s.Workspace.Entries))
+	copy(out, s.Workspace.Entries)
+	return out
 }
 
 func (s *Session) pendingPath() string {

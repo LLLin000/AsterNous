@@ -10,7 +10,9 @@ import (
 
 	"github.com/cloudwego/eino/components/tool"
 	"github.com/cloudwego/eino/schema"
+	"github.com/eino-contrib/jsonschema"
 
+	"github.com/LLLin000/AsterCore/asterviz"
 	"github.com/LLLin000/AsterNous/pkg/asterml"
 	"github.com/LLLin000/AsterNous/pkg/compaction"
 	"github.com/LLLin000/AsterNous/pkg/control"
@@ -171,22 +173,23 @@ func (tt *toolTelemetry) recordSource(toolName, argsJSON string, start time.Time
 // --- 1. read ---
 
 type ReadTool struct {
-	Router       *source.Router
-	Doc          *tx.LiveDocument
-	Docs         host.DocumentHost
-	Workspace    host.WorkspaceHost
-	Skills       *skills.Registry
-	MCP          *mcp.Registry
-	SpillMaxByte int
-	Telemetry    *toolTelemetry
+	Router          *source.Router
+	Doc             *tx.LiveDocument
+	Docs            host.DocumentHost
+	Workspace       host.WorkspaceHost
+	WorkspaceLedger *WorkspaceLedger
+	Skills          *skills.Registry
+	MCP             *mcp.Registry
+	SpillMaxByte    int
+	Telemetry       *toolTelemetry
 }
 
 func (t *ReadTool) Info(context.Context) (*schema.ToolInfo, error) {
 	return &schema.ToolInfo{
 		Name: "read",
-		Desc: "Unified read over workspace state (cmd://, calendar://, pantry://, vivarium://, timer://, vault://index), vault://<relpath>, asterml://current/{raw|objects|graph|schedule|assess}, skill://, mcp://, source://, doi://, pmid://, pmc://, rrid://, pubchem://, https://",
+		Desc: "Unified read over workspace state (ledger://{current|open_questions|decisions|evidence|constraints|facts}, cmd://, calendar://, pantry://, vivarium://, timer://, vault://index), vault://<relpath>, asterml://current/{raw|objects|graph|schedule|assess}, skill://, mcp://, source://, doi://, pmid://, pmc://, rrid://, pubchem://, https://",
 		ParamsOneOf: schema.NewParamsOneOfByParams(map[string]*schema.ParameterInfo{
-			"uri":     {Type: schema.String, Required: true, Desc: "URI: cmd://{list|describe/<id>}, calendar://{today|upcoming|date/YYYY-MM-DD|range|all}, pantry://{all|low|expiring|expired|matched|search?q=...}, vivarium://{all|cages|alerts}, timer://active, vault://index, vault://<relpath>, asterml://current/{raw|objects|graph|schedule|assess}, skill://, mcp://, source://, doi://, pmid://, pmc://, rrid://, pubchem://, https://"},
+			"uri":     {Type: schema.String, Required: true, Desc: "URI: ledger://{current|open_questions|decisions|evidence|constraints|facts}, cmd://{list|describe/<id>}, calendar://{today|upcoming|date/YYYY-MM-DD|range|all}, pantry://{all|low|expiring|expired|matched|search?q=...}, vivarium://{all|cages|alerts}, timer://active, vault://index, vault://<relpath>, asterml://current/{raw|objects|graph|schedule|assess}, skill://, mcp://, source://, doi://, pmid://, pmc://, rrid://, pubchem://, https://"},
 			"section": {Type: schema.String, Desc: "Section heading to read within the resource"},
 			"offset":  {Type: schema.Integer, Desc: "Line/record offset"},
 			"limit":   {Type: schema.Integer, Desc: "Maximum lines/records to return"},
@@ -212,6 +215,39 @@ func (t *ReadTool) InvokableRun(ctx context.Context, argsJSON string, _ ...tool.
 	}
 	if req.URI == "" {
 		return "", t.Telemetry.record("read", argsJSON, start, codedErr("INVALID_ARGS", "uri is required", `set uri, e.g. "vault://exp.asterml"`))
+	}
+
+	if strings.HasPrefix(req.URI, "ledger://") {
+		if t.WorkspaceLedger == nil {
+			return "", t.Telemetry.record("read", argsJSON, start, codedErr("LEDGER_UNAVAILABLE", "workspace ledger is not attached", "open a session with a workspace ledger"))
+		}
+		var out string
+		switch req.URI {
+		case "ledger://current":
+			b, err := t.WorkspaceLedger.SnapshotJSON()
+			if err != nil {
+				return "", t.Telemetry.record("read", argsJSON, start, err)
+			}
+			out = string(b)
+		case "ledger://open_questions":
+			b, _ := json.MarshalIndent(map[string]any{"uri": req.URI, "entries": t.WorkspaceLedger.Filter(StateOpenQuestion)}, "", "  ")
+			out = string(b)
+		case "ledger://decisions":
+			b, _ := json.MarshalIndent(map[string]any{"uri": req.URI, "entries": t.WorkspaceLedger.Filter(StateConfirmedDecision)}, "", "  ")
+			out = string(b)
+		case "ledger://evidence":
+			b, _ := json.MarshalIndent(map[string]any{"uri": req.URI, "entries": t.WorkspaceLedger.Filter(StateEvidenceRef)}, "", "  ")
+			out = string(b)
+		case "ledger://constraints":
+			b, _ := json.MarshalIndent(map[string]any{"uri": req.URI, "entries": t.WorkspaceLedger.Filter(StateUserConstraint)}, "", "  ")
+			out = string(b)
+		case "ledger://facts":
+			b, _ := json.MarshalIndent(map[string]any{"uri": req.URI, "entries": t.WorkspaceLedger.Filter(StateConfirmedFact)}, "", "  ")
+			out = string(b)
+		default:
+			return "", t.Telemetry.record("read", argsJSON, start, codedErr("INVALID_ARGS", fmt.Sprintf("unknown ledger URI %q", req.URI), "use ledger://current, ledger://open_questions, ledger://decisions, ledger://evidence, ledger://constraints, or ledger://facts"))
+		}
+		return out, t.Telemetry.record("read", argsJSON, start, nil)
 	}
 
 	if strings.HasPrefix(req.URI, "cmd://") ||
@@ -494,73 +530,52 @@ func NewVizTool(tt *toolTelemetry) *VizTool {
 }
 
 func (t *VizTool) Info(context.Context) (*schema.ToolInfo, error) {
-	return &schema.ToolInfo{
-		Name: "viz",
-		Desc: "AsterViz v2 declarative scientific canvas (compose, patch, compile_to)",
-		ParamsOneOf: schema.NewParamsOneOfByParams(map[string]*schema.ParameterInfo{
-			"action":    {Type: schema.String, Required: true, Enum: []string{"catalog", "schema", "compose", "patch", "compile_to"}, Desc: "catalog=list components, schema=describe spec format, compose=create scene from spec, patch=set an input value, compile_to=project scene to asterml"},
-			"scene_id":  {Type: schema.String, Desc: "Scene identifier (required for compose/patch/compile_to)"},
-			"component": {Type: schema.String, Desc: "Component name for catalog/schema queries, e.g. calculator"},
-			"spec": {
-				Type: schema.Object,
-				Desc: "AsterCore asterviz.InteractiveSceneSpec for compose: {id,title,groups,inputs,derived,constraints,nodes,transfers,annotations}. inputs:[]object{id,label,value:number,unit,min:number,max:number,step:number}; derived:[]object{id,label,expr,unit}; constraints:[]object{id,label,expr,severity} (dimensional comparisons like `prep_vol <= 5 mL` must include units on both sides); nodes:[]object{id,kind(vessel|pipette|readout|chart),role(primary|secondary|supporting|context),label,bind,fill_frac}; transfers/annotations as in viz schema action.",
-				SubParams: map[string]*schema.ParameterInfo{
-					"id":     {Type: schema.String, Desc: "Scene spec id"},
-					"title":  {Type: schema.String, Desc: "Scene title"},
-					"size":   {Type: schema.String, Enum: []string{"inline", "small", "medium", "large"}, Desc: "Widget size class: inline | small | medium | large"},
-					"groups": {Type: schema.Array, Desc: "Group names", ElemInfo: &schema.ParameterInfo{Type: schema.String}},
-					"inputs": {Type: schema.Array, Desc: "Numeric inputs: [{id,label,value:number,unit,min:number,max:number,step:number}]", ElemInfo: &schema.ParameterInfo{Type: schema.Object, SubParams: map[string]*schema.ParameterInfo{
-						"id": {Type: schema.String}, "label": {Type: schema.String}, "value": {Type: schema.Number, Desc: "Initial numeric value"}, "unit": {Type: schema.String, Desc: "Unit e.g. uL, mL (empty for dimensionless counts)"}, "min": {Type: schema.Number}, "max": {Type: schema.Number}, "step": {Type: schema.Number},
-					}}},
-					"state": {Type: schema.Array, Desc: "Typed reactive state: [{id,label,type(number|quantity|bool|enum|selection|collection),value,unit,min,max,step,options,items,ephemeral}]", ElemInfo: &schema.ParameterInfo{Type: schema.Object, SubParams: map[string]*schema.ParameterInfo{
-						"id": {Type: schema.String}, "label": {Type: schema.String}, "type": {Type: schema.String, Enum: []string{"number", "quantity", "bool", "enum", "selection", "collection"}}, "unit": {Type: schema.String}, "min": {Type: schema.Number}, "max": {Type: schema.Number}, "step": {Type: schema.Number}, "ephemeral": {Type: schema.Boolean},
-					}}},
-					"derived": {Type: schema.Array, Desc: "Derived values: [{id,label,kind(''|'seq'),expr,prefix,count,unit}]", ElemInfo: &schema.ParameterInfo{Type: schema.Object, SubParams: map[string]*schema.ParameterInfo{
-						"id": {Type: schema.String}, "label": {Type: schema.String}, "kind": {Type: schema.String, Desc: "Optional 'seq' to generate S01..Snn list"}, "expr": {Type: schema.String, Desc: "Quantity-aware or ternary (cond ? a : b) expr"}, "prefix": {Type: schema.String}, "count": {Type: schema.String}, "unit": {Type: schema.String, Desc: "Display unit, e.g. mL"},
-					}}},
-					"root": {Type: schema.String, Desc: "Optional root component id for flat adjacency-list layout"},
-					"components": {Type: schema.Array, Desc: "Flat layout/control components: [{id,type(row|column|grid|wrap|repeat|number_input|segmented|checkbox|chip_select|readout|vessel|pipette|slide|plate_grid|badge),relation,role,columns,label,children,from,as,template,bindings,on_click}]", ElemInfo: &schema.ParameterInfo{Type: schema.Object, SubParams: map[string]*schema.ParameterInfo{
-						"id": {Type: schema.String}, "type": {Type: schema.String}, "relation": {Type: schema.String}, "role": {Type: schema.String}, "columns": {Type: schema.Integer}, "label": {Type: schema.String},
-					}}},
-					"constraints": {Type: schema.Array, Desc: "Constraints: [{id,label,expr,severity}] — dimensional comparisons (e.g. prep_vol <= 5 mL) must include units on both sides", ElemInfo: &schema.ParameterInfo{Type: schema.Object, SubParams: map[string]*schema.ParameterInfo{
-						"id": {Type: schema.String}, "label": {Type: schema.String}, "expr": {Type: schema.String, Desc: "Boolean expr; include units on both sides if dimensional, e.g. prep_vol <= 5 mL"}, "severity": {Type: schema.String, Desc: "warning|error"},
-					}}},
-					"nodes": {Type: schema.Array, Desc: "Nodes: [{id,kind(vessel|pipette|readout|chart),role(primary|secondary|supporting|context),label,bind,fill_frac}]", ElemInfo: &schema.ParameterInfo{Type: schema.Object, SubParams: map[string]*schema.ParameterInfo{
-						"id": {Type: schema.String}, "kind": {Type: schema.String, Enum: []string{"vessel", "pipette", "readout", "chart"}}, "role": {Type: schema.String, Enum: []string{"primary", "secondary", "supporting", "context"}}, "label": {Type: schema.String}, "bind": {Type: schema.String, Desc: "Input/derived id to bind value_label to"}, "fill_frac": {Type: schema.Number},
-					}}},
-					"transfers": {Type: schema.Array, Desc: "Transfers: [{id,from_node,from_anchor,to_node,to_anchor,label,unit,progress}]", ElemInfo: &schema.ParameterInfo{Type: schema.Object, SubParams: map[string]*schema.ParameterInfo{
-						"id": {Type: schema.String}, "from_node": {Type: schema.String}, "from_anchor": {Type: schema.String}, "to_node": {Type: schema.String}, "to_anchor": {Type: schema.String}, "label": {Type: schema.String}, "unit": {Type: schema.String}, "progress": {Type: schema.Number},
-					}}},
-					"annotations": {Type: schema.Array, Desc: "Annotations: [{id,target_node,anchor,text,priority}]", ElemInfo: &schema.ParameterInfo{Type: schema.Object, SubParams: map[string]*schema.ParameterInfo{
-						"id": {Type: schema.String}, "target_node": {Type: schema.String}, "anchor": {Type: schema.String}, "text": {Type: schema.String}, "priority": {Type: schema.Integer},
-					}}},
-				},
+	specSchema := asterviz.InteractiveSceneJSONSchema()
+	root := map[string]any{
+		"type":     "object",
+		"required": []string{"action"},
+		"properties": map[string]any{
+			"action": map[string]any{
+				"type":        "string",
+				"enum":        []string{"catalog", "schema", "compose", "patch", "compile_to"},
+				"description": "catalog=list components, schema=describe spec format, compose=create scene from spec, patch=set an input/state value, compile_to=project scene to asterml",
 			},
-			"input_id": {Type: schema.String, Desc: "Input or state id to patch (patch action)"},
-			"state_id": {Type: schema.String, Desc: "Alias for input_id when patching typed state"},
-			"value":    {Type: schema.String, Desc: "New value for input_id/state_id (JSON number, boolean, or string)"},
-		}),
-	}, nil
-}
-
-var vizComponents = []map[string]any{
-	{"name": "calculator", "description": "Inputs + derived quantities evaluated deterministically (0 LLM calls)"},
-	{"name": "group_table", "description": "Group/replicates table projected from groups + replicates input"},
-	{"name": "plate", "description": "96-well plate assignments derived from groups x replicates"},
-}
-
-func vizSpecSchema() map[string]any {
-	return map[string]any{
-		"id":          "string: scene spec id",
-		"title":       "string: scene title",
-		"groups":      "string[]: group names",
-		"inputs":      "[]object{id,label,value:number,unit,min:number,max:number,step:number}",
-		"derived":     "[]object{id,label,expr,unit}",
-		"constraints": "[]object{id,label,expr,severity} — dimensional comparisons like `prep_vol ⩽ 5 mL` must include units on both sides",
-		"nodes":       "[]object{id,kind(vessel|pipette|readout|chart),role(primary|secondary|supporting|context),label,bind,fill_frac}",
-		"transfers":   "[]object{id,from_node,from_anchor,to_node,to_anchor,label,unit,progress}",
-		"annotations": "[]object{id,target_node,anchor,text,priority}",
+			"scene_id": map[string]any{
+				"type":        "string",
+				"description": "Scene identifier (required for compose/patch/compile_to)",
+			},
+			"component": map[string]any{
+				"type":        "string",
+				"description": "Component name for catalog/schema queries, e.g. plate_grid, calculator",
+			},
+			"spec": specSchema,
+			"input_id": map[string]any{
+				"type":        "string",
+				"description": "Input or state id to patch (patch action)",
+			},
+			"state_id": map[string]any{
+				"type":        "string",
+				"description": "Alias for input_id when patching typed state",
+			},
+			"value": map[string]any{
+				"type":        "string",
+				"description": "New value for input_id/state_id (JSON number, boolean, or string)",
+			},
+		},
 	}
+	raw, err := json.Marshal(root)
+	if err != nil {
+		return nil, err
+	}
+	var js jsonschema.Schema
+	if err := json.Unmarshal(raw, &js); err != nil {
+		return nil, err
+	}
+	return &schema.ToolInfo{
+		Name:        "viz",
+		Desc:        "AsterViz v2 declarative scientific canvas (catalog, schema, compose, patch, compile_to)",
+		ParamsOneOf: schema.NewParamsOneOfByJSONSchema(&js),
+	}, nil
 }
 
 func (t *VizTool) publishScene(sceneID, out string) {
@@ -615,6 +630,32 @@ func (t *VizTool) InvokableRun(_ context.Context, argsJSON string, _ ...tool.Opt
 			if err != nil {
 				return "", t.Telemetry.record("viz", argsJSON, start, err)
 			}
+			var obj map[string]any
+			if json.Unmarshal([]byte(raw), &obj) == nil && obj != nil {
+				if req.Component != "" {
+					findMatch := func(arrKey string) map[string]any {
+						list, _ := obj[arrKey].([]any)
+						for _, rawItem := range list {
+							if it, ok := rawItem.(map[string]any); ok {
+								if name, _ := it["name"].(string); strings.EqualFold(name, req.Component) {
+									return it
+								}
+							}
+						}
+						return nil
+					}
+					if it := findMatch("components"); it != nil {
+						b, _ := json.Marshal(map[string]any{"actions": []string{"catalog", "schema", "compose", "patch", "compile_to"}, "component": req.Component, "component_info": it})
+						return string(b), t.Telemetry.record("viz", argsJSON, start, nil)
+					}
+					if it := findMatch("doc_modules"); it != nil {
+						b, _ := json.Marshal(map[string]any{"actions": []string{"catalog", "schema", "compose", "patch", "compile_to"}, "component": req.Component, "component_info": it})
+						return string(b), t.Telemetry.record("viz", argsJSON, start, nil)
+					}
+					return "", t.Telemetry.record("viz", argsJSON, start, codedErr("UNKNOWN_COMPONENT", fmt.Sprintf("unknown component %q", req.Component), "call viz catalog without component for the full list"))
+				}
+				return raw, t.Telemetry.record("viz", argsJSON, start, nil)
+			}
 			if req.Component != "" {
 				var items []map[string]any
 				_ = json.Unmarshal([]byte(raw), &items)
@@ -631,15 +672,11 @@ func (t *VizTool) InvokableRun(_ context.Context, argsJSON string, _ ...tool.Opt
 			b, _ := json.Marshal(map[string]any{"actions": []string{"catalog", "schema", "compose", "patch", "compile_to"}, "components": items})
 			return string(b), t.Telemetry.record("viz", argsJSON, start, nil)
 		case "schema":
-			if req.Component != "" {
-				raw, err := t.Viz.Schema(req.Component)
-				if err != nil {
-					return "", t.Telemetry.record("viz", argsJSON, start, err)
-				}
-				return raw, t.Telemetry.record("viz", argsJSON, start, nil)
+			raw, err := t.Viz.Schema(req.Component)
+			if err != nil {
+				return "", t.Telemetry.record("viz", argsJSON, start, err)
 			}
-			b, _ := json.Marshal(map[string]any{"action": "schema", "spec": vizSpecSchema()})
-			return string(b), t.Telemetry.record("viz", argsJSON, start, nil)
+			return raw, t.Telemetry.record("viz", argsJSON, start, nil)
 		case "compose":
 			if req.SceneID == "" {
 				return "", t.Telemetry.record("viz", argsJSON, start, codedErr("INVALID_ARGS", "scene_id is required for compose", "set scene_id and spec, or call viz schema for the spec format"))
@@ -651,14 +688,23 @@ func (t *VizTool) InvokableRun(_ context.Context, argsJSON string, _ ...tool.Opt
 				return "", t.Telemetry.record("viz", argsJSON, start, codedErr("INVALID_ARGS", "compose requires spec", "call viz schema for the spec format"))
 			}
 			var probe struct {
-				Inputs     []any `json:"inputs"`
-				State      []any `json:"state"`
-				Derived    []any `json:"derived"`
-				Nodes      []any `json:"nodes"`
-				Components []any `json:"components"`
+				Inputs     []any           `json:"inputs"`
+				State      []any           `json:"state"`
+				Derived    []any           `json:"derived"`
+				Nodes      []any           `json:"nodes"`
+				Components []any           `json:"components"`
+				Data       json.RawMessage `json:"data"`
 			}
-			if json.Unmarshal(specJSON, &probe) == nil && len(probe.Inputs) == 0 && len(probe.State) == 0 && len(probe.Derived) == 0 && len(probe.Nodes) == 0 && len(probe.Components) == 0 {
-				return "", t.Telemetry.record("viz", argsJSON, start, codedErr("INVALID_ARGS", fmt.Sprintf("compose spec must declare at least one of inputs, state, derived, nodes, or components (got args=%s)", argsJSON), "provide non-empty inputs/state/derived/nodes/components inside spec"))
+			hasData := false
+			if json.Unmarshal(specJSON, &probe) == nil {
+				trimmedData := strings.TrimSpace(string(probe.Data))
+				hasData = trimmedData != "" && trimmedData != "null" && trimmedData != "[]" && trimmedData != "{}"
+				if len(probe.Inputs) == 0 && len(probe.State) == 0 && len(probe.Derived) == 0 && len(probe.Nodes) == 0 && len(probe.Components) == 0 && !hasData {
+					return "", t.Telemetry.record("viz", argsJSON, start, codedErr("INVALID_ARGS", fmt.Sprintf("compose spec must declare at least one of inputs, state, derived, nodes, components, or data (got args=%s)", argsJSON), "provide non-empty inputs/state/derived/nodes/components/data inside spec"))
+				}
+			}
+			if diags := asterviz.ValidateSceneSpecStrict(specJSON); len(diags) > 0 {
+				return "", t.Telemetry.record("viz", argsJSON, start, codedErr("VIZ_SCHEMA_ERROR", strings.Join(diags, "; "), "fix the invalid fields or call viz(action='schema') and retry"))
 			}
 			out, err := t.Viz.Compose(req.SceneID, specJSON)
 			if err == nil {
@@ -706,40 +752,30 @@ func (t *VizTool) InvokableRun(_ context.Context, argsJSON string, _ ...tool.Opt
 
 	switch req.Action {
 	case "catalog":
-		out := map[string]any{
-			"actions":    []string{"catalog", "schema", "compose", "patch", "compile_to"},
-			"components": vizComponents,
-		}
+		cat := asterviz.BuiltinCapabilityCatalog()
 		if req.Component != "" {
-			out["component"] = req.Component
-			found := false
-			for _, c := range vizComponents {
-				if c["name"] == req.Component {
-					out["component_info"] = c
-					found = true
+			for _, c := range cat.Components {
+				if strings.EqualFold(c.Name, req.Component) {
+					b, _ := json.Marshal(map[string]any{"actions": []string{"catalog", "schema", "compose", "patch", "compile_to"}, "component": req.Component, "component_info": c})
+					return string(b), t.Telemetry.record("viz", argsJSON, start, nil)
 				}
 			}
-			if !found {
-				return "", t.Telemetry.record("viz", argsJSON, start, codedErr("UNKNOWN_COMPONENT", fmt.Sprintf("unknown component %q", req.Component), "call viz catalog without component for the full list"))
-			}
+			return "", t.Telemetry.record("viz", argsJSON, start, codedErr("UNKNOWN_COMPONENT", fmt.Sprintf("unknown component %q", req.Component), "call viz catalog without component for the full list"))
 		}
-		b, _ := json.Marshal(out)
+		b, _ := json.Marshal(cat)
 		return string(b), t.Telemetry.record("viz", argsJSON, start, nil)
 	case "schema":
-		out := map[string]any{"action": "schema", "spec": vizSpecSchema()}
 		if req.Component != "" {
-			out["component"] = req.Component
-		}
-		if req.SceneID != "" {
-			if rs, ok := t.scenes[req.SceneID]; ok {
-				out["scene_id"] = req.SceneID
-				out["current_spec"] = rs.Spec
-			} else {
-				out["scene_id"] = req.SceneID
-				out["known"] = false
+			b, err := asterviz.ComponentSchemaJSON(req.Component)
+			if err != nil {
+				return "", t.Telemetry.record("viz", argsJSON, start, codedErr("UNKNOWN_COMPONENT", err.Error(), "call viz catalog without component for the full list"))
 			}
+			return string(b), t.Telemetry.record("viz", argsJSON, start, nil)
 		}
-		b, _ := json.Marshal(out)
+		b, err := asterviz.InteractiveSceneSchemaJSON()
+		if err != nil {
+			return "", t.Telemetry.record("viz", argsJSON, start, err)
+		}
 		return string(b), t.Telemetry.record("viz", argsJSON, start, nil)
 	case "compose":
 		if req.SceneID == "" {
@@ -793,28 +829,29 @@ func (t *VizTool) InvokableRun(_ context.Context, argsJSON string, _ ...tool.Opt
 // --- 4. edit (wrapped by Harness Gate) ---
 
 type EditTool struct {
-	Doc       *tx.LiveDocument
-	Docs      host.DocumentHost
-	Gate      *tx.HarnessGate
-	Telemetry *toolTelemetry
+	Doc             *tx.LiveDocument
+	Docs            host.DocumentHost
+	Gate            *tx.HarnessGate
+	WorkspaceLedger *WorkspaceLedger
+	Telemetry       *toolTelemetry
 }
 
 func (t *EditTool) Info(context.Context) (*schema.ToolInfo, error) {
 	return &schema.ToolInfo{
 		Name: "edit",
-		Desc: "Atomic hybrid & semantic document edit (in-process astercmd command_id batches, line:hash anchors, or target_block_id patches) governed by Harness Gate + Intent WAL",
+		Desc: "Atomic hybrid & semantic document edit (in-process astercmd command_id batches, ledger://current state ops, line:hash anchors, or target_block_id patches) governed by Harness Gate + Intent WAL",
 		ParamsOneOf: schema.NewParamsOneOfByParams(map[string]*schema.ParameterInfo{
-			"uri":             {Type: schema.String, Required: true, Desc: "Target document URI"},
-			"expected_hash":   {Type: schema.String, Required: true, Desc: "SHA-256 of current on-disk content the edit is based on"},
+			"uri":             {Type: schema.String, Required: true, Desc: "Target document URI (e.g. vault://exp.asterml or ledger://current)"},
+			"expected_hash":   {Type: schema.String, Required: true, Desc: "SHA-256 of current on-disk content the edit is based on (optional for ledger://current)"},
 			"idempotency_key": {Type: schema.String, Required: true, Desc: "Idempotency key unique per edit intent"},
 			"ops": {
 				Type:     schema.Array,
 				Required: true,
-				Desc:     "Edit operations: either semantic astercmd {command_id, args, client_ref} (inspect commands via read('cmd://list') / read('cmd://describe/<id>')) OR surgical {anchor, replacement} / {target_block_id, field, value}",
+				Desc:     "Edit operations: either semantic astercmd {command_id, args, client_ref} (inspect commands via read('cmd://list') / read('cmd://describe/<id>')), ledger ops (ledger.upsert, ledger.resolve, ledger.remove on ledger://current), OR surgical {anchor, replacement} / {target_block_id, field, value}",
 				ElemInfo: &schema.ParameterInfo{
 					Type: schema.Object,
 					SubParams: map[string]*schema.ParameterInfo{
-						"command_id":      {Type: schema.String, Desc: "In-process astercmd command ID (e.g. group.create, plate.create, plate.assign_wells, step.create, block.insert, block.update, lab.check)"},
+						"command_id":      {Type: schema.String, Desc: "In-process astercmd command ID (e.g. group.create, plate.create, plate.assign_wells, step.create, block.insert, block.update, lab.check) or ledger command (ledger.upsert, ledger.resolve, ledger.remove)"},
 						"args":            {Type: schema.Object, Desc: "Arguments object for command_id (schema from read('cmd://describe/<id>'))"},
 						"client_ref":      {Type: schema.String, Desc: "Optional intra-batch reference ID so later ops (e.g. plate.assign_wells) can reference an ID created earlier in the same batch"},
 						"anchor":          {Type: schema.String, Desc: "Line anchor 'line:hash' for raw replacement"},
@@ -888,6 +925,16 @@ func (t *EditTool) InvokableRun(ctx context.Context, argsJSON string, _ ...tool.
 		}
 		if err := json.Unmarshal([]byte(argsJSON), &req); err != nil {
 			return "", t.Telemetry.record("edit", argsJSON, start, codedErr("INVALID_ARGS", "malformed JSON arguments: "+err.Error(), "resend edit args as a JSON object with uri, expected_hash, idempotency_key, ops"))
+		}
+		if strings.HasPrefix(req.URI, "ledger://") {
+			if len(req.Ops) == 0 {
+				return "", t.Telemetry.record("edit", argsJSON, start, codedErr("INVALID_ARGS", "non-empty ops are required for ledger edit", "provide ledger.upsert, ledger.resolve, or ledger.remove ops"))
+			}
+			ops := make([]tx.EditOp, len(req.Ops))
+			for i, o := range req.Ops {
+				ops[i] = o.toEditOp()
+			}
+			return t.runLedgerEdit(argsJSON, start, req.URI, ops)
 		}
 		if req.URI == "" || req.ExpectedHash == "" || req.IdempotencyKey == "" || len(req.Ops) == 0 {
 			return "", t.Telemetry.record("edit", argsJSON, start, codedErr("INVALID_ARGS", "uri, expected_hash, idempotency_key and non-empty ops are required", "declare all required fields; see edit tool schema"))
@@ -984,6 +1031,121 @@ func (t *EditTool) InvokableRun(ctx context.Context, argsJSON string, _ ...tool.
 	}
 	out, _ := json.Marshal(res)
 	return string(out), t.Telemetry.record("edit", argsJSON, start, nil)
+}
+
+func (t *EditTool) runLedgerEdit(argsJSON string, start time.Time, uri string, ops []tx.EditOp) (string, error) {
+	if t.WorkspaceLedger == nil {
+		return "", t.Telemetry.record("edit", argsJSON, start, codedErr("LEDGER_UNAVAILABLE", "workspace ledger is not attached", "open a session with a workspace ledger"))
+	}
+	if uri != "ledger://current" {
+		return "", t.Telemetry.record("edit", argsJSON, start, codedErr("INVALID_ARGS", fmt.Sprintf("unsupported ledger edit URI %q", uri), "use uri='ledger://current'"))
+	}
+	working := make([]WorkspaceEntry, len(t.WorkspaceLedger.Entries))
+	copy(working, t.WorkspaceLedger.Entries)
+	now := time.Now().UTC().Format(time.RFC3339)
+
+	strArg := func(m map[string]any, key string) string {
+		if m == nil {
+			return ""
+		}
+		v, _ := m[key].(string)
+		return strings.TrimSpace(v)
+	}
+
+	for _, op := range ops {
+		switch op.CommandID {
+		case "ledger.upsert":
+			id := strArg(op.Args, "id")
+			kind := InfoStateKind(strArg(op.Args, "kind"))
+			summary := strArg(op.Args, "summary")
+			if id == "" || kind == "" || summary == "" {
+				return "", t.Telemetry.record("edit", argsJSON, start, codedErr("INVALID_ARGS", "ledger.upsert requires args.id, args.kind, and args.summary", "provide id, kind, and summary inside args"))
+			}
+			entry := WorkspaceEntry{
+				ID:            id,
+				Kind:          kind,
+				Summary:       summary,
+				SourceURI:     strArg(op.Args, "source_uri"),
+				LinkedBlockID: strArg(op.Args, "linked_block_id"),
+				UpdatedAt:     now,
+			}
+			if r, ok := op.Args["resolved"].(bool); ok {
+				entry.Resolved = r
+			}
+			replaced := false
+			for i := range working {
+				if working[i].ID == entry.ID {
+					working[i] = entry
+					replaced = true
+					break
+				}
+			}
+			if !replaced {
+				working = append(working, entry)
+			}
+		case "ledger.resolve":
+			id := strArg(op.Args, "id")
+			if id == "" {
+				return "", t.Telemetry.record("edit", argsJSON, start, codedErr("INVALID_ARGS", "ledger.resolve requires args.id", "provide args.id"))
+			}
+			resolved := true
+			if r, ok := op.Args["resolved"].(bool); ok {
+				resolved = r
+			}
+			found := false
+			for i := range working {
+				if working[i].ID == id {
+					working[i].Resolved = resolved
+					working[i].UpdatedAt = now
+					if s := strArg(op.Args, "summary"); s != "" {
+						working[i].Summary = s
+					}
+					if lb := strArg(op.Args, "linked_block_id"); lb != "" {
+						working[i].LinkedBlockID = lb
+					}
+					found = true
+					break
+				}
+			}
+			if !found {
+				return "", t.Telemetry.record("edit", argsJSON, start, codedErr("LEDGER_NOT_FOUND", fmt.Sprintf("ledger entry %q not found", id), "read ledger://current to inspect existing entry ids"))
+			}
+		case "ledger.remove":
+			id := strArg(op.Args, "id")
+			if id == "" {
+				return "", t.Telemetry.record("edit", argsJSON, start, codedErr("INVALID_ARGS", "ledger.remove requires args.id", "provide args.id"))
+			}
+			next := make([]WorkspaceEntry, 0, len(working))
+			for _, e := range working {
+				if e.ID != id {
+					next = append(next, e)
+				}
+			}
+			working = next
+		default:
+			return "", t.Telemetry.record("edit", argsJSON, start, codedErr("INVALID_ARGS", fmt.Sprintf("unsupported ledger command %q", op.CommandID), "use ledger.upsert, ledger.resolve, or ledger.remove"))
+		}
+	}
+
+	t.WorkspaceLedger.Entries = working
+	if err := t.WorkspaceLedger.save(); err != nil {
+		return "", t.Telemetry.record("edit", argsJSON, start, err)
+	}
+	snap, err := t.WorkspaceLedger.SnapshotJSON()
+	if err != nil {
+		return "", t.Telemetry.record("edit", argsJSON, start, err)
+	}
+	if t.Telemetry != nil && t.Telemetry.Bus != nil {
+		sid, tid := t.Telemetry.activeTurn()
+		t.Telemetry.Bus.Publish(control.HarnessEvent{
+			Kind:       control.EventLedgerUpdated,
+			SessionID:  sid,
+			TurnID:     tid,
+			ToolName:   "edit",
+			LedgerJSON: string(snap),
+		})
+	}
+	return string(snap), t.Telemetry.record("edit", argsJSON, start, nil)
 }
 
 func safeShort(s string) string {

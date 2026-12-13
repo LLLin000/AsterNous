@@ -70,6 +70,12 @@ type SceneStoreHost interface {
 	RestoreScenes(raw []byte) error
 }
 
+// SceneMutateHost is an optional VizHost extension: replace/recompose a live
+// scene from a full snapshot JSON (e.g. direct UI edits).
+type SceneMutateHost interface {
+	ReplaceSceneSnapshot(sceneID string, snapshotJSON []byte) (string, error)
+}
+
 // WorkspaceHost provides read-only access to built-in laboratory workspace
 // subsystems (calendar, pantry/reagents, vivarium, active timers, vault index)
 // and in-process astercmd command discovery (cmd://).

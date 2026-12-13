@@ -3,6 +3,7 @@ package ui
 import (
 	"testing"
 
+	"github.com/LLLin000/AsterCore/asterviz"
 	"github.com/LLLin000/AsterUI/agent"
 
 	asternous "github.com/LLLin000/AsterNous"
@@ -89,5 +90,66 @@ func TestWriteOnlySecretMasking(t *testing.T) {
 	st = store.Settings.Peek()
 	if st.APIKeySet || st.APIKeyMasked != "" {
 		t.Fatalf("ClearAPIKey did not clear secret flags: %+v", st)
+	}
+}
+
+func TestLedgerEventProjectionAndSceneMutateWiring(t *testing.T) {
+	store := NewChatStore()
+	ledgerPayload := `{"doc_id":"exp-01","goal":"IF","entries":[{"id":"e1","kind":"CandidateOption","summary":"Use 96-well plate"}]}`
+	store.ApplyEvent(control.HarnessEvent{
+		Kind:       control.EventLedgerUpdated,
+		LedgerJSON: ledgerPayload,
+	})
+	if len(store.Turns.Peek()) != 0 {
+		t.Fatalf("EventLedgerUpdated should not create a turn, got %d", len(store.Turns.Peek()))
+	}
+	got := store.Ledger.Peek()
+	if len(got) != 1 || got[0].ID != "e1" || got[0].Kind != asternous.StateCandidateOption {
+		t.Fatalf("unexpected ledger after object payload: %+v", got)
+	}
+
+	// Array payload is also supported.
+	store.ApplyEvent(control.HarnessEvent{
+		Kind:       control.EventLedgerUpdated,
+		LedgerJSON: `[{"id":"e1","kind":"ConfirmedDecision","summary":"Use 96-well plate"}]`,
+	})
+	got = store.Ledger.Peek()
+	if len(got) != 1 || got[0].Kind != asternous.StateConfirmedDecision {
+		t.Fatalf("unexpected ledger after array payload: %+v", got)
+	}
+
+	// Verify OnSceneMutated is wired on both EventSceneUpdated and AttachInteractiveScene.
+	var mutated []string
+	store.OnMutateScene = func(sceneID, snapshotJSON string) error {
+		mutated = append(mutated, sceneID)
+		return nil
+	}
+	sc1, err := asterviz.ComposeInteractiveScene("sc-ev", []byte(`{"id":"sc-ev","title":"S1","size":"small","inputs":[{"id":"n","label":"N","value":2,"step":1}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	j1, _ := sc1.SnapshotJSON()
+	store.BeginUserTurn("hi", "t-sc")
+	store.ApplyEvent(control.HarnessEvent{Kind: control.EventSceneUpdated, TurnID: "t-sc", SceneID: "sc-ev", SceneJSON: string(j1)})
+	if store.sceneCards["sc-ev"] == nil || store.sceneCards["sc-ev"].OnSceneMutated == nil {
+		t.Fatal("expected OnSceneMutated wired on EventSceneUpdated card")
+	}
+	if err := store.sceneCards["sc-ev"].OnSceneMutated("sc-ev", string(j1)); err != nil {
+		t.Fatalf("OnSceneMutated failed: %v", err)
+	}
+
+	sc2, err := asterviz.ComposeInteractiveScene("sc-att", []byte(`{"id":"sc-att","title":"S2","size":"small","inputs":[{"id":"n","label":"N","value":3,"step":1}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	store.AttachInteractiveScene("t-sc", sc2)
+	if store.sceneCards["sc-att"] == nil || store.sceneCards["sc-att"].OnSceneMutated == nil {
+		t.Fatal("expected OnSceneMutated wired on AttachInteractiveScene card")
+	}
+	if err := store.sceneCards["sc-att"].OnSceneMutated("sc-att", "{}"); err != nil {
+		t.Fatalf("OnSceneMutated failed: %v", err)
+	}
+	if len(mutated) != 2 || mutated[0] != "sc-ev" || mutated[1] != "sc-att" {
+		t.Fatalf("unexpected mutated calls: %v", mutated)
 	}
 }

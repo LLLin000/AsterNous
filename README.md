@@ -19,7 +19,11 @@ AsterNous 致力于将 AsterLab 现有的 Pure-Go 科学基础设施（`asterdoc
 
 ## 文档与研究索引
 
-### 1. G0–G1 调研报告与决策文档（[`research/`](./research/)）
+### 1. 内核与 Skill 架构定稿文档（[`docs/design/`](./docs/design/)）
+- **[01-harness-kernel-architecture.md](./docs/design/01-harness-kernel-architecture.md)** — 对标 Anthropic / Manus / OpenAI Codex / LangChain / OMP 的 Harness 内核深层架构（KV-Cache 冷热分离与尾部注入、ControlPlane / Doom-Loop / Steering、Append-Only Session Tree、Trace 闭环、Unhobbling 与只读 Research Sub-Context）
+- **[02-scientific-skills-benchmark-and-design.md](./docs/design/02-scientific-skills-benchmark-and-design.md)** — 5 家成熟科研 Skill 生态横向对比与 AsterNous 极简 4 核心基础设施 Skill 设计（`agentskills.io` 三级渐进披露）
+
+### 2. G0–G1 调研报告与决策文档（[`research/`](./research/)）
 - **[ADR-G1-scientific-harness-selection.md](./research/ADR-G1-scientific-harness-selection.md)** — G1 正式技术选型决策草案（含六端兼容审计、否决方案依据与 G2 准入清单）
 - **[00-native-capabilities.md](./research/00-native-capabilities.md)** & [`capabilities.json`](./research/capabilities.json) — AsterLab 现有 Pure-Go 能力基线（G0 源码审计）
 - **[01-harness-comparison.md](./research/01-harness-comparison.md)** — Go Harness 候选框架对比、六端交叉编译实测与 `eino/adk` 选型结论

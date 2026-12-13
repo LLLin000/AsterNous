@@ -21,19 +21,34 @@ func TestInteractiveSceneCardStepperAndInsert(t *testing.T) {
 
 	tt := ui.NewTesterWith(func() {
 		RenderChat(store, ChatCallbacks{StaticOrb: true})
-	}, 960, 820, ui.TesterOptions{})
+	}, 960, 1200, ui.TesterOptions{})
 	tt.Frame()
 
-	if !tt.HasText("1.92 mL") || !tt.HasText("9.6 uL") {
-		t.Fatalf("expected initial derived values 1.92 mL and 9.6 uL, got %v", tt.Texts())
+	derivedFmt := func(id string) string {
+		sc := store.sceneCards["if-reagent-prep"].Scene
+		for _, d := range sc.Derived {
+			if d.ID == id {
+				return d.Formatted
+			}
+		}
+		return ""
+	}
+	if !tt.HasText("4") || !tt.HasText("16") {
+		t.Fatalf("expected initial stepper 4 and total wells 16, got %v", tt.Texts())
+	}
+	if derivedFmt("prep_vol") != "1.92 mL" || derivedFmt("stock_vol") != "9.6 uL" {
+		t.Fatalf("expected initial derived values 1.92 mL and 9.6 uL, got prep_vol=%q stock_vol=%q", derivedFmt("prep_vol"), derivedFmt("stock_vol"))
 	}
 
 	if err := tt.Click("Increase Replicates / Group"); err != nil {
 		t.Fatalf("click + replicates: %v", err)
 	}
 	tt.Frame()
-	if !tt.HasText("2.4 mL") || !tt.HasText("12 uL") {
-		t.Fatalf("expected deterministic recompute 2.4 mL and 12 uL after + click, got %v", tt.Texts())
+	if !tt.HasText("5") || !tt.HasText("20") {
+		t.Fatalf("expected updated stepper 5 and total wells 20 after + click, got %v", tt.Texts())
+	}
+	if derivedFmt("prep_vol") != "2.4 mL" || derivedFmt("stock_vol") != "12 uL" {
+		t.Fatalf("expected deterministic recompute 2.4 mL and 12 uL after + click, got prep_vol=%q stock_vol=%q", derivedFmt("prep_vol"), derivedFmt("stock_vol"))
 	}
 
 	if err := tt.Click("Insert into AsterML"); err != nil {

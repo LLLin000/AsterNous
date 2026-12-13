@@ -86,6 +86,48 @@ func TestCrossDayScheduleConstraint(t *testing.T) {
 	}
 }
 
+func TestMoreThan96WellsMultiPlate(t *testing.T) {
+	scene, err := NewRuntimeScene(SceneSpec{ID: "big-plate", Title: "Big plate", Groups: []string{"Control", "Low", "Mid", "High"}, Inputs: []InputDecl{{ID: "groups", Value: 4, Unit: "group"}, {ID: "replicates", Value: 30, Unit: "well"}}, Derived: []DerivedDecl{{ID: "total_wells", Expr: "groups * replicates", DisplayUnit: "wells"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(scene.LastEval.Wells) != 120 {
+		t.Fatalf("got %d wells, want 120", len(scene.LastEval.Wells))
+	}
+	if scene.LastEval.Wells[0].Well != "A01" || scene.LastEval.Wells[95].Well != "H12" {
+		t.Fatalf("first/last plate-1 wells = %q/%q, want A01/H12", scene.LastEval.Wells[0].Well, scene.LastEval.Wells[95].Well)
+	}
+	if scene.LastEval.Wells[96].Well != "P2:A01" || scene.LastEval.Wells[119].Well != "P2:B12" {
+		t.Fatalf("plate-2 wells = %q/%q, want P2:A01/P2:B12", scene.LastEval.Wells[96].Well, scene.LastEval.Wells[119].Well)
+	}
+	compiled := scene.CompileToAsterML()
+	for _, want := range []string{"P2:A01", "96-well x 2 plates", "expr: groups * replicates", "display_unit: wells"} {
+		if !strings.Contains(compiled, want) {
+			t.Errorf("compiled missing %q:\n%s", want, compiled)
+		}
+	}
+}
+
+func TestCompilePreservesDerivedAndConstraints(t *testing.T) {
+	constraintExpr := "c2 \x3c= c1"
+	scene, err := NewRuntimeScene(SceneSpec{ID: "dilution", Inputs: []InputDecl{{ID: "c1", Value: 10, Unit: "mg/mL"}, {ID: "c2", Value: 50, Unit: "ug/mL"}, {ID: "v2", Value: 4.5, Unit: "mL"}}, Derived: []DerivedDecl{{ID: "v1", Expr: "(c2 * v2) / c1", DisplayUnit: "uL"}}, Constraints: []ConstraintDecl{{ID: "conc_order", Expr: constraintExpr, Message: "C2 must not exceed C1"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	compiled := scene.CompileToAsterML()
+	for _, want := range []string{"derived:", "- id: v1", "expr: (c2 * v2) / c1", "display_unit: uL", "value: 22.5 uL", "v1: 22.5 uL", "constraints:", "- id: conc_order", "expr: " + constraintExpr, "message: C2 must not exceed C1"} {
+		if !strings.Contains(compiled, want) {
+			t.Errorf("compiled missing %q:\n%s", want, compiled)
+		}
+	}
+	calc := compiled[strings.Index(compiled, "```calculator"):]
+	for _, want := range []string{"expr: (c2 * v2) / c1", "message: C2 must not exceed C1"} {
+		if !strings.Contains(calc, want) {
+			t.Errorf("calculator block missing %q:\n%s", want, calc)
+		}
+	}
+}
+
 func assertFormatted(t *testing.T, scene *RuntimeScene, id, want string) {
 	t.Helper()
 	if got := scene.LastEval.Formatted[id]; got != want {

@@ -7,6 +7,9 @@ import (
 
 	einomodel "github.com/cloudwego/eino/components/model"
 
+	"github.com/LLLin000/AsterNous/pkg/host"
+	astercorehost "github.com/LLLin000/AsterNous/pkg/host/astercore"
+	"github.com/LLLin000/AsterNous/pkg/host/standalone"
 	"github.com/LLLin000/AsterNous/pkg/mcp"
 	"github.com/LLLin000/AsterNous/pkg/model"
 	"github.com/LLLin000/AsterNous/pkg/runtime"
@@ -20,10 +23,20 @@ type (
 	SessionConfig  = runtime.SessionConfig
 	TurnResult     = runtime.TurnResult
 	ApprovalReq    = runtime.ApprovalRequest
+	Attachment     = runtime.Attachment
+	Host           = host.Host
+	DocumentHost   = host.DocumentHost
+	ComputeHost    = host.ComputeHost
+	VizHost        = host.VizHost
+	QuantityInput  = host.QuantityInput
+	ComputeResult  = host.ComputeResult
 	ModelConfig    = model.Config
 	ModelDialect   = model.Dialect
 	RetryConfig    = model.RetryConfig
 	SourceConfig   = source.RouterConfig
+	SearchProvider = source.SearchProvider
+	SearchHit      = source.SearchHit
+	ExaProvider    = source.ExaProvider
 	LiveDocument   = tx.LiveDocument
 	HarnessGate    = tx.HarnessGate
 	MCPServerCfg   = mcp.ServerConfig
@@ -39,6 +52,14 @@ const (
 
 func OpenSession(ctx context.Context, cfg SessionConfig) (*Session, error) {
 	return runtime.OpenSession(ctx, cfg)
+}
+
+func NewAsterCoreHost(doc *LiveDocument, gate *HarnessGate) *Host {
+	return astercorehost.NewHost(doc, gate)
+}
+
+func NewStandaloneHost(doc *LiveDocument, gate *HarnessGate) *Host {
+	return standalone.NewHost(doc, gate)
 }
 
 func NewModel(cfg ModelConfig) (*model.Adapter, error) {

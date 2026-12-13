@@ -93,6 +93,7 @@ type SourceRecord struct {
 	Sections  []Section  `json:"sections,omitempty"`
 	Excerpt   string     `json:"excerpt"`
 	FullText  string     `json:"-"`
+	Content   string     `json:"content,omitempty"`
 	ByteLen   int        `json:"byte_len"`
 	Truncated bool       `json:"truncated"`
 
@@ -127,6 +128,10 @@ type RouterConfig struct {
 	SpillThresholdBytes int // <=0 means DefaultSpillThreshold
 	HTTPClient          *http.Client
 	HTMLExtractor       HTMLExtractor
+	SearchProvider      SearchProvider
+	ExaAPIKey           string
+	ExaBaseURL          string
+	PDFVisionFallback   func(ctx context.Context, raw []byte, uri string) (string, error)
 	// AllowPrivateIPs disables SSRF blocking and uses a plain transport.
 	// Intended only for tests against local httptest servers.
 	AllowPrivateIPs bool
@@ -357,7 +362,7 @@ func (r *Router) Read(ctx context.Context, rawURI string, opts ...ReadOptions) (
 	rest := uriRest(rawURI)
 	switch strings.ToLower(u.Scheme) {
 	case "vault", "asset":
-		return r.readVault(rawURI, strings.ToLower(u.Scheme), rest, o)
+		return r.readVault(ctx, rawURI, strings.ToLower(u.Scheme), rest, o)
 	case "pmid":
 		return r.readPMID(ctx, strings.Trim(rest, "/"), o)
 	case "pmc":
@@ -468,7 +473,7 @@ func (r *Router) resolveVaultPath(rel string) (string, error) {
 	return targetAbs, nil
 }
 
-func (r *Router) readVault(rawURI, scheme, rest string, o ReadOptions) (*SourceRecord, error) {
+func (r *Router) readVault(ctx context.Context, rawURI, scheme, rest string, o ReadOptions) (*SourceRecord, error) {
 	rel := rest
 	if idx := strings.Index(rel, "?"); idx >= 0 {
 		rel = rel[:idx]
@@ -494,6 +499,17 @@ func (r *Router) readVault(rawURI, scheme, rest string, o ReadOptions) (*SourceR
 	kind := "vault_doc"
 	if scheme == "asset" {
 		kind = "asset"
+	}
+	if strings.HasSuffix(strings.ToLower(rel), ".pdf") {
+		rec := &SourceRecord{
+			URI:       scheme + "://" + strings.TrimPrefix(rel, "/"),
+			Kind:      kind,
+			Trust:     TrustAuthoritativeLocal,
+			FetchedAt: nowUTC(),
+			Title:     filepath.Base(abs),
+			Metadata:  Metadata{Extra: map[string]any{"path": rel}},
+		}
+		return r.finishPDF(ctx, rec, data, rec.URI, o)
 	}
 	rec := &SourceRecord{
 		URI:       scheme + "://" + strings.TrimPrefix(rel, "/"),
@@ -676,6 +692,7 @@ func (r *Router) finish(rec *SourceRecord, o ReadOptions) (*SourceRecord, error)
 	if needSpill {
 		out := cloneRecord(stored)
 		out.FullText = ""
+		out.Content = ""
 		out.Sections = headersOnly(stored.Sections)
 		out.Excerpt = truncateRunes(stored.FullText, DefaultExcerpt)
 		out.Truncated = true
@@ -683,6 +700,7 @@ func (r *Router) finish(rec *SourceRecord, o ReadOptions) (*SourceRecord, error)
 	}
 	out := cloneRecord(stored)
 	out.Truncated = false
+	out.Content = out.FullText
 	return out, nil
 }
 
@@ -696,6 +714,7 @@ func applyOptions(stored *SourceRecord, o ReadOptions) (*SourceRecord, error) {
 			if strings.EqualFold(sec.ID, o.Section) || strings.EqualFold(sec.Title, o.Section) {
 				payload := sliceString(sec.Content, o.Offset, o.Limit)
 				out.FullText = payload
+				out.Content = payload
 				out.Sections = []Section{{ID: sec.ID, Title: sec.Title, Content: payload, ByteLen: len(payload)}}
 				out.Excerpt = truncateRunes(payload, DefaultExcerpt)
 				out.Truncated = len(payload) < len(sec.Content)
@@ -707,12 +726,14 @@ func applyOptions(stored *SourceRecord, o ReadOptions) (*SourceRecord, error) {
 	if o.paginated() {
 		payload := sliceString(stored.FullText, o.Offset, o.Limit)
 		out.FullText = payload
+		out.Content = payload
 		out.Sections = headersOnly(stored.Sections)
 		out.Excerpt = truncateRunes(payload, DefaultExcerpt)
 		out.Truncated = len(payload) < len(stored.FullText)
 		return out, nil
 	}
 	out.Truncated = false
+	out.Content = out.FullText
 	return out, nil
 }
 

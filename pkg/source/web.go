@@ -64,25 +64,29 @@ func (r *Router) readWebURL(ctx context.Context, rawURL string, o ReadOptions) (
 	parsedURL, _ := url.Parse(rawURL)
 	isPDF := strings.Contains(strings.ToLower(ct), "pdf") ||
 		strings.HasSuffix(strings.ToLower(parsedURL.Path), ".pdf")
-	if isPDF {
-		if !IsValidPDF(body) {
-			return nil, fmt.Errorf("FAKE_PDF: %s returned status 200 (%s) without valid %%PDF- header or >=%dKB", rawURL, ct, MinPDFBytes/1024)
+	hasPDFMagic := len(body) >= 5 && string(body[:5]) == "%PDF-"
+	if isPDF || hasPDFMagic {
+		if !hasPDFMagic || (!IsValidPDF(body)) {
+			// Small readable PDFs (magic + extractable text) are accepted below;
+			// everything else failing the size/magic gate is a fake PDF.
+			if !(hasPDFMagic && func() bool {
+				_, readable, _ := ExtractPDFText(body)
+				return readable
+			}()) {
+				return nil, fmt.Errorf("FAKE_PDF: %s returned status 200 (%s) without valid %%PDF- header or >=%dKB", rawURL, ct, MinPDFBytes/1024)
+			}
 		}
 		rec := &SourceRecord{
-			URI:       rawURL,
-			Kind:      "pdf_doc",
-			Trust:     TrustUntrustedExternal,
-			FetchedAt: nowUTC(),
-			Title:     rawURL,
+			URI:   rawURL,
+			Kind:  "pdf_doc",
+			Trust: TrustUntrustedExternal,
+			Title: rawURL,
 			Metadata: Metadata{Extra: map[string]any{
 				"content_type": ct,
 				"pdf_bytes":    len(body),
 			}},
-			FullText: fmt.Sprintf("[PDF binary %d bytes cached; extract via text probe or page-level VLM]", len(body)),
-			rawHash:  body,
-			rawLen:   len(body),
 		}
-		return r.finish(rec, o)
+		return r.finishPDF(ctx, rec, body, rawURL, o)
 	}
 
 	extractor := r.Config.HTMLExtractor
@@ -183,6 +187,31 @@ func (r *Router) handleWebSearch(ctx context.Context, rawURI string, o ReadOptio
 	q, err := resolveQuery(rawURI, o)
 	if err != nil {
 		return nil, err
+	}
+	if provider := r.searchProvider(); provider != nil {
+		shits, err := provider.Search(ctx, q, 10)
+		if err != nil {
+			return nil, err
+		}
+		hits := make([]WebHit, 0, len(shits))
+		var summary strings.Builder
+		var sections []Section
+		for i, sh := range shits {
+			h := WebHit{Title: sh.Title, URL: sh.URL, Snippet: sh.Snippet}
+			hits = append(hits, h)
+			fmt.Fprintf(&summary, "%d. %s -> %s\n", i+1, h.Title, h.URL)
+			sections = append(sections, Section{ID: fmt.Sprintf("hit_%d", i+1), Title: h.Title, Content: strings.TrimSpace(h.Snippet + " " + h.URL), ByteLen: len(h.Snippet) + len(h.URL) + 1})
+		}
+		rawJSON, _ := json.MarshalIndent(hits, "", "  ")
+		rec := &SourceRecord{
+			URI: rawURI, Kind: "search_results", Trust: TrustUntrustedExternal, FetchedAt: nowUTC(),
+			Title:    "Web Search: " + q,
+			Metadata: Metadata{Extra: map[string]any{"query": q, "count": len(hits), "hits": hits, "provider": fmt.Sprintf("%T", provider)}},
+			Sections: sections,
+			FullText: string(rawJSON),
+			Excerpt:  summary.String(),
+		}
+		return r.finish(rec, o)
 	}
 	base := baseOr(r.Config.WebSearchBase, defaultWebSearchBase)
 	searchURL := base + "?q=" + url.QueryEscape(q)

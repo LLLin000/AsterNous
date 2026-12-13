@@ -1,0 +1,365 @@
+// Package ui provides AsterNous's Pure-Go MyGo v1.0.0-beta.4 frontend module,
+// reusing github.com/LLLin000/asterui/agent and DeepSeek-Harness-inspired
+// chat, trajectory, inline approval diff, and 5-section settings flows.
+package ui
+
+import (
+	"fmt"
+	"strings"
+	"sync"
+
+	"github.com/LLLin000/asterui/agent"
+	"github.com/egoist/mygo/ui"
+
+	asternous "github.com/LLLin000/AsterNous"
+	"github.com/LLLin000/AsterNous/pkg/control"
+)
+
+// SettingsSection identifies one of the 5 DeepSeek-Harness-inspired settings panels.
+type SettingsSection int
+
+const (
+	SectionModels SettingsSection = iota
+	SectionAgentLoop
+	SectionKnowledge
+	SectionSafety
+	SectionTrace
+)
+
+// SettingsState holds persisted UI & harness configuration. Raw API keys are
+// write-only: once saved they are cleared from draft inputs and never echoed.
+type SettingsState struct {
+	Dialect        asternous.ModelDialect
+	BaseURL        string
+	ModelID        string
+	FailoverModel  string
+	APIKeySet      bool
+	APIKeyMasked   string
+	SearchProvider string // "exa" | "duckduckgo"
+	ExaKeySet      bool
+	ExaKeyMasked   string
+	EnablePubMed   bool
+	EnableLazyMCP  bool
+
+	Effort         agent.EffortLevel
+	TranscriptMode agent.TranscriptViewMode
+	CollapseTiming agent.CollapseTiming
+	FoldedReplies  agent.FoldedReplies
+	UsageMode      agent.PerformanceUsageMode
+
+	CompactAfterMsgs int
+	MaxToolSteps     int
+	MaxSessionTokens int
+	ModeLabShield    bool
+	AlwaysAskEdit    bool
+	MaskSecrets      bool
+}
+
+// DefaultSettings returns safe scientific-harness defaults.
+func DefaultSettings() SettingsState {
+	return SettingsState{
+		Dialect:          asternous.DialectOpenAI,
+		BaseURL:          "https://api.openai.com/v1",
+		ModelID:          "gpt-4o",
+		SearchProvider:   "exa",
+		EnablePubMed:     true,
+		Effort:           agent.EffortMedium,
+		TranscriptMode:   agent.TranscriptDetailed,
+		CollapseTiming:   agent.CollapseOnCompletion,
+		FoldedReplies:    agent.FoldedAll,
+		UsageMode:        agent.UsageCompact,
+		CompactAfterMsgs: 12,
+		MaxToolSteps:     24,
+		MaxSessionTokens: 0,
+		AlwaysAskEdit:    true,
+		MaskSecrets:      true,
+	}
+}
+
+// TraceSnapshot summarizes session telemetry for SectionTrace.
+type TraceSnapshot struct {
+	TotalTurns   int
+	ToolCalls    int
+	ToolErrors   int
+	CacheHitRate float64
+}
+
+// ChatStore is the headless Signal-backed ViewModel connecting
+// control.EventBus and asternous.Session to asterui/agent views.
+type ChatStore struct {
+	mu       sync.Mutex
+	turns    map[string]*agent.TurnModel
+	turnOrd  []string
+	nextSeq  int
+	apiKey   string
+	exaKey   string
+
+	Turns          *ui.Signal[[]*agent.TurnModel]
+	Input          *ui.Signal[string]
+	Streaming      *ui.Signal[bool]
+	Effort         *ui.Signal[agent.EffortLevel]
+	Usage          *ui.Signal[agent.UsageSnapshot]
+	Settings       *ui.Signal[SettingsState]
+	Trace          *ui.Signal[TraceSnapshot]
+	ActiveTab      *ui.Signal[int] // 0 = Chat, 1 = Settings
+	MobilePreview  *ui.Signal[bool]
+	SettingsPage   *ui.Signal[SettingsSection]
+	MobileInDetail *ui.Signal[bool]
+}
+
+// NewChatStore creates a reactive ChatStore ready for headless tests or MyGo rendering.
+func NewChatStore() *ChatStore {
+	def := DefaultSettings()
+	return &ChatStore{
+		turns:          make(map[string]*agent.TurnModel),
+		Turns:          ui.NewSignalFunc[[]*agent.TurnModel](nil, nil),
+		Input:          ui.NewSignal(""),
+		Streaming:      ui.NewSignal(false),
+		Effort:         ui.NewSignal(def.Effort),
+		Usage:          ui.NewSignal(agent.UsageSnapshot{MaxToolSteps: def.MaxToolSteps}),
+		Settings:       ui.NewSignal(def),
+		Trace:          ui.NewSignal(TraceSnapshot{}),
+		ActiveTab:      ui.NewSignal(0),
+		MobilePreview:  ui.NewSignal(false),
+		SettingsPage:   ui.NewSignal(SectionModels),
+		MobileInDetail: ui.NewSignal(false),
+	}
+}
+
+// SetAPIKey stores the model credential write-only without echoing raw text in Settings.
+func (s *ChatStore) SetAPIKey(raw string) {
+	trimmed := strings.TrimSpace(raw)
+	s.mu.Lock()
+	s.apiKey = trimmed
+	s.mu.Unlock()
+	st := s.Settings.Peek()
+	st.APIKeySet = trimmed != ""
+	st.APIKeyMasked = agent.MaskSecret(trimmed)
+	s.Settings.Set(st)
+}
+
+// ClearAPIKey removes the stored model credential.
+func (s *ChatStore) ClearAPIKey() {
+	s.mu.Lock()
+	s.apiKey = ""
+	s.mu.Unlock()
+	st := s.Settings.Peek()
+	st.APIKeySet = false
+	st.APIKeyMasked = ""
+	s.Settings.Set(st)
+}
+
+// SetExaKey stores the Exa search credential write-only.
+func (s *ChatStore) SetExaKey(raw string) {
+	trimmed := strings.TrimSpace(raw)
+	s.mu.Lock()
+	s.exaKey = trimmed
+	s.mu.Unlock()
+	st := s.Settings.Peek()
+	st.ExaKeySet = trimmed != ""
+	st.ExaKeyMasked = agent.MaskSecret(trimmed)
+	s.Settings.Set(st)
+}
+
+// BeginUserTurn appends a user bubble and an empty streaming assistant turn,
+// folding any previous turn when CollapseTiming == CollapseOnNextInput.
+func (s *ChatStore) BeginUserTurn(prompt, assistantTurnID string) *agent.TurnModel {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if s.Settings.Peek().CollapseTiming == agent.CollapseOnNextInput {
+		for _, id := range s.turnOrd {
+			if tm := s.turns[id]; tm != nil && !tm.Mine && tm.Done.Peek() {
+				tm.Expanded.Set(false)
+			}
+		}
+	}
+
+	s.nextSeq++
+	uid := fmt.Sprintf("user-%d", s.nextSeq)
+	userTurn := agent.NewTurnModel(uid, true, prompt)
+	if assistantTurnID == "" {
+		s.nextSeq++
+		assistantTurnID = fmt.Sprintf("asst-%d", s.nextSeq)
+	}
+	asstTurn := agent.NewTurnModel(assistantTurnID, false, "")
+	s.turns[uid] = userTurn
+	s.turns[assistantTurnID] = asstTurn
+	s.turnOrd = append(s.turnOrd, uid, assistantTurnID)
+	s.syncTurnsLocked()
+	s.Streaming.Set(true)
+	return asstTurn
+}
+
+func (s *ChatStore) ensureAssistantTurnLocked(turnID string) *agent.TurnModel {
+	if turnID == "" {
+		turnID = "turn-active"
+	}
+	if tm, ok := s.turns[turnID]; ok {
+		return tm
+	}
+	tm := agent.NewTurnModel(turnID, false, "")
+	s.turns[turnID] = tm
+	s.turnOrd = append(s.turnOrd, turnID)
+	s.syncTurnsLocked()
+	return tm
+}
+
+func (s *ChatStore) syncTurnsLocked() {
+	list := make([]*agent.TurnModel, 0, len(s.turnOrd))
+	for _, id := range s.turnOrd {
+		list = append(list, s.turns[id])
+	}
+	s.Turns.Set(list)
+}
+
+// ApplyEvent projects one control.HarnessEvent into the reactive UI Signals.
+// Safe to call directly from tests or EventBus subscribers (wrapped in c.Post when in a live MyGo window).
+func (s *ChatStore) ApplyEvent(ev control.HarnessEvent) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	tm := s.ensureAssistantTurnLocked(ev.TurnID)
+	switch ev.Kind {
+	case control.EventTextDelta:
+		tm.Text.Set(tm.Text.Peek() + ev.Text)
+	case control.EventThinkingDelta:
+		tm.Thinking.Set(tm.Thinking.Peek() + ev.Text)
+	case control.EventToolStarted:
+		acts := append([]agent.ActivityItem(nil), tm.Activities.Peek()...)
+		acts = append(acts, agent.ActivityItem{
+			ID:       fmt.Sprintf("%s-%d", ev.ToolName, len(acts)+1),
+			ToolName: ev.ToolName,
+			Status:   agent.StatusRunning,
+		})
+		tm.Activities.Set(acts)
+	case control.EventToolResult:
+		acts := append([]agent.ActivityItem(nil), tm.Activities.Peek()...)
+		updated := false
+		for i := len(acts) - 1; i >= 0; i-- {
+			if acts[i].ToolName == ev.ToolName && acts[i].Status == agent.StatusRunning {
+				if ev.IsError {
+					acts[i].Status = agent.StatusFailed
+					acts[i].Error = ev.Error
+				} else {
+					acts[i].Status = agent.StatusCompleted
+				}
+				updated = true
+				break
+			}
+		}
+		if !updated {
+			st := agent.StatusCompleted
+			if ev.IsError {
+				st = agent.StatusFailed
+			}
+			acts = append(acts, agent.ActivityItem{
+				ID:       fmt.Sprintf("%s-%d", ev.ToolName, len(acts)+1),
+				ToolName: ev.ToolName,
+				Status:   st,
+				Error:    ev.Error,
+			})
+		}
+		tm.Activities.Set(acts)
+		u := s.Usage.Peek()
+		u.ToolSteps++
+		s.Usage.Set(u)
+	case control.EventApprovalRequired:
+		tm.Approval.Set(&agent.ApprovalSpec{
+			InterruptID: ev.InterruptID,
+			DiffPreview: ev.DiffPreview,
+			ModeLab:     s.Settings.Peek().ModeLabShield,
+		})
+		tm.Status.Set(agent.StatusWaiting)
+		tm.Done.Set(true)
+		s.Streaming.Set(false)
+	case control.EventBudgetWarning:
+		u := s.Usage.Peek()
+		u.BudgetWarning = true
+		s.Usage.Set(u)
+	case control.EventDoomLoopTriggered:
+		tm.Error.Set(ev.Error)
+	case control.EventTurnCompleted:
+		tm.Done.Set(true)
+		tm.Status.Set(agent.StatusCompleted)
+		if s.Settings.Peek().CollapseTiming == agent.CollapseOnCompletion {
+			tm.Expanded.Set(false)
+		}
+		s.Streaming.Set(false)
+	}
+}
+
+// RecordTurnUsage accumulates token & prompt-cache stats returned by Session.Send.
+func (s *ChatStore) RecordTurnUsage(inputTokens, cachedTokens, outputTokens int) {
+	u := s.Usage.Peek()
+	u.InputTokens += inputTokens
+	u.CachedTokens += cachedTokens
+	u.OutputTokens += outputTokens
+	s.Usage.Set(u)
+}
+
+// HydratePending restores a cross-process pending approval card returned by Session.PendingApproval().
+func (s *ChatStore) HydratePending(req *asternous.ApprovalReq) {
+	if req == nil || req.InterruptID == "" {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	tm := s.ensureAssistantTurnLocked("restored-approval")
+	tm.Done.Set(true)
+	tm.Status.Set(agent.StatusWaiting)
+	tm.Approval.Set(&agent.ApprovalSpec{
+		InterruptID:  req.InterruptID,
+		URI:          req.URI,
+		ExpectedHash: req.ExpectedHash,
+		DiffPreview:  req.DiffPreview,
+		ModeLab:      s.Settings.Peek().ModeLabShield,
+	})
+}
+
+// ClearApproval removes the pending approval card on a turn after user decision.
+func (s *ChatStore) ClearApproval(interruptID string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, id := range s.turnOrd {
+		tm := s.turns[id]
+		if tm == nil {
+			continue
+		}
+		if ap := tm.Approval.Peek(); ap != nil && ap.InterruptID == interruptID {
+			tm.Approval.Set(nil)
+			tm.Status.Set(agent.StatusCompleted)
+		}
+	}
+}
+
+// BindBus subscribes to a control.EventBus and forwards events via postFn (e.g. c.Post).
+func (s *ChatStore) BindBus(bus *control.EventBus, postFn func(func())) func() {
+	if bus == nil {
+		return func() {}
+	}
+	ch, unsub := bus.Subscribe(128)
+	done := make(chan struct{})
+	go func() {
+		for {
+			select {
+			case <-done:
+				return
+			case ev, ok := <-ch:
+				if !ok {
+					return
+				}
+				e := ev
+				if postFn != nil {
+					postFn(func() { s.ApplyEvent(e) })
+				} else {
+					s.ApplyEvent(e)
+				}
+			}
+		}
+	}()
+	return func() {
+		close(done)
+		unsub()
+	}
+}

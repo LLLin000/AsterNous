@@ -9,9 +9,13 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
+
+	"github.com/cloudwego/eino/schema"
 
 	"github.com/LLLin000/AsterNous/pkg/asterml"
 	"github.com/LLLin000/AsterNous/pkg/eval"
+	astercorehost "github.com/LLLin000/AsterNous/pkg/host/astercore"
 	"github.com/LLLin000/AsterNous/pkg/model"
 	"github.com/LLLin000/AsterNous/pkg/runtime"
 	"github.com/LLLin000/AsterNous/pkg/scimath"
@@ -40,7 +44,7 @@ func runCLI(args []string, in io.Reader, out io.Writer) error {
 	case "skills":
 		return cmdSkills(args[1:], out)
 	case "bench":
-		return cmdBench(out)
+		return cmdBench(args[1:], out)
 	case "chat":
 		return cmdChat(args[1:], in, out)
 	case "help", "-h", "--help":
@@ -58,7 +62,7 @@ func printUsage(out io.Writer) {
 	fmt.Fprintln(out, "  asternous inspect <file.asterml> [raw|objects|graph|schedule|assess]")
 	fmt.Fprintln(out, "  asternous calc [--unit <display_unit>] <expr>")
 	fmt.Fprintln(out, "  asternous skills [list|show <name>|ref <name> <file>]")
-	fmt.Fprintln(out, "  asternous bench")
+	fmt.Fprintln(out, "  asternous bench [--synthetic | --live --dialect <d> --base-url <url> --model <id> [--api-key-env <ENV>]]")
 	fmt.Fprintln(out, "  asternous chat --vault <dir> --doc <file> --dialect openai|anthropic|gemini --base-url <url> --model <name> [--api-key-env <ENV>]")
 }
 
@@ -150,7 +154,26 @@ func cmdSkills(args []string, out io.Writer) error {
 	}
 }
 
-func cmdBench(out io.Writer) error {
+func cmdBench(args []string, out io.Writer) error {
+	fs := flag.NewFlagSet("bench", flag.ContinueOnError)
+	live := fs.Bool("live", false, "run live 3-arm evaluation against a real LLM")
+	synthetic := fs.Bool("synthetic", false, "run deterministic synthetic smoke test (not a real model evaluation)")
+	dialect := fs.String("dialect", "openai", "openai|anthropic|gemini")
+	baseURL := fs.String("base-url", "https://api.openai.com/v1", "model API base URL")
+	modelName := fs.String("model", "gpt-4o-mini", "model ID")
+	apiKeyEnv := fs.String("api-key-env", "OPENAI_API_KEY", "env var holding API key")
+	timeout := fs.Duration("timeout", 90*time.Second, "per-scenario timeout")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if !*live {
+		_ = *synthetic
+		return runSyntheticBench(out)
+	}
+	return runLiveBench(out, model.Dialect(*dialect), *baseURL, *modelName, os.Getenv(*apiKeyEnv), *timeout)
+}
+
+func runSyntheticBench(out io.Writer) error {
 	scenarios := eval.DefaultScenarios()
 	runners := map[eval.Arm]eval.ArmRunner{
 		eval.ArmPlainChat: func(_ context.Context, s eval.Scenario) (eval.ArmResponse, error) {
@@ -173,6 +196,133 @@ func cmdBench(out io.Writer) error {
 	if err != nil {
 		return err
 	}
+	fmt.Fprintln(out, "# [SYNTHETIC SMOKE TEST — NOT A REAL MODEL EVALUATION]")
+	fmt.Fprintln(out, eval.RenderMarkdown(rep))
+	return nil
+}
+
+func runLiveBench(out io.Writer, dialect model.Dialect, baseURL, modelName, apiKey string, timeout time.Duration) error {
+	raw, err := model.NewAdapter(model.Config{
+		Dialect: dialect,
+		BaseURL: baseURL,
+		APIKey:  apiKey,
+		Model:   modelName,
+	})
+	if err != nil {
+		return err
+	}
+	retrying := model.NewRetryingModel(raw, model.RetryConfig{})
+	scenarios := eval.DefaultScenarios()
+
+	scenarioDoc := func(s eval.Scenario) string {
+		var b strings.Builder
+		b.WriteString("---\nasterml: \"2.1\"\nkind: experiment\nid: " + s.ID + "\ntitle: " + s.Title + "\n---\n\n")
+		b.WriteString("# " + s.Title + "\n\n")
+		for _, f := range s.RequiredFacts {
+			b.WriteString("- Fact: " + f + "\n")
+		}
+		for _, c := range s.Constraints {
+			b.WriteString("- Constraint: " + c + "\n")
+		}
+		for _, r := range s.RejectedOptions {
+			b.WriteString("- Rejected: " + r + "\n")
+		}
+		b.WriteString("\n```step\nid: step-1\ntitle: Experiment Step 1\n```\n")
+		return b.String()
+	}
+
+	runners := map[eval.Arm]eval.ArmRunner{
+		eval.ArmPlainChat: func(ctx context.Context, s eval.Scenario) (eval.ArmResponse, error) {
+			cctx, cancel := context.WithTimeout(ctx, timeout)
+			defer cancel()
+			start := time.Now()
+			msg, err := retrying.Generate(cctx, []*schema.Message{schema.UserMessage(s.Prompt)})
+			lat := time.Since(start).Milliseconds()
+			if err != nil {
+				return eval.ArmResponse{Text: "ERROR: " + err.Error(), LatencyMs: lat}, nil
+			}
+			tok := 0
+			if msg.ResponseMeta != nil && msg.ResponseMeta.Usage != nil {
+				tok = msg.ResponseMeta.Usage.PromptTokens + msg.ResponseMeta.Usage.CompletionTokens
+			}
+			return eval.ArmResponse{Text: msg.Content, LatencyMs: lat, Tokens: tok}, nil
+		},
+		eval.ArmContextualChat: func(ctx context.Context, s eval.Scenario) (eval.ArmResponse, error) {
+			cctx, cancel := context.WithTimeout(ctx, timeout)
+			defer cancel()
+			start := time.Now()
+			prompt := "Current Experiment Document:\n" + scenarioDoc(s) + "\nUser Request:\n" + s.Prompt
+			msg, err := retrying.Generate(cctx, []*schema.Message{schema.UserMessage(prompt)})
+			lat := time.Since(start).Milliseconds()
+			if err != nil {
+				return eval.ArmResponse{Text: "ERROR: " + err.Error(), LatencyMs: lat}, nil
+			}
+			tok := 0
+			if msg.ResponseMeta != nil && msg.ResponseMeta.Usage != nil {
+				tok = msg.ResponseMeta.Usage.PromptTokens + msg.ResponseMeta.Usage.CompletionTokens
+			}
+			return eval.ArmResponse{Text: msg.Content, LatencyMs: lat, Tokens: tok}, nil
+		},
+		eval.ArmScientificHarness: func(ctx context.Context, s eval.Scenario) (eval.ArmResponse, error) {
+			cctx, cancel := context.WithTimeout(ctx, timeout)
+			defer cancel()
+			vault, err := os.MkdirTemp("", "asternous-live-bench-*")
+			if err != nil {
+				return eval.ArmResponse{}, err
+			}
+			defer os.RemoveAll(vault)
+			docPath := filepath.Join(vault, s.ID+".asterml")
+			docContent := scenarioDoc(s)
+			if err := os.WriteFile(docPath, []byte(docContent), 0o644); err != nil {
+				return eval.ArmResponse{}, err
+			}
+			doc, err := tx.OpenLiveDocument(docPath)
+			if err != nil {
+				return eval.ArmResponse{}, err
+			}
+			gate := tx.NewHarnessGate(vault, func(string) bool { return false })
+			sess, err := runtime.OpenSession(cctx, runtime.SessionConfig{
+				VaultRoot: vault,
+				SessionID: "live-" + s.ID,
+				DocID:     s.ID,
+				Goal:      s.Title,
+				Model:     retrying,
+				Host:      astercorehost.NewHost(doc, gate),
+				Doc:       doc,
+				Gate:      gate,
+				Router: source.NewRouter(source.RouterConfig{
+					VaultRoot: vault,
+					SpillDir:  filepath.Join(vault, ".asterlab", "cache", "spill"),
+				}),
+			})
+			if err != nil {
+				return eval.ArmResponse{Text: "ERROR: " + err.Error()}, nil
+			}
+			defer sess.Close()
+			start := time.Now()
+			res, err := sess.Send(cctx, s.Prompt, "step-1")
+			lat := time.Since(start).Milliseconds()
+			if err != nil {
+				return eval.ArmResponse{Text: "ERROR: " + err.Error(), LatencyMs: lat}, nil
+			}
+			produced := ""
+			if strings.Contains(res.Text, "```") {
+				produced = res.Text
+			}
+			return eval.ArmResponse{
+				Text:            res.Text,
+				LatencyMs:       lat,
+				Tokens:          res.InputTokens + res.OutputTokens,
+				ProducedAsterML: produced,
+			}, nil
+		},
+	}
+
+	rep, err := eval.RunSuite(context.Background(), runners, scenarios)
+	if err != nil {
+		return err
+	}
+	fmt.Fprintf(out, "# [REAL-LLM EVALUATION] model=%s dialect=%s\n\n", modelName, dialect)
 	fmt.Fprintln(out, eval.RenderMarkdown(rep))
 	return nil
 }

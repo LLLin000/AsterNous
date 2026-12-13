@@ -170,3 +170,10 @@ func (g *BudgetGuard) Stats() BudgetStats {
 	defer g.mu.Unlock()
 	return g.stats
 }
+
+func (g *BudgetGuard) Config() BudgetConfig {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.applyDefaultsLocked()
+	return g.cfg
+}

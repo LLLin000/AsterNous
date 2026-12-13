@@ -1,7 +1,11 @@
 package source
 
 import (
+	"bytes"
+	"compress/zlib"
 	"context"
+	"encoding/json"
+	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -455,5 +459,227 @@ func TestRouterErrors(t *testing.T) {
 	}
 	if _, err := r.Read(ctx, "source://search/unknown?q=x"); err == nil {
 		t.Fatal("unknown search/<kind> should not resolve as a stored ref")
+	}
+}
+
+func makeZlibPDF(t *testing.T, contentStream string, padToMin bool) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	zw := zlib.NewWriter(&buf)
+	if _, err := zw.Write([]byte(contentStream)); err != nil {
+		t.Fatal(err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	var pdf bytes.Buffer
+	pdf.WriteString("%PDF-1.4\n")
+	if padToMin {
+		pdf.WriteString("%" + strings.Repeat("x", 11*1024) + "\n")
+	}
+	pdf.WriteString("1 0 obj << /Length " + fmt.Sprint(buf.Len()) + " /Filter /FlateDecode >> stream\n")
+	pdf.Write(buf.Bytes())
+	pdf.WriteString("\nendstream endobj\n%%EOF\n")
+	return pdf.Bytes()
+}
+
+func TestContentSerialization(t *testing.T) {
+	ctx := context.Background()
+	srv := staticServer(t, "<html><head><title>T</title></head><body>Hello content world</body></html>", "text/html")
+	r := NewRouter(RouterConfig{HTTPClient: srv.Client()})
+	rec, err := r.Read(ctx, srv.URL+"/a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rec.Truncated {
+		t.Fatal("small read should not truncate")
+	}
+	b, _ := json.Marshal(rec)
+	if !strings.Contains(string(b), `"content":"`) || !strings.Contains(string(b), "Hello content world") {
+		t.Fatalf("unspilled https marshal missing content: %s", b)
+	}
+	// Paginated ref read: spill a big vault record, then page by offset.
+	vault := t.TempDir()
+	big := strings.Repeat("0123456789", 60)
+	writeFile(t, filepath.Join(vault, "big.txt"), big)
+	r2 := NewRouter(RouterConfig{VaultRoot: vault, SpillThresholdBytes: 100})
+	env, err := r2.Read(ctx, "vault://big.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !env.Truncated {
+		t.Fatal("expected truncated envelope")
+	}
+	eb, _ := json.Marshal(env)
+	if strings.Contains(string(eb), `"content":"`) {
+		// Note sections may carry content in headersOnly? headers cleared, so top-level content must be absent/empty.
+		var m map[string]any
+		_ = json.Unmarshal(eb, &m)
+		if c, ok := m["content"].(string); ok && c != "" {
+			t.Fatalf("truncated envelope content should be empty, got %q", c)
+		}
+	}
+	page, err := r2.Read(ctx, env.SourceID, ReadOptions{Offset: 10, Limit: 5})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pb, _ := json.Marshal(page)
+	var pm map[string]any
+	_ = json.Unmarshal(pb, &pm)
+	if pm["content"] != "01234" {
+		t.Fatalf("paginated marshal content=%v page=%s", pm["content"], pb)
+	}
+	// Direct paginated read also carries slice content.
+	direct, err := r2.Read(ctx, "vault://big.txt", ReadOptions{Offset: 595, Limit: 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if direct.Content != big[595:] || direct.Content == "" {
+		t.Fatalf("direct paginated content=%q", direct.Content)
+	}
+}
+
+func TestExaProviderAndWebSearch(t *testing.T) {
+	ctx := context.Background()
+	var gotKey, gotMethod string
+	var gotBody map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		gotKey = req.Header.Get("x-api-key")
+		gotMethod = req.Method
+		_ = json.NewDecoder(req.Body).Decode(&gotBody)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"results":[{"title":"Exa Paper","url":"https://example.org/exa","text":"Exa snippet text","publishedDate":"2024-01-02","score":0.9}]}`))
+	}))
+	defer srv.Close()
+
+	p := &ExaProvider{APIKey: "secret-key", BaseURL: srv.URL}
+	hits, err := p.Search(ctx, "biofilm", 3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotKey != "secret-key" || gotMethod != http.MethodPost {
+		t.Fatalf("exa req key=%q method=%q", gotKey, gotMethod)
+	}
+	if gotBody["query"] != "biofilm" || gotBody["numResults"] == float64(0) {
+		t.Fatalf("exa body=%v", gotBody)
+	}
+	if contents, ok := gotBody["contents"].(map[string]any); !ok || contents["text"] != true {
+		t.Fatalf("exa contents=%v", gotBody["contents"])
+	}
+	if len(hits) != 1 || hits[0].URL != "https://example.org/exa" || hits[0].Snippet != "Exa snippet text" || hits[0].PublishedDate != "2024-01-02" || hits[0].Score != 0.9 {
+		t.Fatalf("exa hits=%+v", hits)
+	}
+
+	// Via Router with ExaAPIKey/ExaBaseURL.
+	r := NewRouter(RouterConfig{ExaAPIKey: "k2", ExaBaseURL: srv.URL})
+	rec, err := r.Read(ctx, "source://search/web?q=biofilm")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wh, ok := rec.Metadata.Extra["hits"].([]WebHit)
+	if !ok || len(wh) != 1 || wh[0].Title != "Exa Paper" {
+		t.Fatalf("router exa hits=%#v", rec.Metadata.Extra["hits"])
+	}
+	if gotKey != "k2" {
+		t.Fatalf("router exa key=%q", gotKey)
+	}
+
+	// Explicit SearchProvider takes precedence.
+	stub := stubProvider{}
+	r2 := NewRouter(RouterConfig{SearchProvider: stub, ExaAPIKey: "unused", ExaBaseURL: srv.URL})
+	rec2, err := r2.Read(ctx, "source://search/web", ReadOptions{Query: "x"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wh2, _ := rec2.Metadata.Extra["hits"].([]WebHit)
+	if len(wh2) != 1 || wh2[0].URL != "https://stub.example/*" && wh2[0].URL != "https://stub.example/a" {
+		t.Fatalf("stub hits=%+v", wh2)
+	}
+}
+
+type stubProvider struct{}
+
+func (stubProvider) Search(ctx context.Context, q string, n int) ([]SearchHit, error) {
+	return []SearchHit{{Title: "Stub", URL: "https://stub.example/a", Snippet: "s"}}, nil
+}
+
+func TestPDFTextExtractionWebAndVault(t *testing.T) {
+	ctx := context.Background()
+	content := "BT /F1 24 Tf 100 700 Td (Hello PDF World) Tj [(Biofilm) 10 ( grows)] TJ ET"
+	pdfBytes := makeZlibPDF(t, content, true)
+	// Direct extractor.
+	text, readable, _ := ExtractPDFText(pdfBytes)
+	if !readable || !strings.Contains(text, "Hello PDF World") || !strings.Contains(text, "Biofilm") {
+		t.Fatalf("extract text=%q readable=%v", text, readable)
+	}
+	// https://
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		w.Header().Set("Content-Type", "application/pdf")
+		_, _ = w.Write(pdfBytes)
+	}))
+	defer srv.Close()
+	r := NewRouter(RouterConfig{HTTPClient: srv.Client()})
+	rec, err := r.Read(ctx, srv.URL+"/paper.pdf")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rec.Metadata.Extra["pdf_extraction"] != "text" || !strings.Contains(rec.FullText, "Hello PDF World") || !strings.Contains(rec.Content, "Hello PDF World") {
+		t.Fatalf("web pdf rec full=%q content=%q meta=%+v", rec.FullText, rec.Content, rec.Metadata.Extra)
+	}
+	// vault://manual.pdf (small, no padding needed)
+	vault := t.TempDir()
+	small := makeZlibPDF(t, content, false)
+	if err := os.WriteFile(filepath.Join(vault, "manual.pdf"), small, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	rv := NewRouter(RouterConfig{VaultRoot: vault})
+	vrec, err := rv.Read(ctx, "vault://manual.pdf")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if vrec.Metadata.Extra["pdf_extraction"] != "text" || !strings.Contains(vrec.FullText, "Biofilm") {
+		t.Fatalf("vault pdf full=%q meta=%+v", vrec.FullText, vrec.Metadata.Extra)
+	}
+	// Scanned/empty PDF -> needs_vision, and fallback fills text.
+	empty := makeZlibPDF(t, "BT ET", true)
+	if _, readable, _ := ExtractPDFText(empty); readable {
+		t.Fatal("empty pdf should not be readable")
+	}
+	srv2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		w.Header().Set("Content-Type", "application/pdf")
+		_, _ = w.Write(empty)
+	}))
+	defer srv2.Close()
+	r2 := NewRouter(RouterConfig{HTTPClient: srv2.Client()})
+	srec, err := r2.Read(ctx, srv2.URL+"/scan.pdf")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if srec.Metadata.Extra["needs_vision"] != "true" {
+		t.Fatalf("scanned meta=%+v", srec.Metadata.Extra)
+	}
+	r3 := NewRouter(RouterConfig{HTTPClient: srv2.Client(), PDFVisionFallback: func(ctx context.Context, raw []byte, uri string) (string, error) {
+		if len(raw) == 0 || !strings.HasPrefix(uri, "http") {
+			return "", fmt.Errorf("bad fallback args")
+		}
+		return "vision extracted text", nil
+	}})
+	frec, err := r3.Read(ctx, srv2.URL+"/scan.pdf")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(frec.FullText, "vision extracted text") {
+		t.Fatalf("vision fallback full=%q meta=%+v", frec.FullText, frec.Metadata.Extra)
+	}
+	// Vault scanned.
+	if err := os.WriteFile(filepath.Join(vault, "scan.pdf"), makeZlibPDF(t, "BT ET", false), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	vscan, err := rv.Read(ctx, "vault://scan.pdf")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if vscan.Metadata.Extra["needs_vision"] != "true" {
+		t.Fatalf("vault scanned meta=%+v", vscan.Metadata.Extra)
 	}
 }

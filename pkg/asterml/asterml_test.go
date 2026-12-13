@@ -181,16 +181,28 @@ func TestGraphView(t *testing.T) {
 	if !has("calc-1", "plate-1", "references") {
 		t.Errorf("missing @plate-1 references edge: %+v", g.Edges)
 	}
-	if !has("grp-1", "plate-1", "flows_to") || !has("plate-1", "calc-1", "flows_to") {
-		t.Errorf("missing flow edges: %+v", g.Edges)
+	for _, e := range g.Edges {
+		if e.Relation == "flows_to" {
+			t.Errorf("unexpected synthesized flows_to edge: %+v", g.Edges)
+		}
 	}
 }
 
-func TestGraphFlowWithoutRefs(t *testing.T) {
+func TestGraphWithoutRefsHasNoEdges(t *testing.T) {
 	src := "```group_table\nid: g1\n```\n\n```plate\nid: p1\n```\n\n```calculator\nid: c1\n```\n"
 	out := mustInspect(t, src, "graph")
-	if !strings.Contains(out, `"flows_to"`) || !strings.Contains(out, `"g1"`) || !strings.Contains(out, `"c1"`) {
-		t.Fatalf("flow-only graph = %s", out)
+	if strings.Contains(out, `"flows_to"`) || !strings.Contains(out, `"g1"`) || !strings.Contains(out, `"c1"`) {
+		t.Fatalf("graph without explicit refs must have nodes but no edges: %s", out)
+	}
+	var g struct {
+		Nodes []string    `json:"nodes"`
+		Edges []GraphEdge `json:"edges"`
+	}
+	if err := json.Unmarshal([]byte(out), &g); err != nil {
+		t.Fatal(err)
+	}
+	if len(g.Nodes) != 3 || len(g.Edges) != 0 {
+		t.Fatalf("graph = %+v, want 3 nodes, 0 edges", g)
 	}
 }
 

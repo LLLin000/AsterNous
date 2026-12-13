@@ -117,14 +117,18 @@ func (rs *RuntimeScene) Evaluate() error {
 	var wells []PlateAssignment
 	if repQ, ok := vars["replicates"]; ok && len(rs.Spec.Groups) > 0 {
 		reps := int(repQ.Base)
-		rows := "ABCDEFGH"
 		idx := 0
 		for _, g := range rs.Spec.Groups {
 			for r := 0; r < reps; r++ {
-				row := rows[idx/12]
-				col := (idx % 12) + 1
+				wellIdx := idx % 96
+				row := "ABCDEFGH"[wellIdx/12]
+				col := (wellIdx % 12) + 1
+				well := fmt.Sprintf("%c%02d", row, col)
+				if plate := idx/96 + 1; plate > 1 {
+					well = fmt.Sprintf("P%d:%s", plate, well)
+				}
 				wells = append(wells, PlateAssignment{
-					Well:  fmt.Sprintf("%c%02d", row, col),
+					Well:  well,
 					Group: g,
 				})
 				idx++
@@ -158,9 +162,14 @@ func (rs *RuntimeScene) CompileToAsterML() string {
 		}
 		b.WriteString("```\n\n")
 
+		plates := (len(rs.LastEval.Wells) + 95) / 96
 		b.WriteString("```plate\n")
 		b.WriteString("id: plate-1\n")
-		b.WriteString("format: 96-well\n")
+		if plates > 1 {
+			b.WriteString(fmt.Sprintf("format: 96-well x %d plates\n", plates))
+		} else {
+			b.WriteString("format: 96-well\n")
+		}
 		b.WriteString("assignments:\n")
 		for _, w := range rs.LastEval.Wells {
 			b.WriteString(fmt.Sprintf("  %s: %s\n", w.Well, w.Group))
@@ -177,6 +186,26 @@ func (rs *RuntimeScene) CompileToAsterML() string {
 	b.WriteString("outputs:\n")
 	for _, d := range rs.Spec.Derived {
 		b.WriteString(fmt.Sprintf("  %s: %s\n", d.ID, rs.LastEval.Formatted[d.ID]))
+	}
+	if len(rs.Spec.Derived) > 0 {
+		b.WriteString("derived:\n")
+		for _, d := range rs.Spec.Derived {
+			b.WriteString(fmt.Sprintf("  - id: %s\n", d.ID))
+			if d.Label != "" {
+				b.WriteString(fmt.Sprintf("    label: %s\n", d.Label))
+			}
+			b.WriteString(fmt.Sprintf("    expr: %s\n", d.Expr))
+			b.WriteString(fmt.Sprintf("    display_unit: %s\n", d.DisplayUnit))
+			b.WriteString(fmt.Sprintf("    value: %s\n", rs.LastEval.Formatted[d.ID]))
+		}
+	}
+	if len(rs.Spec.Constraints) > 0 {
+		b.WriteString("constraints:\n")
+		for _, c := range rs.Spec.Constraints {
+			b.WriteString(fmt.Sprintf("  - id: %s\n", c.ID))
+			b.WriteString(fmt.Sprintf("    expr: %s\n", c.Expr))
+			b.WriteString(fmt.Sprintf("    message: %s\n", c.Message))
+		}
 	}
 	b.WriteString("```\n")
 	return b.String()

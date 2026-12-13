@@ -235,10 +235,6 @@ func assess(doc *Document) AssessReport {
 	return r
 }
 
-// flowRank is the natural scientific flow: group_table -> plate -> calculator.
-var flowRank = map[string]int{"group_table": 0, "plate": 1, "calculator": 2}
-var rankKind = map[int]string{0: "group_table", 1: "plate", 2: "calculator"}
-
 func buildGraph(doc *Document) graphView {
 	g := graphView{Nodes: []string{}, Edges: []GraphEdge{}}
 	known := map[string]bool{}
@@ -281,18 +277,6 @@ func buildGraph(doc *Document) graphView {
 				}
 			}
 		}
-	}
-	// Natural flow: each plate follows the latest group_table, each
-	// calculator follows the latest plate.
-	lastByKind := map[string]string{}
-	for i := range doc.Blocks {
-		b := &doc.Blocks[i]
-		if rank, ok := flowRank[b.Kind]; ok && rank > 0 {
-			if prev, ok := lastByKind[rankKind[rank-1]]; ok {
-				addEdge(prev, blockLabel(b), "flows_to")
-			}
-		}
-		lastByKind[b.Kind] = blockLabel(b)
 	}
 	return g
 }

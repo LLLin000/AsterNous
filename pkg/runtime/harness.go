@@ -13,6 +13,8 @@ import (
 
 	"github.com/LLLin000/AsterNous/pkg/compaction"
 	"github.com/LLLin000/AsterNous/pkg/control"
+	"github.com/LLLin000/AsterNous/pkg/host"
+	astercorehost "github.com/LLLin000/AsterNous/pkg/host/astercore"
 	"github.com/LLLin000/AsterNous/pkg/mcp"
 	"github.com/LLLin000/AsterNous/pkg/skills"
 	"github.com/LLLin000/AsterNous/pkg/source"
@@ -20,15 +22,17 @@ import (
 )
 
 type HarnessConfig struct {
-	VaultRoot   string
-	SessionID   string
-	Model       model.ToolCallingChatModel
-	Doc         *tx.LiveDocument
-	Gate        *tx.HarnessGate
-	Router      *source.Router
-	Skills      *skills.Registry
-	MCP         *mcp.Registry
-	Instruction string
+	VaultRoot       string
+	SessionID       string
+	Model           model.ToolCallingChatModel
+	Host            *host.Host
+	Doc             *tx.LiveDocument
+	Gate            *tx.HarnessGate
+	Router          *source.Router
+	Skills          *skills.Registry
+	MCP             *mcp.Registry
+	Instruction     string
+	EnableStreaming bool
 }
 
 type ScientificHarness struct {
@@ -83,13 +87,18 @@ func NewScientificHarness(ctx context.Context, cfg HarnessConfig) (*ScientificHa
 		mcpReg = mcp.NewRegistry()
 	}
 
+	effectiveHost := cfg.Host
+	if effectiveHost == nil {
+		effectiveHost = astercorehost.NewHost(cfg.Doc, cfg.Gate)
+	}
+
 	tt := &toolTelemetry{Bus: bus, Doom: doom, Budget: budget, Trace: trace}
-	viz := NewVizTool(tt)
+	viz := &VizTool{Viz: effectiveHost.Viz, Telemetry: tt}
 	tools := []tool.BaseTool{
-		&ReadTool{Router: cfg.Router, Doc: cfg.Doc, Skills: reg, MCP: mcpReg, SpillMaxByte: 16384, Telemetry: tt},
-		&CalcTool{Telemetry: tt},
+		&ReadTool{Router: cfg.Router, Doc: cfg.Doc, Docs: effectiveHost.Docs, Skills: reg, MCP: mcpReg, SpillMaxByte: 16384, Telemetry: tt},
+		&CalcTool{Compute: effectiveHost.Compute, Telemetry: tt},
 		viz,
-		&EditTool{Doc: cfg.Doc, Gate: cfg.Gate, Telemetry: tt},
+		&EditTool{Doc: cfg.Doc, Docs: effectiveHost.Docs, Gate: cfg.Gate, Telemetry: tt},
 	}
 
 	agent, err := adk.NewChatModelAgent(ctx, &adk.ChatModelAgentConfig{
@@ -111,6 +120,7 @@ func NewScientificHarness(ctx context.Context, cfg HarnessConfig) (*ScientificHa
 	runner := adk.NewRunner(ctx, adk.RunnerConfig{
 		Agent:           agent,
 		CheckPointStore: store,
+		EnableStreaming: cfg.EnableStreaming,
 	})
 	return &ScientificHarness{
 		Agent:    agent,

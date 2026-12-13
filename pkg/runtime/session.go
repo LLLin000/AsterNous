@@ -3,8 +3,13 @@ package runtime
 import (
 	"context"
 	"crypto/rand"
+	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
+	"io"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -14,6 +19,8 @@ import (
 	"github.com/cloudwego/eino/schema"
 
 	"github.com/LLLin000/AsterNous/pkg/control"
+	"github.com/LLLin000/AsterNous/pkg/host"
+	astercorehost "github.com/LLLin000/AsterNous/pkg/host/astercore"
 	"github.com/LLLin000/AsterNous/pkg/mcp"
 	"github.com/LLLin000/AsterNous/pkg/skills"
 	"github.com/LLLin000/AsterNous/pkg/source"
@@ -26,6 +33,7 @@ type SessionConfig struct {
 	DocID                    string
 	Goal                     string
 	Model                    einomodel.ToolCallingChatModel
+	Host                     *host.Host
 	Doc                      *tx.LiveDocument
 	Gate                     *tx.HarnessGate
 	Router                   *source.Router
@@ -42,6 +50,22 @@ type ApprovalRequest struct {
 	DiffPreview  string
 }
 
+// Attachment is a multimodal input to SendContent. Kind: "image" | "text".
+type Attachment struct {
+	Kind     string
+	MIMEType string
+	URL      string
+	Data     []byte
+}
+
+type pendingApprovalRecord struct {
+	CheckpointID string `json:"checkpoint_id"`
+	InterruptID  string `json:"interrupt_id"`
+	URI          string `json:"uri"`
+	ExpectedHash string `json:"expected_hash"`
+	DiffPreview  string `json:"diff_preview"`
+}
+
 type TurnResult struct {
 	TurnID          string
 	Text            string
@@ -55,12 +79,14 @@ type TurnResult struct {
 
 type Session struct {
 	Config    SessionConfig
+	Host      *host.Host
 	Harness   *ScientificHarness
 	Workspace *WorkspaceLedger
 
 	mu       sync.Mutex
 	cancelFn context.CancelFunc
 	lastCPID string
+	pending  *pendingApprovalRecord
 }
 
 func newTurnID() string {
@@ -78,7 +104,15 @@ func OpenSession(ctx context.Context, cfg SessionConfig) (*Session, error) {
 	if cfg.SessionID == "" {
 		cfg.SessionID = "default"
 	}
-	if cfg.Gate != nil {
+	effectiveHost := cfg.Host
+	if effectiveHost == nil {
+		effectiveHost = astercorehost.NewHost(cfg.Doc, cfg.Gate)
+	}
+	if effectiveHost != nil && effectiveHost.Docs != nil {
+		if _, err := effectiveHost.Docs.Recover(); err != nil {
+			return nil, err
+		}
+	} else if cfg.Gate != nil {
 		if _, err := cfg.Gate.Recover(); err != nil {
 			return nil, err
 		}
@@ -88,19 +122,106 @@ func OpenSession(ctx context.Context, cfg SessionConfig) (*Session, error) {
 		return nil, err
 	}
 	h, err := NewScientificHarness(ctx, HarnessConfig{
-		VaultRoot: cfg.VaultRoot,
-		SessionID: cfg.SessionID,
-		Model:     cfg.Model,
-		Doc:       cfg.Doc,
-		Gate:      cfg.Gate,
-		Router:    cfg.Router,
-		Skills:    cfg.Skills,
-		MCP:       cfg.MCP,
+		VaultRoot:       cfg.VaultRoot,
+		SessionID:       cfg.SessionID,
+		Model:           cfg.Model,
+		Host:            effectiveHost,
+		Doc:             cfg.Doc,
+		Gate:            cfg.Gate,
+		Router:          cfg.Router,
+		Skills:          cfg.Skills,
+		MCP:             cfg.MCP,
+		EnableStreaming: cfg.EnableStreaming,
 	})
 	if err != nil {
 		return nil, err
 	}
-	return &Session{Config: cfg, Harness: h, Workspace: wl}, nil
+	s := &Session{Config: cfg, Host: effectiveHost, Harness: h, Workspace: wl}
+	if err := s.loadPending(); err != nil {
+		return nil, err
+	}
+	return s, nil
+}
+
+func (s *Session) pendingPath() string {
+	return filepath.Join(s.Config.VaultRoot, ".asterlab", "sessions", s.Config.SessionID+".pending.json")
+}
+
+func (s *Session) loadPending() error {
+	b, err := os.ReadFile(s.pendingPath())
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	if len(b) == 0 {
+		return nil
+	}
+	var rec pendingApprovalRecord
+	if err := json.Unmarshal(b, &rec); err != nil {
+		return fmt.Errorf("corrupt pending approval file: %w", err)
+	}
+	s.pending = &rec
+	s.lastCPID = rec.CheckpointID
+	return nil
+}
+
+func (s *Session) persistPending(cpID string, appr *ApprovalRequest) error {
+	if appr == nil || appr.InterruptID == "" {
+		return nil
+	}
+	rec := &pendingApprovalRecord{
+		CheckpointID: cpID,
+		InterruptID:  appr.InterruptID,
+		URI:          appr.URI,
+		ExpectedHash: appr.ExpectedHash,
+		DiffPreview:  appr.DiffPreview,
+	}
+	s.mu.Lock()
+	s.pending = rec
+	s.lastCPID = cpID
+	s.mu.Unlock()
+	path := s.pendingPath()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
+	b, err := json.Marshal(rec)
+	if err != nil {
+		return err
+	}
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, b, 0o644); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
+}
+
+func (s *Session) deletePending() {
+	s.mu.Lock()
+	s.pending = nil
+	s.mu.Unlock()
+	_ = os.Remove(s.pendingPath())
+}
+
+// PendingApproval returns the suspended approval, if any (incl. recovered
+// from a previous process via OpenSession).
+func (s *Session) PendingApproval() *ApprovalRequest {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.pending == nil {
+		return nil
+	}
+	return &ApprovalRequest{
+		InterruptID:  s.pending.InterruptID,
+		URI:          s.pending.URI,
+		ExpectedHash: s.pending.ExpectedHash,
+		DiffPreview:  s.pending.DiffPreview,
+	}
 }
 
 func (s *Session) publish(ev control.HarnessEvent) {
@@ -110,6 +231,9 @@ func (s *Session) publish(ev control.HarnessEvent) {
 }
 
 func (s *Session) docHash() string {
+	if s.Host != nil && s.Host.Docs != nil {
+		return s.Host.Docs.DiskHash()
+	}
 	if s.Config.Doc != nil {
 		return s.Config.Doc.DiskHash
 	}
@@ -132,7 +256,11 @@ func (s *Session) consume(turnCtx context.Context, iter *adk.AsyncIterator[*adk.
 			return ev.Err
 		}
 		if mv := messageVariant(ev); mv != nil {
-			if msg, err := mv.GetMessage(); err == nil && msg != nil && isAssistantVariant(mv, msg) {
+			if mv.IsStreaming && mv.MessageStream != nil && mv.Role == schema.Assistant {
+				if err := s.drainStream(mv, res); err != nil {
+					return err
+				}
+			} else if msg, err := mv.GetMessage(); err == nil && msg != nil && isAssistantVariant(mv, msg) {
 				if msg.Content != "" {
 					res.Text += msg.Content
 					s.publish(control.HarnessEvent{Kind: control.EventTextDelta, TurnID: res.TurnID, Text: msg.Content})
@@ -166,6 +294,37 @@ func (s *Session) consume(turnCtx context.Context, iter *adk.AsyncIterator[*adk.
 		}
 	}
 	return nil
+}
+
+// drainStream consumes incremental chunks, publishing each delta.
+func (s *Session) drainStream(mv *adk.TypedMessageVariant[*schema.Message], res *TurnResult) error {
+	for {
+		chunk, err := mv.MessageStream.Recv()
+		if err == io.EOF {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if chunk == nil {
+			continue
+		}
+		if chunk.Content != "" {
+			res.Text += chunk.Content
+			s.publish(control.HarnessEvent{Kind: control.EventTextDelta, TurnID: res.TurnID, Text: chunk.Content})
+		}
+		if chunk.ReasoningContent != "" {
+			res.Reasoning += chunk.ReasoningContent
+			s.publish(control.HarnessEvent{Kind: control.EventThinkingDelta, TurnID: res.TurnID, Text: chunk.ReasoningContent})
+		}
+		if u := tokenUsage(chunk); u != nil {
+			// Streaming usage arrives (at most) on the final chunk; last wins,
+			// summing per-chunk copies would double-count.
+			res.InputTokens = u.PromptTokens
+			res.CachedTokens = u.PromptTokenDetails.CachedTokens
+			res.OutputTokens = u.CompletionTokens
+		}
+	}
 }
 
 func messageVariant(ev *adk.AgentEvent) *adk.TypedMessageVariant[*schema.Message] {
@@ -220,7 +379,43 @@ func reconstructMessages(entries []tx.SessionEntry) []*schema.Message {
 	return msgs
 }
 
+func attachmentParts(text string, atts []Attachment) ([]schema.MessageInputPart, error) {
+	parts := []schema.MessageInputPart{{Type: schema.ChatMessagePartTypeText, Text: text}}
+	for _, att := range atts {
+		switch att.Kind {
+		case "image":
+			img := &schema.MessageInputImage{}
+			img.MIMEType = att.MIMEType
+			if att.URL != "" {
+				u := att.URL
+				img.URL = &u
+			}
+			if len(att.Data) > 0 {
+				b64 := base64.StdEncoding.EncodeToString(att.Data)
+				img.Base64Data = &b64
+			}
+			if img.URL == nil && img.Base64Data == nil {
+				return nil, codedErr("INVALID_ATTACHMENT", "image attachment needs URL or Data", "set Attachment.URL or Attachment.Data")
+			}
+			parts = append(parts, schema.MessageInputPart{Type: schema.ChatMessagePartTypeImageURL, Image: img})
+		case "text":
+			txt := string(att.Data)
+			if txt == "" {
+				txt = att.URL
+			}
+			parts = append(parts, schema.MessageInputPart{Type: schema.ChatMessagePartTypeText, Text: txt})
+		default:
+			return nil, codedErr("INVALID_ATTACHMENT", fmt.Sprintf("unknown attachment kind %q", att.Kind), `use kind "image" or "text"`)
+		}
+	}
+	return parts, nil
+}
+
 func (s *Session) Send(ctx context.Context, userText string, focusStep string) (*TurnResult, error) {
+	return s.SendContent(ctx, userText, nil, focusStep)
+}
+
+func (s *Session) SendContent(ctx context.Context, userText string, attachments []Attachment, focusStep string) (*TurnResult, error) {
 	turnID := newTurnID()
 	res := &TurnResult{TurnID: turnID}
 
@@ -265,6 +460,20 @@ func (s *Session) Send(ctx context.Context, userText string, focusStep string) (
 		}
 	}
 	msgs = appendToLastUser(msgs, suffix.String())
+	if len(attachments) > 0 {
+		for i := len(msgs) - 1; i >= 0; i-- {
+			if msgs[i] != nil && msgs[i].Role == schema.User {
+				parts, err := attachmentParts(msgs[i].Content, attachments)
+				if err != nil {
+					return nil, err
+				}
+				cp := *msgs[i]
+				cp.UserInputMultiContent = parts
+				msgs[i] = &cp
+				break
+			}
+		}
+	}
 
 	turnCtx, cancel := context.WithCancel(ctx)
 	s.mu.Lock()
@@ -289,6 +498,9 @@ func (s *Session) Send(ctx context.Context, userText string, focusStep string) (
 		s.mu.Lock()
 		s.lastCPID = cpID
 		s.mu.Unlock()
+		if err := s.persistPending(cpID, res.PendingApproval); err != nil {
+			return nil, err
+		}
 		_ = s.Harness.Trace.Record(tx.TraceEvent{
 			Kind: "llm", TurnID: turnID, DurationMs: time.Since(start).Milliseconds(),
 			InputTokens: res.InputTokens, CachedTokens: res.CachedTokens, OutputTokens: res.OutputTokens,
@@ -337,10 +549,20 @@ func appendToLastUser(msgs []*schema.Message, suffix string) []*schema.Message {
 func (s *Session) RespondApproval(ctx context.Context, interruptID string, approved bool) (*TurnResult, error) {
 	s.mu.Lock()
 	cpID := s.lastCPID
+	pend := s.pending
 	s.mu.Unlock()
-	if cpID == "" {
-		return nil, fmt.Errorf("no pending approval to resume")
+	if cpID == "" && pend != nil {
+		cpID = pend.CheckpointID
 	}
+	if interruptID == "" && pend != nil {
+		interruptID = pend.InterruptID
+	}
+	if cpID == "" {
+		return nil, codedErr("NO_PENDING_APPROVAL", "no pending approval to resume", "call Send and wait for an approval request first")
+	}
+	// Consumed: clear the durable record now; re-persisted below if the
+	// resume pauses again on a further interrupt.
+	s.deletePending()
 	turnID := newTurnID()
 	res := &TurnResult{TurnID: turnID}
 	start := time.Now()
@@ -361,6 +583,9 @@ func (s *Session) RespondApproval(ctx context.Context, interruptID string, appro
 
 	if res.PendingApproval != nil {
 		// Paused again on a further interrupt; checkpoint stays resumable.
+		if err := s.persistPending(cpID, res.PendingApproval); err != nil {
+			return nil, err
+		}
 		_ = s.Harness.Trace.Record(tx.TraceEvent{
 			Kind: "approval", TurnID: turnID, DurationMs: time.Since(start).Milliseconds(),
 			InputTokens: res.InputTokens, CachedTokens: res.CachedTokens, OutputTokens: res.OutputTokens,
@@ -388,6 +613,7 @@ func (s *Session) RespondApproval(ctx context.Context, interruptID string, appro
 	s.mu.Lock()
 	s.lastCPID = ""
 	s.mu.Unlock()
+	s.deletePending()
 	s.publish(control.HarnessEvent{Kind: control.EventTurnCompleted, TurnID: turnID})
 	if _, err := s.Harness.Tree.Append(tx.SessionEntry{
 		Kind: "assistant", Role: "assistant", Content: res.Text, DocHash: s.docHash(),
@@ -434,6 +660,8 @@ func (s *Session) Close() {
 	s.lastCPID = ""
 	s.cancelFn = nil
 	s.mu.Unlock()
+	// pendingApproval (durable file) intentionally survives Close for
+	// cross-process recovery in the next OpenSession.
 	if s.Harness != nil && s.Harness.Bus != nil {
 		s.Harness.Bus.Close()
 	}

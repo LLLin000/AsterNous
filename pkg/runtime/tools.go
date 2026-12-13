@@ -14,6 +14,8 @@ import (
 	"github.com/LLLin000/AsterNous/pkg/asterml"
 	"github.com/LLLin000/AsterNous/pkg/compaction"
 	"github.com/LLLin000/AsterNous/pkg/control"
+	"github.com/LLLin000/AsterNous/pkg/host"
+	"github.com/LLLin000/AsterNous/pkg/host/standalone"
 	"github.com/LLLin000/AsterNous/pkg/mcp"
 	"github.com/LLLin000/AsterNous/pkg/scimath"
 	"github.com/LLLin000/AsterNous/pkg/skills"
@@ -49,6 +51,43 @@ type toolTelemetry struct {
 	Doom   *control.DoomLoopGuard
 	Budget *control.BudgetGuard
 	Trace  *tx.TraceLogger
+}
+
+// codedErr is a structured diagnostic: [CODE] message | hint: ...
+func codedErr(code, msg, hint string) error {
+	return fmt.Errorf("[%s] %s | hint: %s", code, msg, hint)
+}
+
+func budgetLimits(g *control.BudgetGuard) (maxSteps, maxTokens int) {
+	if g == nil {
+		return 24, 0
+	}
+	cfg := g.Config()
+	return cfg.MaxToolSteps, cfg.MaxSessionTokens
+}
+
+// preCheck blocks tool execution before the body runs when budget is exhausted.
+func (tt *toolTelemetry) preCheck(toolName string) error {
+	if tt == nil || tt.Budget == nil {
+		return nil
+	}
+	stats := tt.Budget.Stats()
+	maxSteps, maxTokens := budgetLimits(tt.Budget)
+	if maxSteps > 0 && stats.ToolSteps >= maxSteps {
+		err := codedErr("BUDGET_EXCEEDED", fmt.Sprintf("tool step budget exhausted: %d/%d steps used", stats.ToolSteps, maxSteps), "finish with a summary instead of starting new tool calls")
+		if tt.Bus != nil {
+			tt.Bus.Publish(control.HarnessEvent{Kind: control.EventToolResult, ToolName: toolName, IsError: true, Error: err.Error()})
+		}
+		return err
+	}
+	if maxTokens > 0 && stats.SessionTokens >= maxTokens {
+		err := codedErr("BUDGET_EXCEEDED", fmt.Sprintf("session token budget exhausted: %d/%d tokens used", stats.SessionTokens, maxTokens), "finish with a summary instead of starting new tool calls")
+		if tt.Bus != nil {
+			tt.Bus.Publish(control.HarnessEvent{Kind: control.EventToolResult, ToolName: toolName, IsError: true, Error: err.Error()})
+		}
+		return err
+	}
+	return nil
 }
 
 func (tt *toolTelemetry) record(toolName, argsJSON string, start time.Time, err error) error {
@@ -100,6 +139,7 @@ func (tt *toolTelemetry) record(toolName, argsJSON string, start time.Time, err 
 type ReadTool struct {
 	Router       *source.Router
 	Doc          *tx.LiveDocument
+	Docs         host.DocumentHost
 	Skills       *skills.Registry
 	MCP          *mcp.Registry
 	SpillMaxByte int
@@ -111,16 +151,19 @@ func (t *ReadTool) Info(context.Context) (*schema.ToolInfo, error) {
 		Name: "read",
 		Desc: "Unified read over vault://, asterml://current/*, skill://, mcp://, source://, doi://, pmid://, pmc://, rrid://, pubchem://, https://",
 		ParamsOneOf: schema.NewParamsOneOfByParams(map[string]*schema.ParameterInfo{
-			"uri":     {Type: schema.String, Required: true},
-			"section": {Type: schema.String},
-			"offset":  {Type: schema.Integer},
-			"limit":   {Type: schema.Integer},
-			"query":   {Type: schema.String},
+			"uri":     {Type: schema.String, Required: true, Desc: "URI: vault://, asterml://current/*, skill://, mcp://, source://, doi://, pmid://, pmc://, rrid://, pubchem://, https://"},
+			"section": {Type: schema.String, Desc: "Section heading to read within the resource"},
+			"offset":  {Type: schema.Integer, Desc: "Line/record offset"},
+			"limit":   {Type: schema.Integer, Desc: "Maximum lines/records to return"},
+			"query":   {Type: schema.String, Desc: "Text query filter"},
 		}),
 	}, nil
 }
 
 func (t *ReadTool) InvokableRun(ctx context.Context, argsJSON string, _ ...tool.Option) (string, error) {
+	if err := t.Telemetry.preCheck("read"); err != nil {
+		return "", err
+	}
 	start := time.Now()
 	var req struct {
 		URI     string `json:"uri"`
@@ -130,10 +173,17 @@ func (t *ReadTool) InvokableRun(ctx context.Context, argsJSON string, _ ...tool.
 		Query   string `json:"query"`
 	}
 	if err := json.Unmarshal([]byte(argsJSON), &req); err != nil {
-		return "", t.Telemetry.record("read", argsJSON, start, err)
+		return "", t.Telemetry.record("read", argsJSON, start, codedErr("INVALID_ARGS", "malformed JSON arguments: "+err.Error(), "resend read args as a JSON object with uri"))
+	}
+	if req.URI == "" {
+		return "", t.Telemetry.record("read", argsJSON, start, codedErr("INVALID_ARGS", "uri is required", `set uri, e.g. "vault://exp.asterml"`))
 	}
 
 	if strings.HasPrefix(req.URI, "asterml://") {
+		if t.Docs != nil {
+			out, err := t.Docs.Inspect(req.URI)
+			return out, t.Telemetry.record("read", argsJSON, start, err)
+		}
 		if t.Doc == nil {
 			return "", t.Telemetry.record("read", argsJSON, start, fmt.Errorf("no active LiveDocument"))
 		}
@@ -182,6 +232,7 @@ func (t *ReadTool) InvokableRun(ctx context.Context, argsJSON string, _ ...tool.
 // --- 2. calc ---
 
 type CalcTool struct {
+	Compute   host.ComputeHost
 	Telemetry *toolTelemetry
 }
 
@@ -190,13 +241,27 @@ func (t *CalcTool) Info(context.Context) (*schema.ToolInfo, error) {
 		Name: "calc",
 		Desc: "Deterministic Quantity-Aware scientific expression evaluator",
 		ParamsOneOf: schema.NewParamsOneOfByParams(map[string]*schema.ParameterInfo{
-			"expr":         {Type: schema.String, Required: true},
-			"display_unit": {Type: schema.String},
+			"expr":         {Type: schema.String, Required: true, Desc: "Scientific expression, e.g. \"4 * 3 * 100 uL\""},
+			"display_unit": {Type: schema.String, Desc: "Optional unit to format the result in, e.g. mL"},
+			"vars": {
+				Type: schema.Object,
+				Desc: "Variables available in expr: each value is an object {value: number, unit: string}, e.g. {\"vol\": {\"value\": 100, \"unit\": \"uL\"}}",
+				ElemInfo: &schema.ParameterInfo{
+					Type: schema.Object,
+					SubParams: map[string]*schema.ParameterInfo{
+						"value": {Type: schema.Number, Required: true, Desc: "Numeric value"},
+						"unit":  {Type: schema.String, Desc: "Unit of value, e.g. uL, mg/mL"},
+					},
+				},
+			},
 		}),
 	}, nil
 }
 
 func (t *CalcTool) InvokableRun(_ context.Context, argsJSON string, _ ...tool.Option) (string, error) {
+	if err := t.Telemetry.preCheck("calc"); err != nil {
+		return "", err
+	}
 	start := time.Now()
 	var req struct {
 		Expr        string `json:"expr"`
@@ -207,7 +272,22 @@ func (t *CalcTool) InvokableRun(_ context.Context, argsJSON string, _ ...tool.Op
 		} `json:"vars"`
 	}
 	if err := json.Unmarshal([]byte(argsJSON), &req); err != nil {
-		return "", t.Telemetry.record("calc", argsJSON, start, err)
+		return "", t.Telemetry.record("calc", argsJSON, start, codedErr("INVALID_ARGS", "malformed JSON arguments: "+err.Error(), `resend calc args as {"expr":"..."}`))
+	}
+	if req.Expr == "" {
+		return "", t.Telemetry.record("calc", argsJSON, start, codedErr("INVALID_ARGS", "expr is required", `set expr, e.g. "4 * 100 uL"`))
+	}
+	if t.Compute != nil {
+		hvars := make(map[string]host.QuantityInput, len(req.Vars))
+		for k, v := range req.Vars {
+			hvars[k] = host.QuantityInput{Value: v.Value, Unit: v.Unit}
+		}
+		res, err := t.Compute.Eval(req.Expr, hvars, req.DisplayUnit)
+		if err != nil {
+			return "", t.Telemetry.record("calc", argsJSON, start, err)
+		}
+		b, _ := json.Marshal(map[string]any{"formatted": res.Formatted, "base": res.Base, "dim": res.Dim})
+		return string(b), t.Telemetry.record("calc", argsJSON, start, nil)
 	}
 	vars := make(map[string]scimath.Quantity, len(req.Vars))
 	for k, v := range req.Vars {
@@ -237,12 +317,17 @@ func (t *CalcTool) InvokableRun(_ context.Context, argsJSON string, _ ...tool.Op
 
 type VizTool struct {
 	mu        sync.Mutex
+	Viz       host.VizHost
 	scenes    map[string]*scimath.RuntimeScene
 	Telemetry *toolTelemetry
 }
 
 func NewVizTool(tt *toolTelemetry) *VizTool {
-	return &VizTool{scenes: make(map[string]*scimath.RuntimeScene), Telemetry: tt}
+	return &VizTool{
+		Viz:       standalone.NewHost(nil, nil).Viz,
+		scenes:    make(map[string]*scimath.RuntimeScene),
+		Telemetry: tt,
+	}
 }
 
 func (t *VizTool) Info(context.Context) (*schema.ToolInfo, error) {
@@ -250,31 +335,186 @@ func (t *VizTool) Info(context.Context) (*schema.ToolInfo, error) {
 		Name: "viz",
 		Desc: "AsterViz v2 declarative scientific canvas (compose, patch, compile_to)",
 		ParamsOneOf: schema.NewParamsOneOfByParams(map[string]*schema.ParameterInfo{
-			"action":   {Type: schema.String, Required: true},
-			"scene_id": {Type: schema.String, Required: true},
+			"action":    {Type: schema.String, Required: true, Enum: []string{"catalog", "schema", "compose", "patch", "compile_to"}, Desc: "catalog=list components, schema=describe spec format, compose=create scene from spec, patch=set an input value, compile_to=project scene to asterml"},
+			"scene_id":  {Type: schema.String, Desc: "Scene identifier (required for compose/patch/compile_to)"},
+			"component": {Type: schema.String, Desc: "Component name for catalog/schema queries, e.g. calculator"},
+			"spec": {
+				Type: schema.Object,
+				Desc: "SceneSpec for compose: {id, title, groups, inputs, derived, constraints}",
+				SubParams: map[string]*schema.ParameterInfo{
+					"id":     {Type: schema.String, Desc: "Scene spec id"},
+					"title":  {Type: schema.String, Desc: "Scene title"},
+					"groups": {Type: schema.Array, Desc: "Group names", ElemInfo: &schema.ParameterInfo{Type: schema.String}},
+					"inputs": {Type: schema.Array, Desc: "Inputs: [{id, label, value, unit}]", ElemInfo: &schema.ParameterInfo{Type: schema.Object, SubParams: map[string]*schema.ParameterInfo{
+						"id": {Type: schema.String}, "label": {Type: schema.String}, "value": {Type: schema.Number}, "unit": {Type: schema.String},
+					}}},
+					"derived": {Type: schema.Array, Desc: "Derived values: [{id, label, expr, display_unit}]", ElemInfo: &schema.ParameterInfo{Type: schema.Object, SubParams: map[string]*schema.ParameterInfo{
+						"id": {Type: schema.String}, "label": {Type: schema.String}, "expr": {Type: schema.String}, "display_unit": {Type: schema.String},
+					}}},
+					"constraints": {Type: schema.Array, Desc: "Constraints: [{id, expr, message}]", ElemInfo: &schema.ParameterInfo{Type: schema.Object, SubParams: map[string]*schema.ParameterInfo{
+						"id": {Type: schema.String}, "expr": {Type: schema.String}, "message": {Type: schema.String},
+					}}},
+				},
+			},
+			"input_id": {Type: schema.String, Desc: "Input id to patch (patch action)"},
+			"value":    {Type: schema.Number, Desc: "New numeric value for input_id (patch action)"},
 		}),
 	}, nil
 }
 
+var vizComponents = []map[string]any{
+	{"name": "calculator", "description": "Inputs + derived quantities evaluated deterministically (0 LLM calls)"},
+	{"name": "group_table", "description": "Group/replicates table projected from groups + replicates input"},
+	{"name": "plate", "description": "96-well plate assignments derived from groups x replicates"},
+}
+
+func vizSpecSchema() map[string]any {
+	return map[string]any{
+		"id":          "string: scene spec id",
+		"title":       "string: scene title",
+		"groups":      "string[]: group names",
+		"inputs":      "[]object{id,label,value:number,unit}",
+		"derived":     "[]object{id,label,expr,display_unit}",
+		"constraints": "[]object{id,expr,message}",
+	}
+}
+
 func (t *VizTool) InvokableRun(_ context.Context, argsJSON string, _ ...tool.Option) (string, error) {
+	if err := t.Telemetry.preCheck("viz"); err != nil {
+		return "", err
+	}
 	start := time.Now()
 	var req struct {
-		Action  string             `json:"action"`
-		SceneID string             `json:"scene_id"`
-		Spec    *scimath.SceneSpec `json:"spec"`
-		InputID string             `json:"input_id"`
-		Value   float64            `json:"value"`
+		Action    string             `json:"action"`
+		SceneID   string             `json:"scene_id"`
+		Component string             `json:"component"`
+		Spec      *scimath.SceneSpec `json:"spec"`
+		InputID   string             `json:"input_id"`
+		Value     float64            `json:"value"`
 	}
 	if err := json.Unmarshal([]byte(argsJSON), &req); err != nil {
-		return "", t.Telemetry.record("viz", argsJSON, start, err)
+		return "", t.Telemetry.record("viz", argsJSON, start, codedErr("INVALID_ARGS", "malformed JSON arguments: "+err.Error(), `resend viz args as {"action":"catalog"}`))
+	}
+	if req.Action == "" {
+		return "", t.Telemetry.record("viz", argsJSON, start, codedErr("INVALID_ARGS", "action is required", "use viz catalog to list actions and components"))
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	if t.scenes == nil {
+		t.scenes = make(map[string]*scimath.RuntimeScene)
+	}
+
+	if t.Viz != nil {
+		switch req.Action {
+		case "catalog":
+			raw, err := t.Viz.Catalog()
+			if err != nil {
+				return "", t.Telemetry.record("viz", argsJSON, start, err)
+			}
+			if req.Component != "" {
+				var items []map[string]any
+				_ = json.Unmarshal([]byte(raw), &items)
+				for _, it := range items {
+					if name, _ := it["name"].(string); strings.EqualFold(name, req.Component) {
+						b, _ := json.Marshal(map[string]any{"actions": []string{"catalog", "schema", "compose", "patch", "compile_to"}, "component": req.Component, "component_info": it})
+						return string(b), t.Telemetry.record("viz", argsJSON, start, nil)
+					}
+				}
+				return "", t.Telemetry.record("viz", argsJSON, start, codedErr("UNKNOWN_COMPONENT", fmt.Sprintf("unknown component %q", req.Component), "call viz catalog without component for the full list"))
+			}
+			var items any
+			_ = json.Unmarshal([]byte(raw), &items)
+			b, _ := json.Marshal(map[string]any{"actions": []string{"catalog", "schema", "compose", "patch", "compile_to"}, "components": items})
+			return string(b), t.Telemetry.record("viz", argsJSON, start, nil)
+		case "schema":
+			if req.Component != "" {
+				raw, err := t.Viz.Schema(req.Component)
+				if err != nil {
+					return "", t.Telemetry.record("viz", argsJSON, start, err)
+				}
+				return raw, t.Telemetry.record("viz", argsJSON, start, nil)
+			}
+			b, _ := json.Marshal(map[string]any{"action": "schema", "spec": vizSpecSchema()})
+			return string(b), t.Telemetry.record("viz", argsJSON, start, nil)
+		case "compose":
+			if req.SceneID == "" {
+				return "", t.Telemetry.record("viz", argsJSON, start, codedErr("INVALID_ARGS", "scene_id is required for compose", "set scene_id and spec, or call viz schema for the spec format"))
+			}
+			var rawArgs map[string]json.RawMessage
+			_ = json.Unmarshal([]byte(argsJSON), &rawArgs)
+			specJSON := rawArgs["spec"]
+			if len(specJSON) == 0 || string(specJSON) == "null" {
+				return "", t.Telemetry.record("viz", argsJSON, start, codedErr("INVALID_ARGS", "compose requires spec", "call viz schema for the spec format"))
+			}
+			out, err := t.Viz.Compose(req.SceneID, specJSON)
+			return out, t.Telemetry.record("viz", argsJSON, start, err)
+		case "patch":
+			if req.InputID == "" {
+				return "", t.Telemetry.record("viz", argsJSON, start, codedErr("INVALID_ARGS", "input_id is required for patch", "set input_id and value"))
+			}
+			out, err := t.Viz.Patch(req.SceneID, req.InputID, req.Value)
+			if err != nil && strings.Contains(err.Error(), "unknown scene_id") {
+				return "", t.Telemetry.record("viz", argsJSON, start, codedErr("UNKNOWN_SCENE", err.Error(), "compose the scene first with action compose"))
+			}
+			return out, t.Telemetry.record("viz", argsJSON, start, err)
+		case "compile_to":
+			aml, err := t.Viz.CompileToAsterML(req.SceneID)
+			if err != nil {
+				if strings.Contains(err.Error(), "unknown scene_id") {
+					return "", t.Telemetry.record("viz", argsJSON, start, codedErr("UNKNOWN_SCENE", err.Error(), "compose the scene first with action compose"))
+				}
+				return "", t.Telemetry.record("viz", argsJSON, start, err)
+			}
+			b, _ := json.Marshal(map[string]any{"scene_id": req.SceneID, "asterml": aml})
+			return string(b), t.Telemetry.record("viz", argsJSON, start, nil)
+		default:
+			return "", t.Telemetry.record("viz", argsJSON, start, codedErr("INVALID_ARGS", fmt.Sprintf("unsupported viz action %q", req.Action), "use one of catalog, schema, compose, patch, compile_to"))
+		}
+	}
 
 	switch req.Action {
+	case "catalog":
+		out := map[string]any{
+			"actions":    []string{"catalog", "schema", "compose", "patch", "compile_to"},
+			"components": vizComponents,
+		}
+		if req.Component != "" {
+			out["component"] = req.Component
+			found := false
+			for _, c := range vizComponents {
+				if c["name"] == req.Component {
+					out["component_info"] = c
+					found = true
+				}
+			}
+			if !found {
+				return "", t.Telemetry.record("viz", argsJSON, start, codedErr("UNKNOWN_COMPONENT", fmt.Sprintf("unknown component %q", req.Component), "call viz catalog without component for the full list"))
+			}
+		}
+		b, _ := json.Marshal(out)
+		return string(b), t.Telemetry.record("viz", argsJSON, start, nil)
+	case "schema":
+		out := map[string]any{"action": "schema", "spec": vizSpecSchema()}
+		if req.Component != "" {
+			out["component"] = req.Component
+		}
+		if req.SceneID != "" {
+			if rs, ok := t.scenes[req.SceneID]; ok {
+				out["scene_id"] = req.SceneID
+				out["current_spec"] = rs.Spec
+			} else {
+				out["scene_id"] = req.SceneID
+				out["known"] = false
+			}
+		}
+		b, _ := json.Marshal(out)
+		return string(b), t.Telemetry.record("viz", argsJSON, start, nil)
 	case "compose":
+		if req.SceneID == "" {
+			return "", t.Telemetry.record("viz", argsJSON, start, codedErr("INVALID_ARGS", "scene_id is required for compose", "set scene_id and spec, or call viz schema for the spec format"))
+		}
 		if req.Spec == nil {
-			return "", t.Telemetry.record("viz", argsJSON, start, fmt.Errorf("compose requires spec"))
+			return "", t.Telemetry.record("viz", argsJSON, start, codedErr("INVALID_ARGS", "compose requires spec", "call viz schema for the spec format"))
 		}
 		rs, err := scimath.NewRuntimeScene(*req.Spec)
 		if err != nil {
@@ -284,9 +524,12 @@ func (t *VizTool) InvokableRun(_ context.Context, argsJSON string, _ ...tool.Opt
 		b, _ := json.Marshal(map[string]any{"scene_id": req.SceneID, "formatted": rs.LastEval.Formatted, "violations": rs.LastEval.Violations, "wells": len(rs.LastEval.Wells)})
 		return string(b), t.Telemetry.record("viz", argsJSON, start, nil)
 	case "patch":
+		if req.InputID == "" {
+			return "", t.Telemetry.record("viz", argsJSON, start, codedErr("INVALID_ARGS", "input_id is required for patch", "set input_id and value"))
+		}
 		rs, ok := t.scenes[req.SceneID]
 		if !ok {
-			return "", t.Telemetry.record("viz", argsJSON, start, fmt.Errorf("unknown scene_id %q", req.SceneID))
+			return "", t.Telemetry.record("viz", argsJSON, start, codedErr("UNKNOWN_SCENE", fmt.Sprintf("unknown scene_id %q", req.SceneID), "compose the scene first with action compose"))
 		}
 		if err := rs.Patch(req.InputID, req.Value); err != nil {
 			return "", t.Telemetry.record("viz", argsJSON, start, err)
@@ -296,12 +539,12 @@ func (t *VizTool) InvokableRun(_ context.Context, argsJSON string, _ ...tool.Opt
 	case "compile_to":
 		rs, ok := t.scenes[req.SceneID]
 		if !ok {
-			return "", t.Telemetry.record("viz", argsJSON, start, fmt.Errorf("unknown scene_id %q", req.SceneID))
+			return "", t.Telemetry.record("viz", argsJSON, start, codedErr("UNKNOWN_SCENE", fmt.Sprintf("unknown scene_id %q", req.SceneID), "compose the scene first with action compose"))
 		}
 		b, _ := json.Marshal(map[string]any{"scene_id": req.SceneID, "asterml": rs.CompileToAsterML()})
 		return string(b), t.Telemetry.record("viz", argsJSON, start, nil)
 	default:
-		return "", t.Telemetry.record("viz", argsJSON, start, fmt.Errorf("unsupported viz action %q", req.Action))
+		return "", t.Telemetry.record("viz", argsJSON, start, codedErr("INVALID_ARGS", fmt.Sprintf("unsupported viz action %q", req.Action), "use one of catalog, schema, compose, patch, compile_to"))
 	}
 }
 
@@ -309,6 +552,7 @@ func (t *VizTool) InvokableRun(_ context.Context, argsJSON string, _ ...tool.Opt
 
 type EditTool struct {
 	Doc       *tx.LiveDocument
+	Docs      host.DocumentHost
 	Gate      *tx.HarnessGate
 	Telemetry *toolTelemetry
 }
@@ -318,25 +562,106 @@ func (t *EditTool) Info(context.Context) (*schema.ToolInfo, error) {
 		Name: "edit",
 		Desc: "Surgical hybrid edit (line:hash anchor or target_id block patch) governed by Harness Gate + Intent WAL",
 		ParamsOneOf: schema.NewParamsOneOfByParams(map[string]*schema.ParameterInfo{
-			"uri":             {Type: schema.String, Required: true},
-			"expected_hash":   {Type: schema.String, Required: true},
-			"idempotency_key": {Type: schema.String, Required: true},
+			"uri":             {Type: schema.String, Required: true, Desc: "Target document URI"},
+			"expected_hash":   {Type: schema.String, Required: true, Desc: "SHA-256 of current on-disk content the edit is based on"},
+			"idempotency_key": {Type: schema.String, Required: true, Desc: "Idempotency key unique per edit intent"},
+			"ops": {
+				Type:     schema.Array,
+				Required: true,
+				Desc:     "Edit operations: each {anchor, replacement, target_block_id, field, value}",
+				ElemInfo: &schema.ParameterInfo{
+					Type: schema.Object,
+					SubParams: map[string]*schema.ParameterInfo{
+						"anchor":          {Type: schema.String, Desc: "Line anchor 'line:hash' for raw replacement"},
+						"replacement":     {Type: schema.String, Desc: "Replacement text for anchor"},
+						"target_block_id": {Type: schema.String, Desc: "Target fenced block id"},
+						"field":           {Type: schema.String, Desc: "Field within the target block"},
+						"value":           {Type: schema.String, Desc: "New field value"},
+					},
+				},
+			},
 		}),
 	}, nil
 }
 
+// editOpJSON accepts both snake_case keys (as declared in Info) and the
+// capitalized keys of tx.EditOp (existing callers/tests).
+type editOpJSON struct {
+	Anchor        string `json:"anchor"`
+	Replacement   string `json:"replacement"`
+	TargetBlockID string `json:"target_block_id"`
+	Field         string `json:"field"`
+	Value         string `json:"value"`
+	AnchorAlt     string `json:"Anchor"`
+	ReplAlt       string `json:"Replacement"`
+	TargetAlt     string `json:"TargetBlockID"`
+	FieldAlt      string `json:"Field"`
+	ValueAlt      string `json:"Value"`
+}
+
+func (o editOpJSON) toEditOp() tx.EditOp {
+	pick := func(a, b string) string {
+		if a != "" {
+			return a
+		}
+		return b
+	}
+	return tx.EditOp{
+		Anchor:        pick(o.Anchor, o.AnchorAlt),
+		Replacement:   pick(o.Replacement, o.ReplAlt),
+		TargetBlockID: pick(o.TargetBlockID, o.TargetAlt),
+		Field:         pick(o.Field, o.FieldAlt),
+		Value:         pick(o.Value, o.ValueAlt),
+	}
+}
+
 func (t *EditTool) InvokableRun(ctx context.Context, argsJSON string, _ ...tool.Option) (string, error) {
+	if err := t.Telemetry.preCheck("edit"); err != nil {
+		return "", err
+	}
 	start := time.Now()
 	wasInterrupted, hasState, st := tool.GetInterruptState[*EditInterruptState](ctx)
 	if !wasInterrupted {
 		var req struct {
-			URI            string      `json:"uri"`
-			ExpectedHash   string      `json:"expected_hash"`
-			IdempotencyKey string      `json:"idempotency_key"`
-			Ops            []tx.EditOp `json:"ops"`
+			URI            string       `json:"uri"`
+			ExpectedHash   string       `json:"expected_hash"`
+			IdempotencyKey string       `json:"idempotency_key"`
+			Ops            []editOpJSON `json:"ops"`
 		}
 		if err := json.Unmarshal([]byte(argsJSON), &req); err != nil {
-			return "", t.Telemetry.record("edit", argsJSON, start, err)
+			return "", t.Telemetry.record("edit", argsJSON, start, codedErr("INVALID_ARGS", "malformed JSON arguments: "+err.Error(), "resend edit args as a JSON object with uri, expected_hash, idempotency_key, ops"))
+		}
+		if req.URI == "" || req.ExpectedHash == "" || req.IdempotencyKey == "" || len(req.Ops) == 0 {
+			return "", t.Telemetry.record("edit", argsJSON, start, codedErr("INVALID_ARGS", "uri, expected_hash, idempotency_key and non-empty ops are required", "declare all required fields; see edit tool schema"))
+		}
+		ops := make([]tx.EditOp, len(req.Ops))
+		for i, o := range req.Ops {
+			ops[i] = o.toEditOp()
+		}
+		if t.Docs != nil {
+			if t.Docs.ModeLab() {
+				return "", t.Telemetry.record("edit", argsJSON, start, tx.ErrModeLabShield)
+			}
+			if t.Docs.Dirty() {
+				return "", t.Telemetry.record("edit", argsJSON, start, tx.ErrUnsavedDraft)
+			}
+			if _, err := t.Docs.RefreshContext(); err != nil {
+				return "", t.Telemetry.record("edit", argsJSON, start, err)
+			}
+			if t.Docs.DiskHash() != req.ExpectedHash {
+				return "", t.Telemetry.record("edit", argsJSON, start, fmt.Errorf("%w: disk=%s expected=%s | hint: re-read the document and retry with its current hash", tx.ErrConflict, safeShort(t.Docs.DiskHash()), safeShort(req.ExpectedHash)))
+			}
+			diff, err := t.Docs.PreviewEdit(req.ExpectedHash, ops)
+			if err != nil {
+				return "", t.Telemetry.record("edit", argsJSON, start, codedErr("EDIT_FAILED", err.Error(), "check anchor/target_block_id values, then re-read the document"))
+			}
+			return "", tool.StatefulInterrupt(ctx,
+				&EditPromptInfo{URI: req.URI, ExpectedHash: req.ExpectedHash, DiffPreview: diff},
+				&EditInterruptState{URI: req.URI, ExpectedHash: req.ExpectedHash, IdempotencyKey: req.IdempotencyKey, Ops: ops},
+			)
+		}
+		if t.Doc == nil || t.Gate == nil {
+			return "", t.Telemetry.record("edit", argsJSON, start, codedErr("EDIT_UNAVAILABLE", "no active document/gate", "open a session with a document before editing"))
 		}
 		if t.Gate.ModeLab {
 			return "", t.Telemetry.record("edit", argsJSON, start, tx.ErrModeLabShield)
@@ -348,16 +673,16 @@ func (t *EditTool) InvokableRun(ctx context.Context, argsJSON string, _ ...tool.
 			return "", t.Telemetry.record("edit", argsJSON, start, err)
 		}
 		if t.Doc.DiskHash != req.ExpectedHash {
-			return "", t.Telemetry.record("edit", argsJSON, start, fmt.Errorf("%w: disk=%s expected=%s", tx.ErrConflict, t.Doc.DiskHash[:8], safeShort(req.ExpectedHash)))
+			return "", t.Telemetry.record("edit", argsJSON, start, fmt.Errorf("%w: disk=%s expected=%s | hint: re-read the document and retry with its current hash", tx.ErrConflict, safeShort(t.Doc.DiskHash), safeShort(req.ExpectedHash)))
 		}
-		nextSrc, err := tx.ApplyHybridEdit(t.Doc.Buffer, req.Ops)
+		nextSrc, err := tx.ApplyHybridEdit(t.Doc.Buffer, ops)
 		if err != nil {
-			return "", t.Telemetry.record("edit", argsJSON, start, err)
+			return "", t.Telemetry.record("edit", argsJSON, start, codedErr("EDIT_FAILED", err.Error(), "check anchor/target_block_id values, then re-read the document"))
 		}
 		diff := tx.UnifiedDiff(t.Doc.Buffer, nextSrc, t.Doc.Path)
 		return "", tool.StatefulInterrupt(ctx,
 			&EditPromptInfo{URI: req.URI, ExpectedHash: req.ExpectedHash, DiffPreview: diff},
-			&EditInterruptState{URI: req.URI, ExpectedHash: req.ExpectedHash, IdempotencyKey: req.IdempotencyKey, Ops: req.Ops},
+			&EditInterruptState{URI: req.URI, ExpectedHash: req.ExpectedHash, IdempotencyKey: req.IdempotencyKey, Ops: ops},
 		)
 	}
 	if !hasState {
@@ -366,6 +691,14 @@ func (t *EditTool) InvokableRun(ctx context.Context, argsJSON string, _ ...tool.
 	isResume, hasData, ans := tool.GetResumeContext[*ApprovalDecision](ctx)
 	if !isResume || !hasData || !ans.Approved {
 		return "edit_declined_by_user", t.Telemetry.record("edit", argsJSON, start, nil)
+	}
+	if t.Docs != nil {
+		res, err := t.Docs.CommitEdit(st.ExpectedHash, st.IdempotencyKey, st.Ops)
+		if err != nil {
+			return "", t.Telemetry.record("edit", argsJSON, start, err)
+		}
+		out, _ := json.Marshal(res)
+		return string(out), t.Telemetry.record("edit", argsJSON, start, nil)
 	}
 	prevApprove := t.Gate.ApproveFn
 	t.Gate.ApproveFn = func(string) bool { return true }

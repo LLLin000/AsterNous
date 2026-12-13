@@ -128,6 +128,7 @@ func renderMobileSettings(tok tokens.Tokens, store *ChatStore, onSave func(Setti
 			for _, sec := range settingsSections() {
 				sc := sec
 				rows = append(rows, craft.MobileListRow{
+					Title:      sc.Title,
 					Label:      sc.Title,
 					Leading:    func() { components.IconBoxSized(sc.Icon, tok.IconSm, tok.TextMuted) },
 					Disclosure: true,

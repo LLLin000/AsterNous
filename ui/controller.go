@@ -1,0 +1,290 @@
+package ui
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+	"sync"
+
+	"github.com/LLLin000/AsterUI/agent"
+
+	asternous "github.com/LLLin000/AsterNous"
+)
+
+// ControllerConfig configures a LiveController.
+type ControllerConfig struct {
+	VaultRoot string
+	SessionID string
+	DocID     string
+	Goal      string
+	// DocPath optionally opens a LiveDocument + HarnessGate + AsterCore host
+	// when Host is nil.
+	DocPath string
+	// Host optionally supplies a pre-built document/compute/viz host.
+	Host *asternous.Host
+	// PostFn marshals store mutations onto the UI goroutine (pass c.Post in a
+	// live MyGo window). Nil means direct synchronous execution (headless).
+	PostFn func(func())
+}
+
+var errNoAPIKey = errors.New("no model API key configured: save one in Settings → Models (or set OPENAI_API_KEY / DEEPSEEK_API_KEY)")
+
+// LiveController owns an asternous.Session and projects it onto a ChatStore.
+type LiveController struct {
+	store *ChatStore
+	cfg   ControllerConfig
+
+	mu     sync.Mutex
+	sess   *asternous.Session
+	unsub  func()
+	ctx    context.Context
+	cancel context.CancelFunc
+	closed bool
+	wg     sync.WaitGroup
+}
+
+// NewLiveController creates a controller; no session is opened until
+// ApplySettings (or a lazy Send with a configured key).
+func NewLiveController(store *ChatStore, cfg ControllerConfig) *LiveController {
+	if cfg.VaultRoot == "" {
+		cfg.VaultRoot = "."
+	}
+	if cfg.SessionID == "" {
+		cfg.SessionID = "default"
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	return &LiveController{store: store, cfg: cfg, ctx: ctx, cancel: cancel}
+}
+
+func (c *LiveController) postFn() func(func()) {
+	if c.cfg.PostFn != nil {
+		return c.cfg.PostFn
+	}
+	return func(f func()) { f() }
+}
+
+func (c *LiveController) session() *asternous.Session {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.sess
+}
+
+// ApplySettings (re)opens the live session from st. Raw keys are read from
+// the store under its mutex and never logged or serialized here.
+func (c *LiveController) ApplySettings(ctx context.Context, st SettingsState) error {
+	if ctx == nil {
+		ctx = c.ctx
+	}
+	if c.store.APIKey() == "" {
+		// Still persist settings so the UI reflects the save; opening is
+		// deferred until a key exists (Send reports an informative error).
+		c.store.Settings.Set(st)
+		return errNoAPIKey
+	}
+	primary, err := asternous.NewModel(asternous.ModelConfig{
+		Dialect:           st.Dialect,
+		BaseURL:           st.BaseURL,
+		APIKey:            c.store.APIKey(),
+		Model:             st.ModelID,
+		EnablePromptCache: true,
+		PromptCacheKey:    c.cfg.SessionID,
+	})
+	if err != nil {
+		return fmt.Errorf("model: %w", err)
+	}
+	model := asternous.NewRetryingModel(primary, asternous.RetryConfig{})
+	if st.FailoverModel != "" {
+		fb, err := asternous.NewModel(asternous.ModelConfig{
+			Dialect:           st.Dialect,
+			BaseURL:           st.BaseURL,
+			APIKey:            c.store.APIKey(),
+			Model:             st.FailoverModel,
+			EnablePromptCache: true,
+			PromptCacheKey:    c.cfg.SessionID,
+		})
+		if err != nil {
+			return fmt.Errorf("failover model: %w", err)
+		}
+		model = asternous.NewFailoverModel(model, asternous.NewRetryingModel(fb, asternous.RetryConfig{}))
+	}
+
+	routerCfg := asternous.SourceConfig{VaultRoot: c.cfg.VaultRoot}
+	if st.SearchProvider == "exa" && c.store.ExaKey() != "" {
+		routerCfg.SearchProvider = &asternous.ExaProvider{APIKey: c.store.ExaKey()}
+	}
+
+	host := c.cfg.Host
+	var doc *asternous.LiveDocument
+	var gate *asternous.HarnessGate
+	if host == nil && c.cfg.DocPath != "" {
+		d, err := asternous.OpenLiveDocument(c.cfg.DocPath)
+		if err != nil {
+			return fmt.Errorf("open document: %w", err)
+		}
+		g := asternous.NewHarnessGate(c.cfg.VaultRoot, nil)
+		doc, gate = d, g
+		host = asternous.NewAsterCoreHost(doc, gate)
+	}
+
+	sess, err := asternous.OpenSession(ctx, asternous.SessionConfig{
+		VaultRoot:                c.cfg.VaultRoot,
+		SessionID:                c.cfg.SessionID,
+		DocID:                    c.cfg.DocID,
+		Goal:                     c.cfg.Goal,
+		Model:                    model,
+		Host:                     host,
+		Doc:                      doc,
+		Gate:                     gate,
+		Router:                   asternous.NewSourceRouter(routerCfg),
+		EnableStreaming:          true,
+		MaxMessagesBeforeCompact: st.CompactAfterMsgs,
+	})
+	if err != nil {
+		return fmt.Errorf("open session: %w", err)
+	}
+
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		sess.Close()
+		return errors.New("controller closed")
+	}
+	oldSess, oldUnsub := c.sess, c.unsub
+	c.sess, c.unsub = sess, nil
+	c.mu.Unlock()
+	if oldUnsub != nil {
+		oldUnsub()
+	}
+	if oldSess != nil {
+		oldSess.Close()
+	}
+
+	c.store.Settings.Set(st)
+	c.postFn()(func() {
+		unsub := c.store.BindBus(sess.Harness.Bus, c.postFn())
+		c.store.HydratePending(sess.PendingApproval())
+		c.mu.Lock()
+		c.unsub = unsub
+		c.mu.Unlock()
+	})
+	return nil
+}
+
+func (c *LiveController) ensureSession() (*asternous.Session, error) {
+	if s := c.session(); s != nil {
+		return s, nil
+	}
+	if err := c.ApplySettings(c.ctx, c.store.Settings.Peek()); err != nil {
+		return nil, err
+	}
+	return c.session(), nil
+}
+
+// Send begins a user turn and runs sess.SendContent on a goroutine. Bus
+// deltas land via BindBus; usage/trace/pending-approval land on completion.
+func (c *LiveController) Send(prompt string, atts []asternous.Attachment) {
+	sess, err := c.ensureSession()
+	if err != nil {
+		asst := c.store.BeginUserTurn(prompt, "")
+		c.postFn()(func() {
+			asst.Error.Set(err.Error())
+			asst.Status.Set(agent.StatusFailed)
+			asst.Done.Set(true)
+			c.store.Streaming.Set(false)
+		})
+		return
+	}
+	asst := c.store.BeginUserTurn(prompt, "")
+	c.wg.Add(1)
+	go func() {
+		defer c.wg.Done()
+		res, serr := sess.SendContent(c.ctx, prompt, atts, "")
+		c.postFn()(func() { c.finishTurn(asst, sess, res, serr) })
+	}()
+}
+
+// Wait blocks until in-flight Send/RespondApproval goroutines finish.
+func (c *LiveController) Wait() { c.wg.Wait() }
+
+// finishTurn must run via postFn (real goroutine in a live window).
+func (c *LiveController) finishTurn(asst *agent.TurnModel, sess *asternous.Session, res *asternous.TurnResult, err error) {
+	if res != nil {
+		c.store.RecordTurnUsage(res.InputTokens, res.CachedTokens, res.OutputTokens)
+	}
+	if sess != nil {
+		if sum, serr := sess.TraceSummary(); serr == nil {
+			c.store.Trace.Set(TraceSnapshot{
+				TotalTurns:   sum.TotalTurns,
+				ToolCalls:    sum.ToolCalls,
+				ToolErrors:   sum.ToolErrors,
+				CacheHitRate: sum.CacheHitRate,
+			})
+		}
+	}
+	switch {
+	case res != nil && res.PendingApproval != nil:
+		c.store.HydratePending(res.PendingApproval)
+	case err != nil:
+		if asst != nil {
+			asst.Error.Set(err.Error())
+			asst.Status.Set(agent.StatusFailed)
+			asst.Done.Set(true)
+		}
+		c.store.Streaming.Set(false)
+	case asst != nil:
+		asst.Done.Set(true)
+		asst.Status.Set(agent.StatusCompleted)
+	}
+}
+
+// Steer queues a steering message for the next model step (no-op without a session).
+func (c *LiveController) Steer(msg string) {
+	if s := c.session(); s != nil && strings.TrimSpace(msg) != "" {
+		s.Steer(msg)
+	}
+}
+
+// Cancel aborts the in-flight turn, if any.
+func (c *LiveController) Cancel() {
+	if s := c.session(); s != nil {
+		s.Cancel()
+	}
+}
+
+// RespondApproval clears the card immediately, then resumes the session.
+func (c *LiveController) RespondApproval(interruptID string, approved bool) {
+	c.postFn()(func() { c.store.ClearApproval(interruptID) })
+	sess := c.session()
+	if sess == nil {
+		return
+	}
+	c.wg.Add(1)
+	go func() {
+		defer c.wg.Done()
+		res, err := sess.RespondApproval(c.ctx, interruptID, approved)
+		c.postFn()(func() { c.finishTurn(nil, sess, res, err) })
+	}()
+}
+
+// Close cancels in-flight work, unsubscribes the bus, and closes the session.
+func (c *LiveController) Close() error {
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return nil
+	}
+	c.closed = true
+	sess, unsub := c.sess, c.unsub
+	c.sess, c.unsub = nil, nil
+	c.mu.Unlock()
+
+	c.cancel()
+	if unsub != nil {
+		unsub()
+	}
+	if sess != nil {
+		sess.Close()
+	}
+	return nil
+}

@@ -87,12 +87,12 @@ type TraceSnapshot struct {
 // ChatStore is the headless Signal-backed ViewModel connecting
 // control.EventBus and asternous.Session to asterui/agent views.
 type ChatStore struct {
-	mu       sync.Mutex
-	turns    map[string]*agent.TurnModel
-	turnOrd  []string
-	nextSeq  int
-	apiKey   string
-	exaKey   string
+	mu      sync.Mutex
+	turns   map[string]*agent.TurnModel
+	turnOrd []string
+	nextSeq int
+	apiKey  string
+	exaKey  string
 
 	Turns          *ui.Signal[[]*agent.TurnModel]
 	Input          *ui.Signal[string]
@@ -136,6 +136,22 @@ func (s *ChatStore) SetAPIKey(raw string) {
 	st.APIKeySet = trimmed != ""
 	st.APIKeyMasked = agent.MaskSecret(trimmed)
 	s.Settings.Set(st)
+}
+
+// APIKey returns the stored model credential for in-process model wiring.
+// Callers must never log or serialize the returned value.
+func (s *ChatStore) APIKey() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.apiKey
+}
+
+// ExaKey returns the stored Exa credential for in-process router wiring.
+// Callers must never log or serialize the returned value.
+func (s *ChatStore) ExaKey() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.exaKey
 }
 
 // ClearAPIKey removes the stored model credential.

@@ -1,68 +1,34 @@
 package main
 
 import (
+	"context"
 	"log"
+	"os"
 
-	"github.com/LLLin000/AsterUI/agent"
 	"github.com/LLLin000/AsterUI/components"
 	"github.com/egoist/mygo"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
-	asternous "github.com/LLLin000/AsterNous"
 	"github.com/LLLin000/AsterNous/pkg/control"
 	nousui "github.com/LLLin000/AsterNous/ui"
 )
 
-func seedDemoTranscript(store *nousui.ChatStore) {
-	asst := store.BeginUserTurn("Design 4-group IF staining (3 replicates/group, 100 uL/well, 20% overage) and update replicates to 4.", "demo-1")
-	store.ApplyEvent(control.HarnessEvent{
-		Kind:   control.EventThinkingDelta,
-		TurnID: "demo-1",
-		Text:   "Inspect active AsterML document first, then run quantity-aware calc and propose an atomic edit.",
-	})
-	store.ApplyEvent(control.HarnessEvent{Kind: control.EventToolStarted, TurnID: "demo-1", ToolName: "read"})
-	store.ApplyEvent(control.HarnessEvent{Kind: control.EventToolResult, TurnID: "demo-1", ToolName: "read"})
-	store.ApplyEvent(control.HarnessEvent{Kind: control.EventToolStarted, TurnID: "demo-1", ToolName: "calc"})
-	store.ApplyEvent(control.HarnessEvent{Kind: control.EventToolResult, TurnID: "demo-1", ToolName: "calc"})
-	store.ApplyEvent(control.HarnessEvent{
-		Kind:   control.EventTextDelta,
-		TurnID: "demo-1",
-		Text: "### Reagent Prep Summary\n\n" +
-			"- **Groups**: 4 groups × 4 replicates = **16 wells**\n" +
-			"- **Net volume**: `16 × 100 uL = 1.60 mL`\n" +
-			"- **With 20% overage**: $$V_{prep} = 1.60\\text{ mL} \\times 1.2 = 1.92\\text{ mL}$$\n\n" +
-			"Please review and approve the proposed document update below.",
-	})
-	asst.Citations.Set([]agent.CitationItem{
-		{ID: "c1", Label: "asterml://current/objects", URI: "asterml://current/objects"},
-		{ID: "c2", Label: "skill://experimental-design", URI: "skill://experimental-design"},
-	})
-	store.ApplyEvent(control.HarnessEvent{
-		Kind:        control.EventApprovalRequired,
-		TurnID:      "demo-1",
-		InterruptID: "demo-int-1",
-		DiffPreview: "--- exp-if.asterml\n+++ exp-if.asterml\n@@ -12,1 +12,1 @@\n-replicates: 3\n+replicates: 4\n",
-	})
-	store.Usage.Set(agent.UsageSnapshot{
-		InputTokens:  1840,
-		CachedTokens: 1420,
-		OutputTokens: 195,
-		ToolSteps:    2,
-		MaxToolSteps: 24,
-	})
-	store.Trace.Set(nousui.TraceSnapshot{
-		TotalTurns:   1,
-		ToolCalls:    2,
-		ToolErrors:   0,
-		CacheHitRate: 0.772,
-	})
-	_ = asternous.DialectOpenAI
+func envAPIKey() string {
+	if k := os.Getenv("OPENAI_API_KEY"); k != "" {
+		return k
+	}
+	return os.Getenv("DEEPSEEK_API_KEY")
 }
 
 func main() {
 	store := nousui.NewChatStore()
-	seedDemoTranscript(store)
+	if k := envAPIKey(); k != "" {
+		store.SetAPIKey(k)
+	}
+	nousui.SeedDemoTranscript(store)
+
+	var controller *nousui.LiveController
 
 	mygo.App.WhenReady(func() {
 		win := mygo.NewWindow(mygo.WindowOptions{
@@ -70,6 +36,17 @@ func main() {
 			Width:  1080,
 			Height: 740,
 			Content: ui.View(func() {
+				c := ui.Current()
+				if controller == nil && c != nil {
+					controller = nousui.NewLiveController(store, nousui.ControllerConfig{
+						VaultRoot: ".",
+						SessionID: "asternous-ui",
+						DocID:     "ui",
+						Goal:      "AsterNous desktop UI session",
+						DocPath:   os.Getenv("ASTERNOUS_DOC"),
+						PostFn:    c.Post,
+					})
+				}
 				tok := components.Tokens()
 				ui.Column().Style(
 					s.Width(s.Fill),
@@ -113,6 +90,10 @@ func main() {
 							ui.Show(func() bool { return store.ActiveTab.Get() == 0 }, func() {
 								nousui.RenderChat(store, nousui.ChatCallbacks{
 									OnSend: func(prompt string) {
+										if controller != nil && store.APIKey() != "" {
+											controller.Send(prompt, nil)
+											return
+										}
 										t := store.BeginUserTurn(prompt, "")
 										store.ApplyEvent(control.HarnessEvent{
 											Kind:   control.EventTextDelta,
@@ -124,13 +105,30 @@ func main() {
 											TurnID: t.ID,
 										})
 									},
+									OnSteer: func(prompt string) {
+										if controller != nil {
+											controller.Steer(prompt)
+										}
+									},
+									OnStop: func() {
+										if controller != nil {
+											controller.Cancel()
+										}
+									},
 									OnApprove: func(id string, approved bool) {
-										_ = id
-										_ = approved
+										if controller != nil {
+											controller.RespondApproval(id, approved)
+										} else {
+											store.ClearApproval(id)
+										}
 									},
 								})
 							}, func() {
-								nousui.RenderSettings(store, store.MobilePreview.Get(), nil)
+								nousui.RenderSettings(store, store.MobilePreview.Get(), func(st nousui.SettingsState) {
+									if controller != nil {
+										_ = controller.ApplySettings(context.Background(), st)
+									}
+								})
 							})
 						})
 					})

@@ -12,7 +12,9 @@ import (
 	"github.com/cloudwego/eino/schema"
 
 	"github.com/LLLin000/AsterNous/pkg/asterml"
+	"github.com/LLLin000/AsterNous/pkg/compaction"
 	"github.com/LLLin000/AsterNous/pkg/control"
+	"github.com/LLLin000/AsterNous/pkg/mcp"
 	"github.com/LLLin000/AsterNous/pkg/scimath"
 	"github.com/LLLin000/AsterNous/pkg/skills"
 	"github.com/LLLin000/AsterNous/pkg/source"
@@ -96,16 +98,18 @@ func (tt *toolTelemetry) record(toolName, argsJSON string, start time.Time, err 
 // --- 1. read ---
 
 type ReadTool struct {
-	Router    *source.Router
-	Doc       *tx.LiveDocument
-	Skills    *skills.Registry
-	Telemetry *toolTelemetry
+	Router       *source.Router
+	Doc          *tx.LiveDocument
+	Skills       *skills.Registry
+	MCP          *mcp.Registry
+	SpillMaxByte int
+	Telemetry    *toolTelemetry
 }
 
 func (t *ReadTool) Info(context.Context) (*schema.ToolInfo, error) {
 	return &schema.ToolInfo{
 		Name: "read",
-		Desc: "Unified read over vault://, asterml://current/*, skill://, source://, doi://, pmid://, pmc://, rrid://, pubchem://, https://",
+		Desc: "Unified read over vault://, asterml://current/*, skill://, mcp://, source://, doi://, pmid://, pmc://, rrid://, pubchem://, https://",
 		ParamsOneOf: schema.NewParamsOneOfByParams(map[string]*schema.ParameterInfo{
 			"uri":     {Type: schema.String, Required: true},
 			"section": {Type: schema.String},
@@ -142,6 +146,24 @@ func (t *ReadTool) InvokableRun(ctx context.Context, argsJSON string, _ ...tool.
 		}
 		out, err := t.Skills.ReadURI(req.URI)
 		return out, t.Telemetry.record("read", argsJSON, start, err)
+	}
+	if strings.HasPrefix(req.URI, "mcp://") {
+		if t.MCP == nil {
+			return "", t.Telemetry.record("read", argsJSON, start, fmt.Errorf("no active MCP registry"))
+		}
+		out, err := t.MCP.ReadURI(ctx, req.URI)
+		if err != nil {
+			return "", t.Telemetry.record("read", argsJSON, start, err)
+		}
+		if t.SpillMaxByte > 0 && len(out) > t.SpillMaxByte {
+			reduced, _, rerr := compaction.ReduceToolResult("read", out, t.SpillMaxByte, func(body string) (string, error) {
+				return req.URI, nil
+			})
+			if rerr == nil {
+				out = reduced
+			}
+		}
+		return out, t.Telemetry.record("read", argsJSON, start, nil)
 	}
 
 	rec, err := t.Router.Read(ctx, req.URI, source.ReadOptions{

@@ -10,8 +10,6 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/cloudwego/eino/adk"
-
 	"github.com/LLLin000/AsterNous/pkg/asterml"
 	"github.com/LLLin000/AsterNous/pkg/eval"
 	"github.com/LLLin000/AsterNous/pkg/model"
@@ -58,7 +56,7 @@ func printUsage(out io.Writer) {
 	fmt.Fprintln(out, "asternous — AsterLab Pure-Go Scientific Design Harness CLI")
 	fmt.Fprintln(out, "Usage:")
 	fmt.Fprintln(out, "  asternous inspect <file.asterml> [raw|objects|graph|schedule|assess]")
-	fmt.Fprintln(out, "  asternous calc <expr> [--unit <display_unit>]")
+	fmt.Fprintln(out, "  asternous calc [--unit <display_unit>] <expr>")
 	fmt.Fprintln(out, "  asternous skills [list|show <name>|ref <name> <file>]")
 	fmt.Fprintln(out, "  asternous bench")
 	fmt.Fprintln(out, "  asternous chat --vault <dir> --doc <file> --dialect openai|anthropic|gemini --base-url <url> --model <name> [--api-key-env <ENV>]")
@@ -91,7 +89,7 @@ func cmdCalc(args []string, out io.Writer) error {
 		return err
 	}
 	if fs.NArg() == 0 {
-		return fmt.Errorf("usage: asternous calc <expr> [--unit <unit>]")
+		return fmt.Errorf("usage: asternous calc [--unit <unit>] <expr>")
 	}
 	expr := strings.Join(fs.Args(), " ")
 	q, err := scimath.Eval(expr, nil)
@@ -187,6 +185,7 @@ func cmdChat(args []string, in io.Reader, out io.Writer) error {
 	baseURL := fs.String("base-url", "https://api.openai.com/v1", "model API base URL")
 	modelName := fs.String("model", "gpt-4o-mini", "model ID")
 	apiKeyEnv := fs.String("api-key-env", "OPENAI_API_KEY", "env var holding API key")
+	sessionID := fs.String("session", "cli-session", "session ID")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -203,15 +202,19 @@ func cmdChat(args []string, in io.Reader, out io.Writer) error {
 		APIKey:            os.Getenv(*apiKeyEnv),
 		Model:             *modelName,
 		EnablePromptCache: true,
+		PromptCacheKey:    *sessionID,
 	})
 	if err != nil {
 		return err
 	}
+	retrying := model.NewRetryingModel(adapter, model.RetryConfig{})
+
 	ctx := context.Background()
-	h, err := runtime.NewScientificHarness(ctx, runtime.HarnessConfig{
+	sess, err := runtime.OpenSession(ctx, runtime.SessionConfig{
 		VaultRoot: *vault,
-		SessionID: "cli-session",
-		Model:     adapter,
+		SessionID: *sessionID,
+		DocID:     filepath.Base(*docFile),
+		Model:     retrying,
 		Doc:       doc,
 		Gate:      tx.NewHarnessGate(*vault, nil),
 		Router: source.NewRouter(source.RouterConfig{
@@ -222,10 +225,10 @@ func cmdChat(args []string, in io.Reader, out io.Writer) error {
 	if err != nil {
 		return err
 	}
+	defer sess.Close()
 
 	sc := bufio.NewScanner(in)
-	fmt.Fprintln(out, "AsterNous interactive chat ready (type 'exit' to quit).")
-	turn := 0
+	fmt.Fprintln(out, "AsterNous interactive chat ready (commands: /branch <label>, /rewind <id>, /trace, /research <query>, exit).")
 	for {
 		fmt.Fprint(out, "> ")
 		if !sc.Scan() {
@@ -238,38 +241,68 @@ func cmdChat(args []string, in io.Reader, out io.Writer) error {
 		if line == "exit" || line == "quit" {
 			break
 		}
-		turn++
-		cpID := fmt.Sprintf("cli-cp-%d", turn)
-		iter := h.Runner.Query(ctx, line, adk.WithCheckPointID(cpID))
-		for {
-			var toolIntID string
-			for {
-				ev, ok := iter.Next()
-				if !ok {
-					break
-				}
-				if ev.Err != nil {
-					fmt.Fprintf(out, "error: %v\n", ev.Err)
-					break
-				}
-				if id := runtime.ExtractToolInterruptID(ev); id != "" {
-					toolIntID = id
-				}
-				if ev.Output != nil && ev.Output.MessageOutput != nil && ev.Output.MessageOutput.Message != nil && ev.Output.MessageOutput.Message.Content != "" {
-					fmt.Fprintln(out, ev.Output.MessageOutput.Message.Content)
-				}
+		if strings.HasPrefix(line, "/trace") {
+			sum, err := sess.TraceSummary()
+			if err != nil {
+				fmt.Fprintf(out, "error: %v\n", err)
+			} else {
+				fmt.Fprintf(out, "turns=%d tools=%d errs=%d cacheHit=%.1f%%\n", sum.TotalTurns, sum.ToolCalls, sum.ToolErrors, sum.CacheHitRate*100)
 			}
-			if toolIntID == "" {
-				break
+			continue
+		}
+		if strings.HasPrefix(line, "/branch ") {
+			hist, _ := sess.History()
+			if len(hist) == 0 {
+				fmt.Fprintln(out, "no entries to branch from")
+				continue
+			}
+			id, err := sess.Branch(hist[len(hist)-1].ID, strings.TrimSpace(strings.TrimPrefix(line, "/branch ")))
+			if err != nil {
+				fmt.Fprintf(out, "error: %v\n", err)
+			} else {
+				fmt.Fprintf(out, "branched at %s\n", id)
+			}
+			continue
+		}
+		if strings.HasPrefix(line, "/rewind ") {
+			target := strings.TrimSpace(strings.TrimPrefix(line, "/rewind "))
+			if err := sess.Rewind(target); err != nil {
+				fmt.Fprintf(out, "error: %v\n", err)
+			} else {
+				fmt.Fprintf(out, "rewound to %s\n", target)
+			}
+			continue
+		}
+		if strings.HasPrefix(line, "/research ") {
+			q := strings.TrimSpace(strings.TrimPrefix(line, "/research "))
+			ans, err := runtime.RunResearchSubContext(ctx, retrying, sess.Config.Router, sess.Harness.Skills, q)
+			if err != nil {
+				fmt.Fprintf(out, "error: %v\n", err)
+			} else {
+				fmt.Fprintln(out, ans)
+			}
+			continue
+		}
+
+		res, err := sess.Send(ctx, line, "")
+		if err != nil {
+			fmt.Fprintf(out, "error: %v\n", err)
+			continue
+		}
+		for res.PendingApproval != nil {
+			if res.PendingApproval.DiffPreview != "" {
+				fmt.Fprintln(out, res.PendingApproval.DiffPreview)
 			}
 			fmt.Fprint(out, "Approve document edit? [y/N]: ")
 			approved := sc.Scan() && strings.EqualFold(strings.TrimSpace(sc.Text()), "y")
-			iter, err = h.Runner.ResumeWithParams(ctx, cpID, &adk.ResumeParams{
-				Targets: map[string]any{toolIntID: &runtime.ApprovalDecision{Approved: approved}},
-			})
+			res, err = sess.RespondApproval(ctx, res.PendingApproval.InterruptID, approved)
 			if err != nil {
-				return err
+				fmt.Fprintf(out, "error: %v\n", err)
+				break
 			}
+		}
+		if res != nil && res.Text != "" {
+			fmt.Fprintln(out, res.Text)
 		}
 	}
 	return sc.Err()

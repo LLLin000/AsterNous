@@ -19,9 +19,12 @@ AsterNous 致力于将 AsterLab 现有的 Pure-Go 科学基础设施（`asterdoc
 
 ## 文档与研究索引
 
-### 1. 内核与 Skill 架构定稿文档（[`docs/design/`](./docs/design/)）
+### 1. 嵌入与内核定稿文档（[`docs/`](./docs/)）
+- **[docs/INTEGRATION.md](./docs/INTEGRATION.md)** — AsterLab MyGo 五端嵌入指南（`asternous.OpenSession`、事件流审批门禁、持久化目录契约与 iOS/Android 构建边界）
 - **[01-harness-kernel-architecture.md](./docs/design/01-harness-kernel-architecture.md)** — 对标 Anthropic / Manus / OpenAI Codex / LangChain / OMP 的 Harness 内核深层架构（KV-Cache 冷热分离与尾部注入、ControlPlane / Doom-Loop / Steering、Append-Only Session Tree、Trace 闭环、Unhobbling 与只读 Research Sub-Context）
 - **[02-scientific-skills-benchmark-and-design.md](./docs/design/02-scientific-skills-benchmark-and-design.md)** — 5 家成熟科研 Skill 生态横向对比与 AsterNous 极简 4 核心基础设施 Skill 设计（`agentskills.io` 三级渐进披露）
+
+> **Go 公共入口**：[`asternous.go`](./asternous.go) · **CLI**：[`cmd/asternous`](./cmd/asternous/main.go) · **全栈端到端集成测试**：[`integration_test.go`](./integration_test.go)
 
 ### 2. G0–G1 调研报告与决策文档（[`research/`](./research/)）
 - **[ADR-G1-scientific-harness-selection.md](./research/ADR-G1-scientific-harness-selection.md)** — G1 正式技术选型决策草案（含六端兼容审计、否决方案依据与 G2 准入清单）

@@ -13,6 +13,7 @@ import (
 
 	"github.com/LLLin000/AsterNous/pkg/compaction"
 	"github.com/LLLin000/AsterNous/pkg/control"
+	"github.com/LLLin000/AsterNous/pkg/mcp"
 	"github.com/LLLin000/AsterNous/pkg/skills"
 	"github.com/LLLin000/AsterNous/pkg/source"
 	"github.com/LLLin000/AsterNous/pkg/tx"
@@ -26,6 +27,7 @@ type HarnessConfig struct {
 	Gate        *tx.HarnessGate
 	Router      *source.Router
 	Skills      *skills.Registry
+	MCP         *mcp.Registry
 	Instruction string
 }
 
@@ -35,6 +37,7 @@ type ScientificHarness struct {
 	Store    *tx.DiskCheckPointStore
 	Viz      *VizTool
 	Skills   *skills.Registry
+	MCP      *mcp.Registry
 	Bus      *control.EventBus
 	Steering *control.SteeringQueue
 	Doom     *control.DoomLoopGuard
@@ -75,10 +78,15 @@ func NewScientificHarness(ctx context.Context, cfg HarnessConfig) (*ScientificHa
 	}
 	trace := tx.NewTraceLogger(cfg.VaultRoot, sid)
 
+	mcpReg := cfg.MCP
+	if mcpReg == nil {
+		mcpReg = mcp.NewRegistry()
+	}
+
 	tt := &toolTelemetry{Bus: bus, Doom: doom, Budget: budget, Trace: trace}
 	viz := NewVizTool(tt)
 	tools := []tool.BaseTool{
-		&ReadTool{Router: cfg.Router, Doc: cfg.Doc, Skills: reg, Telemetry: tt},
+		&ReadTool{Router: cfg.Router, Doc: cfg.Doc, Skills: reg, MCP: mcpReg, SpillMaxByte: 16384, Telemetry: tt},
 		&CalcTool{Telemetry: tt},
 		viz,
 		&EditTool{Doc: cfg.Doc, Gate: cfg.Gate, Telemetry: tt},
@@ -110,6 +118,7 @@ func NewScientificHarness(ctx context.Context, cfg HarnessConfig) (*ScientificHa
 		Store:    store,
 		Viz:      viz,
 		Skills:   reg,
+		MCP:      mcpReg,
 		Bus:      bus,
 		Steering: control.NewSteeringQueue(),
 		Doom:     doom,

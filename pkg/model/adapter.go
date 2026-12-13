@@ -8,7 +8,9 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
+	"time"
 
 	einomodel "github.com/cloudwego/eino/components/model"
 	"github.com/cloudwego/eino/schema"
@@ -37,6 +39,35 @@ type Config struct {
 	// PromptCacheKey, when non-empty, is sent as OpenAI prompt_cache_key
 	// for stable cache routing (e.g. per-session).
 	PromptCacheKey string
+}
+
+// APIError is returned on non-2xx HTTP responses.
+type APIError struct {
+	StatusCode int
+	RetryAfter time.Duration
+	Body       string
+}
+
+func (e *APIError) Error() string {
+	return fmt.Sprintf("model API status %d: %s", e.StatusCode, e.Body)
+}
+
+func (e *APIError) Retryable() bool {
+	switch e.StatusCode {
+	case 429, 500, 502, 503, 504:
+		return true
+	}
+	return false
+}
+
+func apiError(resp *http.Response, body []byte) *APIError {
+	e := &APIError{StatusCode: resp.StatusCode, Body: string(body)}
+	if v := strings.TrimSpace(resp.Header.Get("Retry-After")); v != "" {
+		if secs, err := strconv.Atoi(v); err == nil && secs >= 0 {
+			e.RetryAfter = time.Duration(secs) * time.Second
+		}
+	}
+	return e
 }
 
 type Adapter struct {
@@ -80,7 +111,7 @@ func (a *Adapter) Generate(ctx context.Context, input []*schema.Message, opts ..
 		return nil, err
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("model API status %d: %s", resp.StatusCode, data)
+		return nil, apiError(resp, data)
 	}
 	return a.decode(data)
 }
@@ -97,7 +128,7 @@ func (a *Adapter) Stream(ctx context.Context, input []*schema.Message, opts ...e
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		defer resp.Body.Close()
 		data, _ := io.ReadAll(resp.Body)
-		return nil, fmt.Errorf("model API status %d: %s", resp.StatusCode, data)
+		return nil, apiError(resp, data)
 	}
 	reader, writer := schema.Pipe[*schema.Message](16)
 	go func() {
@@ -472,8 +503,9 @@ func (a *Adapter) decode(data []byte) (*schema.Message, error) {
 		var r struct {
 			Choices []struct {
 				Message struct {
-					Content   string `json:"content"`
-					ToolCalls []struct {
+					Content          string `json:"content"`
+					ReasoningContent string `json:"reasoning_content"`
+					ToolCalls        []struct {
 						ID, Type string
 						Function schema.FunctionCall `json:"function"`
 					} `json:"tool_calls"`
@@ -498,6 +530,7 @@ func (a *Adapter) decode(data []byte) (*schema.Message, error) {
 		c := r.Choices[0]
 		m.Role = schema.Assistant
 		m.Content = c.Message.Content
+		m.ReasoningContent = c.Message.ReasoningContent
 		for i, t := range c.Message.ToolCalls {
 			idx := i
 			m.ToolCalls = append(m.ToolCalls, schema.ToolCall{Index: &idx, ID: t.ID, Type: t.Type, Function: t.Function})
@@ -507,6 +540,7 @@ func (a *Adapter) decode(data []byte) (*schema.Message, error) {
 		var r struct {
 			Content []struct {
 				Type, Text, ID, Name string
+				Thinking             string          `json:"thinking"`
 				Input                json.RawMessage `json:"input"`
 			} `json:"content"`
 			Stop  string `json:"stop_reason"`
@@ -524,6 +558,9 @@ func (a *Adapter) decode(data []byte) (*schema.Message, error) {
 		for _, b := range r.Content {
 			if b.Type == "text" {
 				m.Content += b.Text
+			}
+			if b.Type == "thinking" {
+				m.ReasoningContent += b.Thinking
 			}
 			if b.Type == "tool_use" {
 				m.ToolCalls = append(m.ToolCalls, schema.ToolCall{ID: b.ID, Type: "function", Function: schema.FunctionCall{Name: b.Name, Arguments: string(b.Input)}})
@@ -626,8 +663,9 @@ func (a *Adapter) streamEvent(raw []byte) ([]*schema.Message, error) {
 		var r struct {
 			Choices []struct {
 				Delta struct {
-					Content string `json:"content"`
-					Tools   []struct {
+					Content          string `json:"content"`
+					ReasoningContent string `json:"reasoning_content"`
+					Tools            []struct {
 						Index    int    `json:"index"`
 						ID       string `json:"id"`
 						Type     string `json:"type"`
@@ -654,6 +692,7 @@ func (a *Adapter) streamEvent(raw []byte) ([]*schema.Message, error) {
 		if len(r.Choices) > 0 {
 			c := r.Choices[0]
 			m.Content = c.Delta.Content
+			m.ReasoningContent = c.Delta.ReasoningContent
 			for _, t := range c.Delta.Tools {
 				i := t.Index
 				m.ToolCalls = append(m.ToolCalls, schema.ToolCall{Index: &i, ID: t.ID, Type: t.Type, Function: schema.FunctionCall{Name: t.Function.Name, Arguments: t.Function.Arguments}})
@@ -674,10 +713,11 @@ func (a *Adapter) streamEvent(raw []byte) ([]*schema.Message, error) {
 			Index        int                             `json:"index"`
 			ContentBlock struct{ Type, ID, Name string } `json:"content_block"`
 			Delta        struct {
-				Type    string `json:"type"`
-				Text    string `json:"text"`
-				Partial string `json:"partial_json"`
-				Stop    string `json:"stop_reason"`
+				Type     string `json:"type"`
+				Text     string `json:"text"`
+				Thinking string `json:"thinking"`
+				Partial  string `json:"partial_json"`
+				Stop     string `json:"stop_reason"`
 			} `json:"delta"`
 			Message struct {
 				Usage struct {
@@ -706,6 +746,9 @@ func (a *Adapter) streamEvent(raw []byte) ([]*schema.Message, error) {
 		case "content_block_delta":
 			if e.Delta.Type == "text_delta" {
 				m.Content = e.Delta.Text
+			}
+			if e.Delta.Type == "thinking_delta" {
+				m.ReasoningContent = e.Delta.Thinking
 			}
 			if e.Delta.Type == "input_json_delta" {
 				i := e.Index
@@ -762,7 +805,7 @@ func (a *Adapter) streamEvent(raw []byte) ([]*schema.Message, error) {
 			m.ResponseMeta.Usage = &schema.TokenUsage{PromptTokens: r.Usage.Prompt, CompletionTokens: r.Usage.Output, TotalTokens: r.Usage.Total}
 		}
 	}
-	if m.Content == "" && len(m.ToolCalls) == 0 && m.ResponseMeta == nil {
+	if m.Content == "" && m.ReasoningContent == "" && len(m.ToolCalls) == 0 && m.ResponseMeta == nil {
 		return nil, nil
 	}
 	return []*schema.Message{&m}, nil

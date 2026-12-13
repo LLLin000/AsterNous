@@ -4,7 +4,7 @@
 - **日期**: 2026-12-13
 - **审计工作区**: `D:\L\AI\Cindy\CellPlanner-ProductStudy\cellplanner-replica`
 - **分支 / HEAD**: `chore/mygo-v1-migration` @ `b3d2904`
-- **工具链**: `go version go1.27.3 windows/amd64` · `github.com/egoist/mygo v1.0.0-beta.4` · `github.com/LLLin000/asterui v0.0.0-20261208031404-9426a2a6a711`
+- **工具链**: `go version go1.27.3 windows/amd64` · `github.com/egoist/mygo v1.0.0-beta.4` · `github.com/LLLin000/AsterUI v0.0.0-20261208031404-9426a2a6a711`
 
 ---
 

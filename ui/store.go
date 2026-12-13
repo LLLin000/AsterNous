@@ -1,5 +1,5 @@
 // Package ui provides AsterNous's Pure-Go MyGo v1.0.0-beta.4 frontend module,
-// reusing github.com/LLLin000/asterui/agent and DeepSeek-Harness-inspired
+// reusing github.com/LLLin000/AsterUI/agent and DeepSeek-Harness-inspired
 // chat, trajectory, inline approval diff, and 5-section settings flows.
 package ui
 
@@ -8,7 +8,7 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/LLLin000/asterui/agent"
+	"github.com/LLLin000/AsterUI/agent"
 	"github.com/egoist/mygo/ui"
 
 	asternous "github.com/LLLin000/AsterNous"

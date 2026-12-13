@@ -1,3 +1,5 @@
+github.com/LLLin000/AsterCore v0.0.0-20261213053831-906f776c80c8 h1:ZpcgU2rHcE1n3HOD/putv4nk6/jnn7AMGlmtSIO30xU=
+github.com/LLLin000/AsterCore v0.0.0-20261213053831-906f776c80c8/go.mod h1:ebA+R24jpbyS2YIRi4ljTPSBmHqHLxnrG10gyE6lNCE=
 github.com/airbrake/gobrake v3.6.1+incompatible/go.mod h1:wM4gu3Cn0W0K7GUuVWnlXZU11AGBXMILnrdOU8Kn00o=
 github.com/bahlo/generic-list-go v0.2.0 h1:5sz/EEAK+ls5wF+NeqDpk5+iNdMDXrh3z3nPnH1Wvgk=
 github.com/bahlo/generic-list-go v0.2.0/go.mod h1:2KvAjgMlE5NNynlg/5iLrrCCZ2+5xWbdbCW3pNTGyYg=

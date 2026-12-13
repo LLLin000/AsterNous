@@ -1,5 +1,5 @@
 // Package astercore provides the production Host Capability adapter backed by
-// the authoritative github.com/LLLin000/astercore scientific kernel
+// the authoritative github.com/LLLin000/AsterCore scientific kernel
 // (asterdoc, scimath, asterviz) combined with AsterNous's transactional
 // LiveDocument and HarnessGate.
 package astercore
@@ -10,9 +10,9 @@ import (
 	"os"
 	"strings"
 
-	"github.com/LLLin000/astercore/asterdoc"
-	"github.com/LLLin000/astercore/asterviz"
-	corescimath "github.com/LLLin000/astercore/scimath"
+	"github.com/LLLin000/AsterCore/asterdoc"
+	"github.com/LLLin000/AsterCore/asterviz"
+	corescimath "github.com/LLLin000/AsterCore/scimath"
 
 	"github.com/LLLin000/AsterNous/pkg/asterml"
 	"github.com/LLLin000/AsterNous/pkg/host"

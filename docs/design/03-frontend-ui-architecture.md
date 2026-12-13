@@ -17,7 +17,7 @@
 ```
 
 - **`AsterNous` 根 `go.mod` 保持零 GUI 依赖**：不引入 `egoist/mygo` 或 `asterui`，保证纯服务端、CLI、无头测试与 `CGO_ENABLED=0` 六端交叉编译纯净。
-- **`AsterUI/agent` 沉淀通用 Agent 控件**：在 `github.com/LLLin000/asterui/agent` 中吸收 DeepSeek Harness 与 Onevra 的交互原语，严格遵守 AsterLab `90/10` 黑白灰纸面、4px 栅格、四档圆角与无嵌套边框规范。
+- **`AsterUI/agent` 沉淀通用 Agent 控件**：在 `github.com/LLLin000/AsterUI/agent` 中吸收 DeepSeek Harness 与 Onevra 的交互原语，严格遵守 AsterLab `90/10` 黑白灰纸面、4px 栅格、四档圆角与无嵌套边框规范。
 - **`AsterNous/ui` 作为独立子模块**：通过 `ui/go.mod` 连接 `AsterNous`、`asterui/agent` 与 `mygo@v1.0.0-beta.4`，既自带 `ui/cmd/asternous-ui` 独立桌面预览，又可被 AsterLab 主程序直接 `import`。
 
 ---
@@ -27,7 +27,7 @@
 | 组件 / 仓库 | 核验版本 | 能力与兼容性 | 架构结论 |
 |---|---|---|---|
 | `github.com/egoist/mygo` | `v1.0.0-beta.4`（AsterLab 锁定）/ `v1.0.0-beta.12`（最新） | 原生提供 `ui/markdown.Stream`（按词/句/行/段流式渲染 + LaTeX + 表格 + 代码高亮）、`ui/collapsible`、`ui/list`、`ui/editor`、`ui/mobile`、`ui/chart`、`examples/markdown-chat`、`examples/effort-slider` | **直接底座** |
-| `github.com/LLLin000/asterui` | 本地主线 + 新增 `agent/` | 基于 `mygo@v1.0.0-beta.4` Signals，提供 `tokens`、`components`、`craft`（`SidePeek`、`MobileNavBar`、`MobileSheet`、`MobileListGroup`）、`icons/lucide` 与新吸收的 `agent/` 包 | **直接复用** |
+| `github.com/LLLin000/AsterUI` | 本地主线 + 新增 `agent/` | 基于 `mygo@v1.0.0-beta.4` Signals，提供 `tokens`、`components`、`craft`（`SidePeek`、`MobileNavBar`、`MobileSheet`、`MobileListGroup`）、`icons/lucide` 与新吸收的 `agent/` 包 | **直接复用** |
 | `github.com/oneo-me/onevra` | `source/v0.2026.18` / `v0.2026.19`（★352） | `components/chat` 提供 `Turn` / `Activity` / `Status`、`EffortPicker`、`Summary`、`Meter` / `Quota`、`Shimmer`，但基于旧版 `mygo v0.7.4` 立即模式，与 `v1.0.0-beta.4` Signals 不兼容 | **吸收交互语义，不直接 `import`** |
 | `github.com/smallnest/uix` | GitHub `main`（★33, MIT） | 社区组件覆盖 `thinking` / `log` / `composer` / `questionnaire` | **按需参考** |
 

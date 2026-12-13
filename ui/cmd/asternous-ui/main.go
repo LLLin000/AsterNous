@@ -3,8 +3,8 @@ package main
 import (
 	"log"
 
-	"github.com/LLLin000/asterui/agent"
-	"github.com/LLLin000/asterui/components"
+	"github.com/LLLin000/AsterUI/agent"
+	"github.com/LLLin000/AsterUI/components"
 	"github.com/egoist/mygo"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"

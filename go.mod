@@ -3,11 +3,9 @@ module github.com/LLLin000/AsterNous
 go 1.27.0
 
 require (
-	github.com/LLLin000/astercore v0.0.0
+	github.com/LLLin000/AsterCore v0.0.0-20261213053831-906f776c80c8
 	github.com/cloudwego/eino v0.9.23
 )
-
-replace github.com/LLLin000/astercore => ../astercore
 
 require (
 	github.com/bahlo/generic-list-go v0.2.0 // indirect

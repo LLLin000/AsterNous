@@ -1,6 +1,6 @@
 # AsterNous 接入指南（AsterLab 四仓解耦集成手册）
 
-AsterNous 为 AsterLab（Windows / macOS / Linux / Android / iOS）提供 100% Pure-Go、零 CGO、零外部 Sidecar 的 Scientific Design Harness，底层科学内核直接复用纯 Go 仓库 `github.com/LLLin000/astercore`，可复用 MyGo 1.0 对话/审批/设置 UI 位于隔离子模块 `github.com/LLLin000/AsterNous/ui`（复用 `github.com/LLLin000/asterui/agent`）。
+AsterNous 为 AsterLab（Windows / macOS / Linux / Android / iOS）提供 100% Pure-Go、零 CGO、零外部 Sidecar 的 Scientific Design Harness，底层科学内核直接复用纯 Go 仓库 `github.com/LLLin000/AsterCore`，可复用 MyGo 1.0 对话/审批/设置 UI 位于隔离子模块 `github.com/LLLin000/AsterNous/ui`（复用 `github.com/LLLin000/AsterUI/agent`）。
 
 ```
 底层纯库：  astercore (Pure-Go Science)   +   asterui (90/10 MyGo UI Kit)

@@ -3,11 +3,11 @@ package ui
 import (
 	"fmt"
 
-	"github.com/LLLin000/asterui/agent"
-	"github.com/LLLin000/asterui/components"
-	"github.com/LLLin000/asterui/craft"
-	"github.com/LLLin000/asterui/icons/lucide"
-	"github.com/LLLin000/asterui/tokens"
+	"github.com/LLLin000/AsterUI/agent"
+	"github.com/LLLin000/AsterUI/components"
+	"github.com/LLLin000/AsterUI/craft"
+	"github.com/LLLin000/AsterUI/icons/lucide"
+	"github.com/LLLin000/AsterUI/tokens"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 

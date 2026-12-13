@@ -3,7 +3,7 @@ package ui
 import (
 	"testing"
 
-	"github.com/LLLin000/asterui/agent"
+	"github.com/LLLin000/AsterUI/agent"
 
 	asternous "github.com/LLLin000/AsterNous"
 	"github.com/LLLin000/AsterNous/pkg/control"

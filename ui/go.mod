@@ -4,12 +4,12 @@ go 1.27.3
 
 require (
 	github.com/LLLin000/AsterNous v0.0.0
-	github.com/LLLin000/asterui v0.0.0
+	github.com/LLLin000/AsterUI v0.0.0-20261213053906-638065efa2ad
 	github.com/egoist/mygo v1.0.0-beta.4
 )
 
 require (
-	github.com/LLLin000/astercore v0.0.0 // indirect
+	github.com/LLLin000/AsterCore v0.0.0-20261213053831-906f776c80c8 // indirect
 	github.com/bahlo/generic-list-go v0.2.0 // indirect
 	github.com/buger/jsonparser v1.1.1 // indirect
 	github.com/bytedance/gopkg v0.1.3 // indirect
@@ -45,8 +45,4 @@ require (
 	gopkg.in/yaml.v3 v3.0.1 // indirect
 )
 
-replace (
-	github.com/LLLin000/AsterNous => ..
-	github.com/LLLin000/astercore => ../../astercore
-	github.com/LLLin000/asterui => ../../asterui
-)
+replace github.com/LLLin000/AsterNous => ..

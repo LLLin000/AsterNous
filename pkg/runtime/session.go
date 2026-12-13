@@ -140,7 +140,87 @@ func OpenSession(ctx context.Context, cfg SessionConfig) (*Session, error) {
 	if err := s.loadPending(); err != nil {
 		return nil, err
 	}
+	if err := s.loadScenes(); err != nil {
+		return nil, err
+	}
 	return s, nil
+}
+
+func (s *Session) scenesPath() string {
+	return filepath.Join(s.Config.VaultRoot, ".asterlab", "sessions", s.Config.SessionID+".scenes.json")
+}
+
+func (s *Session) loadScenes() error {
+	if s.Host == nil || s.Host.Viz == nil {
+		return nil
+	}
+	st, ok := s.Host.Viz.(host.SceneStoreHost)
+	if !ok {
+		return nil
+	}
+	b, err := os.ReadFile(s.scenesPath())
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	if len(b) == 0 {
+		return nil
+	}
+	return st.RestoreScenes(b)
+}
+
+func (s *Session) persistScenes() error {
+	if s.Host == nil || s.Host.Viz == nil {
+		return nil
+	}
+	st, ok := s.Host.Viz.(host.SceneStoreHost)
+	if !ok {
+		return nil
+	}
+	b, err := st.SnapshotScenes()
+	if err != nil || len(b) == 0 {
+		return err
+	}
+	path := s.scenesPath()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, b, 0o644); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
+}
+
+// PatchScene deterministically patches a live scene input (0 LLM calls),
+// persists scenes atomically, and broadcasts EventSceneUpdated.
+func (s *Session) PatchScene(sceneID, inputID string, value float64) (string, error) {
+	if s.Host == nil || s.Host.Viz == nil {
+		return "", codedErr("NO_VIZ_HOST", "no viz host configured", "configure Host.Viz")
+	}
+	out, err := s.Host.Viz.Patch(sceneID, inputID, value)
+	if err != nil {
+		return "", err
+	}
+	if err := s.persistScenes(); err != nil {
+		return out, err
+	}
+	s.publish(control.HarnessEvent{Kind: control.EventSceneUpdated, ToolName: "viz", SceneID: sceneID, SceneJSON: out})
+	return out, nil
+}
+
+// CompileSceneToAsterML projects a live scene losslessly to AsterML.
+func (s *Session) CompileSceneToAsterML(sceneID string) (string, error) {
+	if s.Host == nil || s.Host.Viz == nil {
+		return "", codedErr("NO_VIZ_HOST", "no viz host configured", "configure Host.Viz")
+	}
+	return s.Host.Viz.CompileToAsterML(sceneID)
 }
 
 func (s *Session) pendingPath() string {
@@ -454,6 +534,13 @@ func (s *Session) SendContent(ctx context.Context, userText string, attachments 
 	}
 	var suffix strings.Builder
 	suffix.WriteString("\n" + tail)
+	if s.Host != nil && s.Host.Viz != nil {
+		if st, ok := s.Host.Viz.(host.SceneStoreHost); ok {
+			if snap, serr := st.SnapshotScenes(); serr == nil && len(snap) > 0 {
+				suffix.WriteString("\n[Active Interactive Scenes] Latest locally-patched scene state (current input/derived values; trust these over earlier tool outputs):\n" + string(snap))
+			}
+		}
+	}
 	if s.Harness.Steering != nil {
 		for _, m := range s.Harness.Steering.Drain() {
 			suffix.WriteString("\n" + m)
@@ -531,6 +618,7 @@ func (s *Session) SendContent(ctx context.Context, userText string, attachments 
 	}); err != nil {
 		return nil, err
 	}
+	_ = s.persistScenes()
 	return res, nil
 }
 

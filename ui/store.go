@@ -97,28 +97,31 @@ type ChatStore struct {
 	apiKey  string
 	exaKey  string
 
-	Turns           *ui.Signal[[]*agent.TurnModel]
-	Input           *ui.Signal[string]
-	Streaming       *ui.Signal[bool]
-	Effort          *ui.Signal[agent.EffortLevel]
-	Usage           *ui.Signal[agent.UsageSnapshot]
-	Settings        *ui.Signal[SettingsState]
-	Trace           *ui.Signal[TraceSnapshot]
-	ActiveTab       *ui.Signal[int] // 0 = Chat, 1 = Settings
-	MobilePreview   *ui.Signal[bool]
-	SettingsPage    *ui.Signal[SettingsSection]
-	MobileInDetail  *ui.Signal[bool]
-	Sessions        *ui.Signal[[]SessionMeta]
-	ActiveSessionID *ui.Signal[string]
-	Attachments     *ui.Signal[[]PendingAttachment]
-	AttachmentChips *ui.Signal[[]agent.AttachmentChip]
-	SelectedModel   *ui.Signal[string]
-	ModelPickerOpen *ui.Signal[bool]
+	Turns            *ui.Signal[[]*agent.TurnModel]
+	Input            *ui.Signal[string]
+	Streaming        *ui.Signal[bool]
+	Effort           *ui.Signal[agent.EffortLevel]
+	Usage            *ui.Signal[agent.UsageSnapshot]
+	Settings         *ui.Signal[SettingsState]
+	Trace            *ui.Signal[TraceSnapshot]
+	ActiveTab        *ui.Signal[int] // 0 = Chat, 1 = Settings
+	MobilePreview    *ui.Signal[bool]
+	SettingsPage     *ui.Signal[SettingsSection]
+	MobileInDetail   *ui.Signal[bool]
+	Sessions         *ui.Signal[[]SessionMeta]
+	ActiveSessionID  *ui.Signal[string]
+	Attachments      *ui.Signal[[]PendingAttachment]
+	AttachmentChips  *ui.Signal[[]agent.AttachmentChip]
+	SelectedModel    *ui.Signal[string]
+	ModelPickerOpen  *ui.Signal[bool]
 	ConnStatus       *ui.Signal[string]
 	ConnLatencyMs    *ui.Signal[int64]
 	ConnError        *ui.Signal[string]
 	OnInsertAsterML  func(string)
 	OnTestConnection func(SettingsState)
+	// OnPatchScene fires when a scene-card stepper patches an input locally;
+	// LiveController wires it to Session.PatchScene (persist + broadcast).
+	OnPatchScene func(sceneID, inputID string, value float64)
 }
 
 // NewChatStore creates a reactive ChatStore ready for headless tests or MyGo rendering.
@@ -258,6 +261,10 @@ func (s *ChatStore) ApplyEvent(ev control.HarnessEvent) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	if ev.Kind == control.EventSceneUpdated {
+		s.applySceneUpdatedLocked(ev)
+		return
+	}
 	tm := s.ensureAssistantTurnLocked(ev.TurnID)
 	switch ev.Kind {
 	case control.EventTextDelta:
@@ -483,6 +490,48 @@ func (s *ChatStore) SwitchSession(id string) {
 	s.ActiveSessionID.Set(id)
 }
 
+// applySceneUpdatedLocked projects EventSceneUpdated onto the target turn.
+// Caller holds s.mu. VizTool events carry no TurnID: target latest assistant.
+func (s *ChatStore) applySceneUpdatedLocked(ev control.HarnessEvent) {
+	if ev.SceneJSON == "" {
+		return
+	}
+	sc, err := asterviz.ComposeInteractiveScene(ev.SceneID, []byte(ev.SceneJSON))
+	if err != nil {
+		return
+	}
+	var tm *agent.TurnModel
+	if ev.TurnID != "" {
+		tm = s.turns[ev.TurnID]
+	}
+	if tm == nil {
+		for i := len(s.turnOrd) - 1; i >= 0; i-- {
+			if cand := s.turns[s.turnOrd[i]]; cand != nil && !cand.Mine {
+				tm = cand
+				break
+			}
+		}
+	}
+	if tm == nil {
+		return
+	}
+	cardState := NewSceneCardState(sc)
+	cardState.OnPatch = s.OnPatchScene
+	tm.EmbedView = func() {
+		RenderInteractiveSceneCard(components.Tokens(), cardState, s.OnInsertAsterML)
+	}
+}
+
+// ClearTurns drops all turns (used on session switch; restored scenes arrive
+// via the next turn's prompt suffix / SceneUpdated events).
+func (s *ChatStore) ClearTurns() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.turns = make(map[string]*agent.TurnModel)
+	s.turnOrd = nil
+	s.syncTurnsLocked()
+}
+
 // AttachInteractiveScene mounts an AsterCore/asterviz.InteractiveScene card on turnID's EmbedView.
 func (s *ChatStore) AttachInteractiveScene(turnID string, sc *asterviz.InteractiveScene) {
 	if sc == nil {
@@ -495,9 +544,16 @@ func (s *ChatStore) AttachInteractiveScene(turnID string, sc *asterviz.Interacti
 		return
 	}
 	cardState := NewSceneCardState(sc)
+	cardState.OnPatch = s.OnPatchScene
 	tm.EmbedView = func() {
 		RenderInteractiveSceneCard(components.Tokens(), cardState, s.OnInsertAsterML)
 	}
+}
+
+// AttachInteractiveSceneWithPatch is AttachInteractiveScene with the store's
+// OnPatchScene wired onto the card.
+func (s *ChatStore) AttachInteractiveSceneWithPatch(turnID string, sc *asterviz.InteractiveScene) {
+	s.AttachInteractiveScene(turnID, sc)
 }
 
 // BindBus subscribes to a control.EventBus and forwards events via postFn (e.g. c.Post).

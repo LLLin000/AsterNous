@@ -57,6 +57,13 @@ type VizHost interface {
 	CompileToAsterML(sceneID string) (string, error)
 }
 
+// SceneStoreHost is an optional VizHost extension: snapshot/restore live
+// scenes across process restarts (raw values are JSON snapshots).
+type SceneStoreHost interface {
+	SnapshotScenes() ([]byte, error)
+	RestoreScenes(raw []byte) error
+}
+
 // Host bundles the capability interfaces injected into the core.
 type Host struct {
 	Docs    DocumentHost

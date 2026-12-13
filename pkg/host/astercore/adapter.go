@@ -30,10 +30,131 @@ type coreHost struct {
 }
 
 var (
-	_ host.DocumentHost = (*coreHost)(nil)
-	_ host.ComputeHost  = (*coreHost)(nil)
-	_ host.VizHost      = (*coreHost)(nil)
+	_ host.DocumentHost   = (*coreHost)(nil)
+	_ host.ComputeHost    = (*coreHost)(nil)
+	_ host.VizHost        = (*coreHost)(nil)
+	_ host.SceneStoreHost = (*coreHost)(nil)
 )
+
+// sceneJSON renders SnapshotJSON enriched with spec exprs/transfers so the
+// result is both evaluatable for display and recomposable via
+// ComposeInteractiveScene (raw SnapshotJSON drops exprs and cannot recompose).
+func sceneJSON(sc *asterviz.InteractiveScene) (string, error) {
+	snap, err := sc.SnapshotJSON()
+	if err != nil {
+		return "", err
+	}
+	var m map[string]json.RawMessage
+	if err := json.Unmarshal(snap, &m); err != nil {
+		return "", err
+	}
+	set := func(k string, v any) {
+		b, _ := json.Marshal(v)
+		m[k] = b
+	}
+	set("id", sc.SceneID)
+	// Merge derived decls (expr) with results (formatted/value).
+	derived := make([]map[string]json.RawMessage, 0, len(sc.Spec.Derived))
+	resByID := map[string]asterviz.DerivedResult{}
+	for _, r := range sc.Derived {
+		resByID[r.ID] = r
+	}
+	for _, d := range sc.Spec.Derived {
+		b, _ := json.Marshal(d)
+		var mm map[string]json.RawMessage
+		_ = json.Unmarshal(b, &mm)
+		if r, ok := resByID[d.ID]; ok {
+			rb, _ := json.Marshal(r)
+			var rm map[string]json.RawMessage
+			_ = json.Unmarshal(rb, &rm)
+			for k, v := range rm {
+				mm[k] = v
+			}
+		}
+		derived = append(derived, mm)
+	}
+	set("derived", derived)
+	constraints := make([]map[string]json.RawMessage, 0, len(sc.Spec.Constraints))
+	cresByID := map[string]asterviz.ConstraintResult{}
+	for _, r := range sc.Constraints {
+		cresByID[r.ID] = r
+	}
+	for _, c := range sc.Spec.Constraints {
+		b, _ := json.Marshal(c)
+		var mm map[string]json.RawMessage
+		_ = json.Unmarshal(b, &mm)
+		if r, ok := cresByID[c.ID]; ok {
+			rb, _ := json.Marshal(r)
+			var rm map[string]json.RawMessage
+			_ = json.Unmarshal(rb, &rm)
+			for k, v := range rm {
+				mm[k] = v
+			}
+		}
+		constraints = append(constraints, mm)
+	}
+	set("constraints", constraints)
+	if len(sc.Spec.Transfers) > 0 {
+		set("transfers", sc.Spec.Transfers)
+	}
+	if len(sc.Spec.Annotations) > 0 {
+		set("annotations", sc.Spec.Annotations)
+	}
+	if sc.Spec.Version != "" {
+		set("version", sc.Spec.Version)
+	}
+	if sc.Spec.Subtitle != "" {
+		set("subtitle", sc.Spec.Subtitle)
+	}
+	if sc.Spec.Precision != "" {
+		set("precision", sc.Spec.Precision)
+	}
+	if sc.Spec.SummaryNote != "" {
+		set("summary_note", sc.Spec.SummaryNote)
+	}
+	out, err := json.MarshalIndent(m, "", "  ")
+	return string(out), err
+}
+
+func (h *coreHost) SnapshotScenes() ([]byte, error) {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	if len(h.scenes) == 0 {
+		return nil, nil
+	}
+	m := make(map[string]json.RawMessage, len(h.scenes))
+	for id, sc := range h.scenes {
+		s, err := sceneJSON(sc)
+		if err != nil {
+			return nil, err
+		}
+		m[id] = json.RawMessage(s)
+	}
+	return json.Marshal(m)
+}
+
+func (h *coreHost) RestoreScenes(raw []byte) error {
+	if len(raw) == 0 {
+		return nil
+	}
+	var m map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &m); err != nil {
+		return err
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.scenes == nil {
+		h.scenes = make(map[string]*asterviz.InteractiveScene)
+	}
+	for id, spec := range m {
+		sc, err := asterviz.ComposeInteractiveScene(id, spec)
+		if err != nil {
+			return fmt.Errorf("restore scene %s: %w", id, err)
+		}
+		h.scenes[id] = sc
+	}
+	return nil
+}
 
 // NewHost returns a host.Host backed by the authoritative astercore scientific
 // kernel (asterdoc, scimath, asterviz) and doc/gate for transactional edits.
@@ -271,8 +392,7 @@ func (h *coreHost) Compose(sceneID string, specJSON json.RawMessage) (string, er
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	h.scenes[sceneID] = sc
-	snap, err := sc.SnapshotJSON()
-	return string(snap), err
+	return sceneJSON(sc)
 }
 
 func (h *coreHost) Patch(sceneID, inputID string, value float64) (string, error) {
@@ -282,8 +402,7 @@ func (h *coreHost) Patch(sceneID, inputID string, value float64) (string, error)
 		if err := sc.PatchInput(inputID, value); err != nil {
 			return "", err
 		}
-		snap, err := sc.SnapshotJSON()
-		return string(snap), err
+		return sceneJSON(sc)
 	}
 	return h.fallback.Viz.Patch(sceneID, inputID, value)
 }

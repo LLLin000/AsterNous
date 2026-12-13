@@ -149,9 +149,9 @@ type ReadTool struct {
 func (t *ReadTool) Info(context.Context) (*schema.ToolInfo, error) {
 	return &schema.ToolInfo{
 		Name: "read",
-		Desc: "Unified read over vault://, asterml://current/*, skill://, mcp://, source://, doi://, pmid://, pmc://, rrid://, pubchem://, https://",
+		Desc: "Unified read over vault://<relpath>, asterml://current/{raw|objects|graph|schedule|assess}, skill://, mcp://, source://, doi://, pmid://, pmc://, rrid://, pubchem://, https://",
 		ParamsOneOf: schema.NewParamsOneOfByParams(map[string]*schema.ParameterInfo{
-			"uri":     {Type: schema.String, Required: true, Desc: "URI: vault://, asterml://current/*, skill://, mcp://, source://, doi://, pmid://, pmc://, rrid://, pubchem://, https://"},
+			"uri":     {Type: schema.String, Required: true, Desc: "URI: vault://<relpath> (file in vault), asterml://current/{raw|objects|graph|schedule|assess} (active doc view), skill://, mcp://, source://, doi://, pmid://, pmc://, rrid://, pubchem://, https://"},
 			"section": {Type: schema.String, Desc: "Section heading to read within the resource"},
 			"offset":  {Type: schema.Integer, Desc: "Line/record offset"},
 			"limit":   {Type: schema.Integer, Desc: "Maximum lines/records to return"},
@@ -180,6 +180,9 @@ func (t *ReadTool) InvokableRun(ctx context.Context, argsJSON string, _ ...tool.
 	}
 
 	if strings.HasPrefix(req.URI, "asterml://") {
+		if strings.HasSuffix(req.URI, ".asterml") {
+			req.URI = "asterml://current/raw"
+		}
 		if t.Docs != nil {
 			out, err := t.Docs.Inspect(req.URI)
 			return out, t.Telemetry.record("read", argsJSON, start, err)
@@ -340,19 +343,28 @@ func (t *VizTool) Info(context.Context) (*schema.ToolInfo, error) {
 			"component": {Type: schema.String, Desc: "Component name for catalog/schema queries, e.g. calculator"},
 			"spec": {
 				Type: schema.Object,
-				Desc: "SceneSpec for compose: {id, title, groups, inputs, derived, constraints}",
+				Desc: "AsterCore asterviz.InteractiveSceneSpec for compose: {id,title,groups,inputs,derived,constraints,nodes,transfers,annotations}. inputs:[]object{id,label,value:number,unit,min:number,max:number,step:number}; derived:[]object{id,label,expr,unit}; constraints:[]object{id,label,expr,severity} (dimensional comparisons like `prep_vol <= 5 mL` must include units on both sides); nodes:[]object{id,kind(vessel|pipette|readout|chart),role(primary|secondary|supporting|context),label,bind,fill_frac}; transfers/annotations as in viz schema action.",
 				SubParams: map[string]*schema.ParameterInfo{
 					"id":     {Type: schema.String, Desc: "Scene spec id"},
 					"title":  {Type: schema.String, Desc: "Scene title"},
 					"groups": {Type: schema.Array, Desc: "Group names", ElemInfo: &schema.ParameterInfo{Type: schema.String}},
-					"inputs": {Type: schema.Array, Desc: "Inputs: [{id, label, value, unit}]", ElemInfo: &schema.ParameterInfo{Type: schema.Object, SubParams: map[string]*schema.ParameterInfo{
-						"id": {Type: schema.String}, "label": {Type: schema.String}, "value": {Type: schema.Number}, "unit": {Type: schema.String},
+					"inputs": {Type: schema.Array, Desc: "Inputs: [{id,label,value:number,unit,min:number,max:number,step:number}]", ElemInfo: &schema.ParameterInfo{Type: schema.Object, SubParams: map[string]*schema.ParameterInfo{
+						"id": {Type: schema.String}, "label": {Type: schema.String}, "value": {Type: schema.Number, Desc: "Initial numeric value"}, "unit": {Type: schema.String, Desc: "Unit e.g. uL, mL (empty for dimensionless counts)"}, "min": {Type: schema.Number}, "max": {Type: schema.Number}, "step": {Type: schema.Number},
 					}}},
-					"derived": {Type: schema.Array, Desc: "Derived values: [{id, label, expr, display_unit}]", ElemInfo: &schema.ParameterInfo{Type: schema.Object, SubParams: map[string]*schema.ParameterInfo{
-						"id": {Type: schema.String}, "label": {Type: schema.String}, "expr": {Type: schema.String}, "display_unit": {Type: schema.String},
+					"derived": {Type: schema.Array, Desc: "Derived values: [{id,label,expr,unit}] — field is `unit`, NOT display_unit", ElemInfo: &schema.ParameterInfo{Type: schema.Object, SubParams: map[string]*schema.ParameterInfo{
+						"id": {Type: schema.String}, "label": {Type: schema.String}, "expr": {Type: schema.String, Desc: "Quantity-aware expr over input/derived ids, e.g. replicates * well_vol * 1.2"}, "unit": {Type: schema.String, Desc: "Display unit, e.g. mL"},
 					}}},
-					"constraints": {Type: schema.Array, Desc: "Constraints: [{id, expr, message}]", ElemInfo: &schema.ParameterInfo{Type: schema.Object, SubParams: map[string]*schema.ParameterInfo{
-						"id": {Type: schema.String}, "expr": {Type: schema.String}, "message": {Type: schema.String},
+					"constraints": {Type: schema.Array, Desc: "Constraints: [{id,label,expr,severity}] — dimensional comparisons (e.g. prep_vol <= 5 mL) must include units on both sides", ElemInfo: &schema.ParameterInfo{Type: schema.Object, SubParams: map[string]*schema.ParameterInfo{
+						"id": {Type: schema.String}, "label": {Type: schema.String}, "expr": {Type: schema.String, Desc: "Boolean expr; include units on both sides if dimensional, e.g. prep_vol <= 5 mL"}, "severity": {Type: schema.String, Desc: "warning|error"},
+					}}},
+					"nodes": {Type: schema.Array, Desc: "Nodes: [{id,kind(vessel|pipette|readout|chart),role(primary|secondary|supporting|context),label,bind,fill_frac}]", ElemInfo: &schema.ParameterInfo{Type: schema.Object, SubParams: map[string]*schema.ParameterInfo{
+						"id": {Type: schema.String}, "kind": {Type: schema.String, Enum: []string{"vessel", "pipette", "readout", "chart"}}, "role": {Type: schema.String, Enum: []string{"primary", "secondary", "supporting", "context"}}, "label": {Type: schema.String}, "bind": {Type: schema.String, Desc: "Input/derived id to bind value_label to"}, "fill_frac": {Type: schema.Number},
+					}}},
+					"transfers": {Type: schema.Array, Desc: "Transfers: [{id,from_node,from_anchor,to_node,to_anchor,label,unit,progress}]", ElemInfo: &schema.ParameterInfo{Type: schema.Object, SubParams: map[string]*schema.ParameterInfo{
+						"id": {Type: schema.String}, "from_node": {Type: schema.String}, "from_anchor": {Type: schema.String}, "to_node": {Type: schema.String}, "to_anchor": {Type: schema.String}, "label": {Type: schema.String}, "unit": {Type: schema.String}, "progress": {Type: schema.Number},
+					}}},
+					"annotations": {Type: schema.Array, Desc: "Annotations: [{id,target_node,anchor,text,priority}]", ElemInfo: &schema.ParameterInfo{Type: schema.Object, SubParams: map[string]*schema.ParameterInfo{
+						"id": {Type: schema.String}, "target_node": {Type: schema.String}, "anchor": {Type: schema.String}, "text": {Type: schema.String}, "priority": {Type: schema.Integer},
 					}}},
 				},
 			},
@@ -373,9 +385,18 @@ func vizSpecSchema() map[string]any {
 		"id":          "string: scene spec id",
 		"title":       "string: scene title",
 		"groups":      "string[]: group names",
-		"inputs":      "[]object{id,label,value:number,unit}",
-		"derived":     "[]object{id,label,expr,display_unit}",
-		"constraints": "[]object{id,expr,message}",
+		"inputs":      "[]object{id,label,value:number,unit,min:number,max:number,step:number}",
+		"derived":     "[]object{id,label,expr,unit}",
+		"constraints": "[]object{id,label,expr,severity} — dimensional comparisons like `prep_vol ⩽ 5 mL` must include units on both sides",
+		"nodes":       "[]object{id,kind(vessel|pipette|readout|chart),role(primary|secondary|supporting|context),label,bind,fill_frac}",
+		"transfers":   "[]object{id,from_node,from_anchor,to_node,to_anchor,label,unit,progress}",
+		"annotations": "[]object{id,target_node,anchor,text,priority}",
+	}
+}
+
+func (t *VizTool) publishScene(sceneID, out string) {
+	if t.Telemetry != nil && t.Telemetry.Bus != nil && out != "" {
+		t.Telemetry.Bus.Publish(control.HarnessEvent{Kind: control.EventSceneUpdated, ToolName: "viz", SceneID: sceneID, SceneJSON: out})
 	}
 }
 
@@ -446,7 +467,18 @@ func (t *VizTool) InvokableRun(_ context.Context, argsJSON string, _ ...tool.Opt
 			if len(specJSON) == 0 || string(specJSON) == "null" {
 				return "", t.Telemetry.record("viz", argsJSON, start, codedErr("INVALID_ARGS", "compose requires spec", "call viz schema for the spec format"))
 			}
+			var probe struct {
+				Inputs  []any `json:"inputs"`
+				Derived []any `json:"derived"`
+				Nodes   []any `json:"nodes"`
+			}
+			if json.Unmarshal(specJSON, &probe) == nil && len(probe.Inputs) == 0 && len(probe.Derived) == 0 && len(probe.Nodes) == 0 {
+				return "", t.Telemetry.record("viz", argsJSON, start, codedErr("INVALID_ARGS", fmt.Sprintf("compose spec must declare at least one of inputs, derived, or nodes (got args=%s)", argsJSON), "provide non-empty inputs/derived/nodes inside spec"))
+			}
 			out, err := t.Viz.Compose(req.SceneID, specJSON)
+			if err == nil {
+				t.publishScene(req.SceneID, out)
+			}
 			return out, t.Telemetry.record("viz", argsJSON, start, err)
 		case "patch":
 			if req.InputID == "" {
@@ -455,6 +487,9 @@ func (t *VizTool) InvokableRun(_ context.Context, argsJSON string, _ ...tool.Opt
 			out, err := t.Viz.Patch(req.SceneID, req.InputID, req.Value)
 			if err != nil && strings.Contains(err.Error(), "unknown scene_id") {
 				return "", t.Telemetry.record("viz", argsJSON, start, codedErr("UNKNOWN_SCENE", err.Error(), "compose the scene first with action compose"))
+			}
+			if err == nil {
+				t.publishScene(req.SceneID, out)
 			}
 			return out, t.Telemetry.record("viz", argsJSON, start, err)
 		case "compile_to":
@@ -522,6 +557,7 @@ func (t *VizTool) InvokableRun(_ context.Context, argsJSON string, _ ...tool.Opt
 		}
 		t.scenes[req.SceneID] = rs
 		b, _ := json.Marshal(map[string]any{"scene_id": req.SceneID, "formatted": rs.LastEval.Formatted, "violations": rs.LastEval.Violations, "wells": len(rs.LastEval.Wells)})
+		t.publishScene(req.SceneID, string(b))
 		return string(b), t.Telemetry.record("viz", argsJSON, start, nil)
 	case "patch":
 		if req.InputID == "" {
@@ -535,6 +571,7 @@ func (t *VizTool) InvokableRun(_ context.Context, argsJSON string, _ ...tool.Opt
 			return "", t.Telemetry.record("viz", argsJSON, start, err)
 		}
 		b, _ := json.Marshal(map[string]any{"scene_id": req.SceneID, "formatted": rs.LastEval.Formatted, "violations": rs.LastEval.Violations, "wells": len(rs.LastEval.Wells)})
+		t.publishScene(req.SceneID, string(b))
 		return string(b), t.Telemetry.record("viz", argsJSON, start, nil)
 	case "compile_to":
 		rs, ok := t.scenes[req.SceneID]

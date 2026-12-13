@@ -21,6 +21,7 @@ const (
 	EventTurnCompleted     EventKind = "TurnCompleted"
 	EventTurnCancelled     EventKind = "TurnCancelled"
 	EventError             EventKind = "Error"
+	EventSceneUpdated      EventKind = "SceneUpdated"
 )
 
 // HarnessEvent is the single strong-typed event stream consumed by UI (§3.1).
@@ -37,6 +38,8 @@ type HarnessEvent struct {
 	DiffPreview string // ApprovalRequired: pending diff preview
 	Error       string // EventError / actionable tool error text
 	Timestamp   string // RFC3339Nano; filled by Publish when empty
+	SceneID     string // SceneUpdated: scene identifier
+	SceneJSON   string // SceneUpdated: recomposable evaluated scene snapshot JSON
 }
 
 // EventBus is a thread-safe fan-out bus. Publish never blocks: a slow

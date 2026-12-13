@@ -1,0 +1,240 @@
+package source
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"html"
+	"net/http"
+	"net/url"
+	"regexp"
+	"strings"
+)
+
+// --- Web URL https:// / http:// ----------------------------------------------
+
+// IsValidPDF rejects HTML challenge pages served with HTTP 200.
+func IsValidPDF(data []byte) bool {
+	return len(data) >= MinPDFBytes && strings.HasPrefix(string(data[:5]), "%PDF-")
+}
+
+// ProbeTextReadability detects mojibake / PUA glyphs common when PDF
+// extractors hit missing ToUnicode CMaps. Returns readable=false when more
+// than 5% of non-space runes are replacement/PUA/control characters.
+func ProbeTextReadability(s string) (readable bool, puaRatio float64) {
+	if strings.TrimSpace(s) == "" {
+		return false, 1.0
+	}
+	total, bad := 0, 0
+	for _, c := range s {
+		if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
+			continue
+		}
+		total++
+		if c == '�' ||
+			(c >= 0xE000 && c <= 0xF8FF) || // BMP private use
+			(c >= 0xF0000 && c <= 0xFFFFD) || // plane 15 PUA
+			(c >= 0x100000 && c <= 0x10FFFD) || // plane 16 PUA
+			c < 0x20 || (c >= 0x7f && c <= 0x9f) {
+			bad++
+		}
+	}
+	if total == 0 {
+		return false, 1.0
+	}
+	ratio := float64(bad) / float64(total)
+	return ratio < 0.05, ratio
+}
+
+func (r *Router) readWebURL(ctx context.Context, rawURL string, o ReadOptions) (*SourceRecord, error) {
+	// SSRF pre-check applies unless the caller injected their own client
+	// (then their transport owns the policy) or explicitly opted out.
+	if !r.Config.AllowPrivateIPs && r.Config.HTTPClient == nil {
+		if err := checkSSRFURL(ctx, rawURL); err != nil {
+			return nil, err
+		}
+	}
+	body, ct, status, err := r.getBytes(ctx, rawURL, "text/html,application/pdf,*/*")
+	if err != nil {
+		return nil, err
+	}
+	if status != http.StatusOK {
+		return nil, fmt.Errorf("http %d fetching %s", status, rawURL)
+	}
+	parsedURL, _ := url.Parse(rawURL)
+	isPDF := strings.Contains(strings.ToLower(ct), "pdf") ||
+		strings.HasSuffix(strings.ToLower(parsedURL.Path), ".pdf")
+	if isPDF {
+		if !IsValidPDF(body) {
+			return nil, fmt.Errorf("FAKE_PDF: %s returned status 200 (%s) without valid %%PDF- header or >=%dKB", rawURL, ct, MinPDFBytes/1024)
+		}
+		rec := &SourceRecord{
+			URI:       rawURL,
+			Kind:      "pdf_doc",
+			Trust:     TrustUntrustedExternal,
+			FetchedAt: nowUTC(),
+			Title:     rawURL,
+			Metadata: Metadata{Extra: map[string]any{
+				"content_type": ct,
+				"pdf_bytes":    len(body),
+			}},
+			FullText: fmt.Sprintf("[PDF binary %d bytes cached; extract via text probe or page-level VLM]", len(body)),
+			rawHash:  body,
+			rawLen:   len(body),
+		}
+		return r.finish(rec, o)
+	}
+
+	extractor := r.Config.HTMLExtractor
+	if extractor == nil {
+		extractor = DefaultHTMLExtract
+	}
+	title, text, err := extractor(body, rawURL)
+	if err != nil {
+		return nil, fmt.Errorf("html extract %s: %w", rawURL, err)
+	}
+	if title == "" {
+		title = rawURL
+	}
+	readable, ratio := ProbeTextReadability(text)
+	rec := &SourceRecord{
+		URI:       rawURL,
+		Kind:      "web_article",
+		Trust:     TrustUntrustedExternal,
+		FetchedAt: nowUTC(),
+		Title:     title,
+		Metadata: Metadata{Extra: map[string]any{
+			"content_type": ct,
+			"readable":     readable,
+			"pua_ratio":    ratio,
+		}},
+		FullText: text,
+	}
+	return r.finish(rec, o)
+}
+
+// --- Stdlib HTML fallback extractor -------------------------------------------
+
+var (
+	reScriptStyle = regexp.MustCompile(`(?is)<script.*?</script>|<style.*?</style>`)
+	reTitleTag    = regexp.MustCompile(`(?is)<title[^>]*>(.*?)</title>`)
+)
+
+// DefaultHTMLExtract is the stdlib fallback extractor: drop script/style
+// blocks, take the <title>, strip remaining tags, unescape entities, and
+// collapse whitespace. Plug a richer extractor (e.g. trafilatura) in via
+// RouterConfig.HTMLExtractor when available.
+func DefaultHTMLExtract(htmlBytes []byte, pageURL string) (title, text string, err error) {
+	s := reScriptStyle.ReplaceAllString(string(htmlBytes), " ")
+	if m := reTitleTag.FindStringSubmatch(s); m != nil {
+		title = collapseSpaces(html.UnescapeString(stripHTMLTags(m[1])))
+	}
+	text = collapseSpaces(html.UnescapeString(stripHTMLTags(s)))
+	return title, text, nil
+}
+
+func stripHTMLTags(s string) string {
+	var b strings.Builder
+	inTag := false
+	for _, c := range s {
+		switch c {
+		case '<':
+			inTag = true
+		case '>':
+			inTag = false
+		default:
+			if !inTag {
+				b.WriteRune(c)
+			}
+		}
+	}
+	return b.String()
+}
+
+// --- Web search source://search/web -------------------------------------------
+
+// WebHit is one web-search result.
+type WebHit struct {
+	Title   string `json:"title"`
+	URL     string `json:"url"`
+	Snippet string `json:"snippet,omitempty"`
+}
+
+var (
+	reResultLink = regexp.MustCompile(`(?is)<a[^>]*class="[^"]*result__a[^"]*"[^>]*href="([^"]+)"[^>]*>(.*?)</a>`)
+	reResultSnip = regexp.MustCompile(`(?is)<a[^>]*class="[^"]*result__snippet[^"]*"[^>]*>(.*?)</a>`)
+	reResultAlt  = regexp.MustCompile(`(?is)<a[^>]*href="([^"]+)"[^>]*class="[^"]*result__a[^"]*"[^>]*>(.*?)</a>`)
+)
+
+func decodeWebHitURL(href string) string {
+	href = html.UnescapeString(strings.TrimSpace(href))
+	if strings.HasPrefix(href, "//") {
+		href = "https:" + href
+	}
+	if u, err := url.Parse(href); err == nil {
+		if uddg := u.Query().Get("uddg"); uddg != "" {
+			return uddg
+		}
+	}
+	return href
+}
+
+func (r *Router) handleWebSearch(ctx context.Context, rawURI string, o ReadOptions) (*SourceRecord, error) {
+	q, err := resolveQuery(rawURI, o)
+	if err != nil {
+		return nil, err
+	}
+	base := baseOr(r.Config.WebSearchBase, defaultWebSearchBase)
+	searchURL := base + "?q=" + url.QueryEscape(q)
+	body, _, status, err := r.getBytes(ctx, searchURL, "text/html")
+	if err != nil {
+		return nil, err
+	}
+	if status != http.StatusOK {
+		return nil, fmt.Errorf("web search http %d", status)
+	}
+	page := string(body)
+	matches := reResultLink.FindAllStringSubmatch(page, -1)
+	if len(matches) == 0 {
+		matches = reResultAlt.FindAllStringSubmatch(page, -1)
+	}
+	snips := reResultSnip.FindAllStringSubmatch(page, -1)
+
+	hits := make([]WebHit, 0, len(matches))
+	var summary strings.Builder
+	var sections []Section
+	for i, m := range matches {
+		h := WebHit{
+			Title: collapseSpaces(html.UnescapeString(stripHTMLTags(m[2]))),
+			URL:   decodeWebHitURL(m[1]),
+		}
+		if i < len(snips) {
+			h.Snippet = collapseSpaces(html.UnescapeString(stripHTMLTags(snips[i][1])))
+		}
+		hits = append(hits, h)
+		fmt.Fprintf(&summary, "%d. %s -> %s\n", i+1, h.Title, h.URL)
+		sections = append(sections, Section{
+			ID:      fmt.Sprintf("hit_%d", i+1),
+			Title:   h.Title,
+			Content: strings.TrimSpace(h.Snippet + " " + h.URL),
+			ByteLen: len(h.Snippet) + len(h.URL) + 1,
+		})
+	}
+	rawJSON, _ := json.MarshalIndent(hits, "", "  ")
+	rec := &SourceRecord{
+		URI:       rawURI,
+		Kind:      "search_results",
+		Trust:     TrustUntrustedExternal,
+		FetchedAt: nowUTC(),
+		Title:     "Web Search: " + q,
+		Metadata: Metadata{Extra: map[string]any{
+			"query": q,
+			"count": len(hits),
+			"hits":  hits,
+		}},
+		Sections: sections,
+		FullText: string(rawJSON),
+		Excerpt:  summary.String(),
+	}
+	return r.finish(rec, o)
+}

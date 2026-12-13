@@ -1,0 +1,730 @@
+package model
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"strings"
+
+	einomodel "github.com/cloudwego/eino/components/model"
+	"github.com/cloudwego/eino/schema"
+)
+
+type Dialect string
+
+const (
+	DialectOpenAI    Dialect = "openai"
+	DialectAnthropic Dialect = "anthropic"
+	DialectGemini    Dialect = "gemini"
+)
+
+type Config struct {
+	Dialect     Dialect
+	BaseURL     string
+	APIKey      string
+	Model       string
+	MaxTokens   int
+	Temperature float32
+	HTTPClient  *http.Client
+	Headers     map[string]string
+}
+
+type Adapter struct {
+	config Config
+	tools  []*schema.ToolInfo
+}
+
+var _ einomodel.ToolCallingChatModel = (*Adapter)(nil)
+
+func NewAdapter(config Config) (*Adapter, error) {
+	if config.Dialect != DialectOpenAI && config.Dialect != DialectAnthropic && config.Dialect != DialectGemini {
+		return nil, fmt.Errorf("unsupported dialect %q", config.Dialect)
+	}
+	if config.BaseURL == "" || config.Model == "" {
+		return nil, fmt.Errorf("BaseURL and Model are required")
+	}
+	if config.HTTPClient == nil {
+		config.HTTPClient = http.DefaultClient
+	}
+	return &Adapter{config: config}, nil
+}
+
+func (a *Adapter) WithTools(tools []*schema.ToolInfo) (einomodel.ToolCallingChatModel, error) {
+	copy := *a
+	copy.tools = append([]*schema.ToolInfo(nil), tools...)
+	return &copy, nil
+}
+
+func (a *Adapter) Generate(ctx context.Context, input []*schema.Message, opts ...einomodel.Option) (*schema.Message, error) {
+	body, endpoint, err := a.request(input, opts, false)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := a.do(ctx, endpoint, body)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	data, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("model API status %d: %s", resp.StatusCode, data)
+	}
+	return a.decode(data)
+}
+
+func (a *Adapter) Stream(ctx context.Context, input []*schema.Message, opts ...einomodel.Option) (*schema.StreamReader[*schema.Message], error) {
+	body, endpoint, err := a.request(input, opts, true)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := a.do(ctx, endpoint, body)
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		defer resp.Body.Close()
+		data, _ := io.ReadAll(resp.Body)
+		return nil, fmt.Errorf("model API status %d: %s", resp.StatusCode, data)
+	}
+	reader, writer := schema.Pipe[*schema.Message](16)
+	go func() {
+		defer writer.Close()
+		defer resp.Body.Close()
+		if err := a.readStream(ctx, resp.Body, writer); err != nil {
+			writer.Send(nil, err)
+		}
+	}()
+	return reader, nil
+}
+
+func (a *Adapter) do(ctx context.Context, endpoint string, body []byte) (*http.Response, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	for k, v := range a.config.Headers {
+		req.Header.Set(k, v)
+	}
+	switch a.config.Dialect {
+	case DialectOpenAI:
+		if a.config.APIKey != "" {
+			req.Header.Set("Authorization", "Bearer "+a.config.APIKey)
+		}
+	case DialectAnthropic:
+		if a.config.APIKey != "" {
+			req.Header.Set("x-api-key", a.config.APIKey)
+		}
+		req.Header.Set("anthropic-version", "2023-06-01")
+	}
+	return a.config.HTTPClient.Do(req)
+}
+
+func (a *Adapter) request(input []*schema.Message, opts []einomodel.Option, stream bool) ([]byte, string, error) {
+	config := a.config
+	common := einomodel.GetCommonOptions(nil, opts...)
+	if common.Model != nil {
+		config.Model = *common.Model
+	}
+	if common.Temperature != nil {
+		config.Temperature = *common.Temperature
+	}
+	if common.MaxTokens != nil {
+		config.MaxTokens = *common.MaxTokens
+	}
+	tools := a.tools
+	if common.Tools != nil {
+		tools = common.Tools
+	}
+	var value any
+	var endpoint string
+	switch config.Dialect {
+	case DialectOpenAI:
+		messages, err := openAIMessages(input)
+		if err != nil {
+			return nil, "", err
+		}
+		p := map[string]any{"model": config.Model, "messages": messages, "stream": stream}
+		if config.MaxTokens > 0 {
+			p["max_tokens"] = config.MaxTokens
+		}
+		if config.Temperature != 0 {
+			p["temperature"] = config.Temperature
+		}
+		if len(tools) > 0 {
+			defs, err := openAITools(tools)
+			if err != nil {
+				return nil, "", err
+			}
+			p["tools"] = defs
+		}
+		value, endpoint = p, strings.TrimRight(config.BaseURL, "/")+"/chat/completions"
+	case DialectAnthropic:
+		messages, system, err := anthropicMessages(input)
+		if err != nil {
+			return nil, "", err
+		}
+		p := map[string]any{"model": config.Model, "messages": messages, "max_tokens": config.MaxTokens, "stream": stream}
+		if p["max_tokens"] == 0 {
+			p["max_tokens"] = 1024
+		}
+		if system != "" {
+			p["system"] = system
+		}
+		if config.Temperature != 0 {
+			p["temperature"] = config.Temperature
+		}
+		if len(tools) > 0 {
+			defs, err := anthropicTools(tools)
+			if err != nil {
+				return nil, "", err
+			}
+			p["tools"] = defs
+		}
+		value, endpoint = p, strings.TrimRight(config.BaseURL, "/")+"/messages"
+	case DialectGemini:
+		contents, system, err := geminiContents(input)
+		if err != nil {
+			return nil, "", err
+		}
+		p := map[string]any{"contents": contents}
+		gen := map[string]any{}
+		if config.MaxTokens > 0 {
+			gen["maxOutputTokens"] = config.MaxTokens
+		}
+		if config.Temperature != 0 {
+			gen["temperature"] = config.Temperature
+		}
+		if len(gen) != 0 {
+			p["generationConfig"] = gen
+		}
+		if system != "" {
+			p["systemInstruction"] = map[string]any{"parts": []any{map[string]any{"text": system}}}
+		}
+		if len(tools) > 0 {
+			defs, err := geminiTools(tools)
+			if err != nil {
+				return nil, "", err
+			}
+			p["tools"] = defs
+		}
+		action := "generateContent"
+		if stream {
+			action = "streamGenerateContent"
+		}
+		endpoint = strings.TrimRight(config.BaseURL, "/") + "/models/" + config.Model + ":" + action
+		if stream {
+			endpoint += "?alt=sse"
+		}
+		value = p
+	}
+	data, err := json.Marshal(value)
+	return data, endpoint, err
+}
+
+func openAIMessages(input []*schema.Message) ([]any, error) {
+	out := make([]any, 0, len(input))
+	for _, m := range input {
+		if m == nil {
+			continue
+		}
+		role := string(m.Role)
+		p := map[string]any{"role": role}
+		if m.Role == schema.Tool {
+			p["tool_call_id"] = m.ToolCallID
+			if m.ToolName != "" {
+				p["name"] = m.ToolName
+			}
+			p["content"] = m.Content
+		} else {
+			parts := []any{}
+			for _, part := range m.UserInputMultiContent {
+				if part.Type == schema.ChatMessagePartTypeText {
+					parts = append(parts, map[string]any{"type": "text", "text": part.Text})
+				}
+				if part.Type == schema.ChatMessagePartTypeImageURL && part.Image != nil {
+					url := ""
+					if part.Image.URL != nil {
+						url = *part.Image.URL
+					}
+					if part.Image.Base64Data != nil {
+						url = "data:" + part.Image.MIMEType + ";base64," + *part.Image.Base64Data
+					}
+					parts = append(parts, map[string]any{"type": "image_url", "image_url": map[string]any{"url": url}})
+				}
+			}
+			if len(parts) > 0 {
+				p["content"] = parts
+			} else {
+				p["content"] = m.Content
+			}
+			if len(m.ToolCalls) > 0 {
+				p["tool_calls"] = m.ToolCalls
+			}
+		}
+		out = append(out, p)
+	}
+	return out, nil
+}
+
+func openAITools(tools []*schema.ToolInfo) ([]any, error) {
+	out := make([]any, 0, len(tools))
+	for _, t := range tools {
+		if t == nil {
+			continue
+		}
+		params, err := toolSchema(t)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, map[string]any{"type": "function", "function": map[string]any{"name": t.Name, "description": t.Desc, "parameters": params}})
+	}
+	return out, nil
+}
+func anthropicTools(tools []*schema.ToolInfo) ([]any, error) {
+	out := make([]any, 0, len(tools))
+	for _, t := range tools {
+		if t == nil {
+			continue
+		}
+		p, e := toolSchema(t)
+		if e != nil {
+			return nil, e
+		}
+		out = append(out, map[string]any{"name": t.Name, "description": t.Desc, "input_schema": p})
+	}
+	return out, nil
+}
+func geminiTools(tools []*schema.ToolInfo) ([]any, error) {
+	defs := make([]any, 0, len(tools))
+	for _, t := range tools {
+		if t == nil {
+			continue
+		}
+		p, e := toolSchema(t)
+		if e != nil {
+			return nil, e
+		}
+		defs = append(defs, map[string]any{"name": t.Name, "description": t.Desc, "parameters": p})
+	}
+	if len(defs) == 0 {
+		return nil, nil
+	}
+	return []any{map[string]any{"functionDeclarations": defs}}, nil
+}
+func toolSchema(t *schema.ToolInfo) (any, error) {
+	if t.ParamsOneOf != nil {
+		s, e := t.ParamsOneOf.ToJSONSchema()
+		if e != nil {
+			return nil, e
+		}
+		b, e := json.Marshal(s)
+		if e != nil {
+			return nil, e
+		}
+		var v any
+		e = json.Unmarshal(b, &v)
+		return v, e
+	}
+	return map[string]any{"type": "object", "properties": map[string]any{}}, nil
+}
+
+func anthropicMessages(input []*schema.Message) ([]any, string, error) {
+	out := []any{}
+	system := []string{}
+	for _, m := range input {
+		if m == nil {
+			continue
+		}
+		if m.Role == schema.System {
+			system = append(system, m.Content)
+			continue
+		}
+		role := "user"
+		blocks := []any{}
+		switch m.Role {
+		case schema.Assistant:
+			role = "assistant"
+			if m.Content != "" {
+				blocks = append(blocks, map[string]any{"type": "text", "text": m.Content})
+			}
+			for _, tc := range m.ToolCalls {
+				var args any
+				if err := json.Unmarshal([]byte(tc.Function.Arguments), &args); err != nil {
+					args = map[string]any{}
+				}
+				blocks = append(blocks, map[string]any{"type": "tool_use", "id": tc.ID, "name": tc.Function.Name, "input": args})
+			}
+		case schema.Tool:
+			var result any
+			if json.Unmarshal([]byte(m.Content), &result) != nil {
+				result = m.Content
+			}
+			blocks = append(blocks, map[string]any{"type": "tool_result", "tool_use_id": m.ToolCallID, "content": result})
+		default:
+			if m.Content != "" {
+				blocks = append(blocks, map[string]any{"type": "text", "text": m.Content})
+			}
+			for _, part := range m.UserInputMultiContent {
+				if part.Type == schema.ChatMessagePartTypeText {
+					blocks = append(blocks, map[string]any{"type": "text", "text": part.Text})
+				}
+				if part.Type == schema.ChatMessagePartTypeImageURL && part.Image != nil {
+					if part.Image.URL != nil {
+						blocks = append(blocks, map[string]any{"type": "image", "source": map[string]any{"type": "url", "url": *part.Image.URL}})
+					} else if part.Image.Base64Data != nil {
+						blocks = append(blocks, map[string]any{"type": "image", "source": map[string]any{"type": "base64", "media_type": part.Image.MIMEType, "data": *part.Image.Base64Data}})
+					}
+				}
+			}
+		}
+		if len(blocks) == 0 {
+			blocks = append(blocks, map[string]any{"type": "text", "text": ""})
+		}
+		out = append(out, map[string]any{"role": role, "content": blocks})
+	}
+	return out, strings.Join(system, "\n"), nil
+}
+func geminiContents(input []*schema.Message) ([]any, string, error) {
+	out := []any{}
+	system := []string{}
+	for _, m := range input {
+		if m == nil {
+			continue
+		}
+		if m.Role == schema.System {
+			system = append(system, m.Content)
+			continue
+		}
+		role := "user"
+		if m.Role == schema.Assistant {
+			role = "model"
+		}
+		parts := []any{}
+		if m.Content != "" {
+			parts = append(parts, map[string]any{"text": m.Content})
+		}
+		if m.Role == schema.Assistant {
+			for _, tc := range m.ToolCalls {
+				var args any
+				if json.Unmarshal([]byte(tc.Function.Arguments), &args) != nil {
+					args = map[string]any{}
+				}
+				parts = append(parts, map[string]any{"functionCall": map[string]any{"name": tc.Function.Name, "args": args}})
+			}
+		} else if m.Role == schema.Tool {
+			var result any
+			if json.Unmarshal([]byte(m.Content), &result) != nil {
+				result = m.Content
+			}
+			parts = append(parts, map[string]any{"functionResponse": map[string]any{"name": m.ToolName, "response": result}})
+		} else {
+			for _, p := range m.UserInputMultiContent {
+				if p.Type == schema.ChatMessagePartTypeText {
+					parts = append(parts, map[string]any{"text": p.Text})
+				}
+				if p.Type == schema.ChatMessagePartTypeImageURL && p.Image != nil {
+					if p.Image.URL != nil {
+						parts = append(parts, map[string]any{"fileData": map[string]any{"mimeType": p.Image.MIMEType, "fileUri": *p.Image.URL}})
+					} else if p.Image.Base64Data != nil {
+						parts = append(parts, map[string]any{"inlineData": map[string]any{"mimeType": p.Image.MIMEType, "data": *p.Image.Base64Data}})
+					}
+				}
+			}
+		}
+		if len(parts) == 0 {
+			parts = append(parts, map[string]any{"text": ""})
+		}
+		out = append(out, map[string]any{"role": role, "parts": parts})
+	}
+	return out, strings.Join(system, "\n"), nil
+}
+
+func (a *Adapter) decode(data []byte) (*schema.Message, error) {
+	var m schema.Message
+	switch a.config.Dialect {
+	case DialectOpenAI:
+		var r struct {
+			Choices []struct {
+				Message struct {
+					Content   string `json:"content"`
+					ToolCalls []struct {
+						ID, Type string
+						Function schema.FunctionCall `json:"function"`
+					} `json:"tool_calls"`
+				} `json:"message"`
+				Finish string `json:"finish_reason"`
+			} `json:"choices"`
+			Usage struct {
+				Prompt     int `json:"prompt_tokens"`
+				Completion int `json:"completion_tokens"`
+				Total      int `json:"total_tokens"`
+			} `json:"usage"`
+		}
+		if err := json.Unmarshal(data, &r); err != nil {
+			return nil, err
+		}
+		if len(r.Choices) == 0 {
+			return nil, fmt.Errorf("empty choices")
+		}
+		c := r.Choices[0]
+		m.Role = schema.Assistant
+		m.Content = c.Message.Content
+		for i, t := range c.Message.ToolCalls {
+			idx := i
+			m.ToolCalls = append(m.ToolCalls, schema.ToolCall{Index: &idx, ID: t.ID, Type: t.Type, Function: t.Function})
+		}
+		m.ResponseMeta = &schema.ResponseMeta{FinishReason: c.Finish, Usage: &schema.TokenUsage{PromptTokens: r.Usage.Prompt, CompletionTokens: r.Usage.Completion, TotalTokens: r.Usage.Total}}
+	case DialectAnthropic:
+		var r struct {
+			Content []struct {
+				Type, Text, ID, Name string
+				Input                json.RawMessage `json:"input"`
+			} `json:"content"`
+			Stop  string `json:"stop_reason"`
+			Usage struct {
+				Input  int `json:"input_tokens"`
+				Output int `json:"output_tokens"`
+			} `json:"usage"`
+		}
+		if err := json.Unmarshal(data, &r); err != nil {
+			return nil, err
+		}
+		m.Role = schema.Assistant
+		for _, b := range r.Content {
+			if b.Type == "text" {
+				m.Content += b.Text
+			}
+			if b.Type == "tool_use" {
+				m.ToolCalls = append(m.ToolCalls, schema.ToolCall{ID: b.ID, Type: "function", Function: schema.FunctionCall{Name: b.Name, Arguments: string(b.Input)}})
+			}
+		}
+		m.ResponseMeta = &schema.ResponseMeta{FinishReason: r.Stop, Usage: &schema.TokenUsage{PromptTokens: r.Usage.Input, CompletionTokens: r.Usage.Output, TotalTokens: r.Usage.Input + r.Usage.Output}}
+	case DialectGemini:
+		var r struct {
+			Candidates []struct {
+				Content struct {
+					Parts []struct {
+						Text string `json:"text"`
+						Call struct {
+							Name string `json:"name"`
+							Args any    `json:"args"`
+						} `json:"functionCall"`
+					} `json:"parts"`
+				}
+				Finish string `json:"finishReason"`
+			} `json:"candidates"`
+			Usage struct {
+				Prompt     int `json:"promptTokenCount"`
+				Candidates int `json:"candidatesTokenCount"`
+				Total      int `json:"totalTokenCount"`
+			} `json:"usageMetadata"`
+		}
+		if err := json.Unmarshal(data, &r); err != nil {
+			return nil, err
+		}
+		if len(r.Candidates) == 0 {
+			return nil, fmt.Errorf("empty candidates")
+		}
+		c := r.Candidates[0]
+		m.Role = schema.Assistant
+		for _, p := range c.Content.Parts {
+			m.Content += p.Text
+			if p.Call.Name != "" {
+				args, _ := json.Marshal(p.Call.Args)
+				m.ToolCalls = append(m.ToolCalls, schema.ToolCall{ID: p.Call.Name, Type: "function", Function: schema.FunctionCall{Name: p.Call.Name, Arguments: string(args)}})
+			}
+		}
+		m.ResponseMeta = &schema.ResponseMeta{FinishReason: c.Finish, Usage: &schema.TokenUsage{PromptTokens: r.Usage.Prompt, CompletionTokens: r.Usage.Candidates, TotalTokens: r.Usage.Total}}
+	}
+	return &m, nil
+}
+
+func (a *Adapter) readStream(ctx context.Context, body io.Reader, writer *schema.StreamWriter[*schema.Message]) error {
+	scanner := bufio.NewScanner(body)
+	scanner.Buffer(make([]byte, 4096), 1024*1024)
+	data := []string{}
+	for scanner.Scan() {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		line := scanner.Text()
+		if strings.HasPrefix(line, "data:") {
+			data = append(data, strings.TrimSpace(strings.TrimPrefix(line, "data:")))
+			continue
+		}
+		if line == "" && len(data) > 0 {
+			payload := strings.Join(data, "\n")
+			data = data[:0]
+			if payload == "[DONE]" {
+				continue
+			}
+			chunks, err := a.streamEvent([]byte(payload))
+			if err != nil {
+				return err
+			}
+			for _, c := range chunks {
+				if writer.Send(c, nil) {
+					return nil
+				}
+			}
+		}
+	}
+	if err := scanner.Err(); err != nil {
+		return err
+	}
+	if len(data) > 0 {
+		payload := strings.Join(data, "\n")
+		if payload != "[DONE]" {
+			chunks, err := a.streamEvent([]byte(payload))
+			if err != nil {
+				return err
+			}
+			for _, c := range chunks {
+				writer.Send(c, nil)
+			}
+		}
+	}
+	return nil
+}
+func (a *Adapter) streamEvent(raw []byte) ([]*schema.Message, error) {
+	// Parse the dialect's event payload while retaining tool-call fragments.
+	var m schema.Message
+	m.Role = schema.Assistant
+	switch a.config.Dialect {
+	case DialectOpenAI:
+		var r struct {
+			Choices []struct {
+				Delta struct {
+					Content string `json:"content"`
+					Tools   []struct {
+						Index    int    `json:"index"`
+						ID       string `json:"id"`
+						Type     string `json:"type"`
+						Function struct {
+							Name      string `json:"name"`
+							Arguments string `json:"arguments"`
+						} `json:"function"`
+					} `json:"tool_calls"`
+				} `json:"delta"`
+				Finish *string `json:"finish_reason"`
+			} `json:"choices"`
+			Usage *struct {
+				Prompt     int `json:"prompt_tokens"`
+				Completion int `json:"completion_tokens"`
+				Total      int `json:"total_tokens"`
+			} `json:"usage"`
+		}
+		if err := json.Unmarshal(raw, &r); err != nil {
+			return nil, err
+		}
+		if len(r.Choices) > 0 {
+			c := r.Choices[0]
+			m.Content = c.Delta.Content
+			for _, t := range c.Delta.Tools {
+				i := t.Index
+				m.ToolCalls = append(m.ToolCalls, schema.ToolCall{Index: &i, ID: t.ID, Type: t.Type, Function: schema.FunctionCall{Name: t.Function.Name, Arguments: t.Function.Arguments}})
+			}
+			if c.Finish != nil {
+				m.ResponseMeta = &schema.ResponseMeta{FinishReason: *c.Finish}
+			}
+		}
+		if r.Usage != nil {
+			if m.ResponseMeta == nil {
+				m.ResponseMeta = &schema.ResponseMeta{}
+			}
+			m.ResponseMeta.Usage = &schema.TokenUsage{PromptTokens: r.Usage.Prompt, CompletionTokens: r.Usage.Completion, TotalTokens: r.Usage.Total}
+		}
+	case DialectAnthropic:
+		var e struct {
+			Type         string                          `json:"type"`
+			Index        int                             `json:"index"`
+			ContentBlock struct{ Type, ID, Name string } `json:"content_block"`
+			Delta        struct {
+				Type    string `json:"type"`
+				Text    string `json:"text"`
+				Partial string `json:"partial_json"`
+				Stop    string `json:"stop_reason"`
+			} `json:"delta"`
+			Usage struct {
+				Input  int `json:"input_tokens"`
+				Output int `json:"output_tokens"`
+			} `json:"usage"`
+		}
+		if err := json.Unmarshal(raw, &e); err != nil {
+			return nil, err
+		}
+		switch e.Type {
+		case "content_block_start":
+			if e.ContentBlock.Type == "tool_use" {
+				i := e.Index
+				m.ToolCalls = append(m.ToolCalls, schema.ToolCall{Index: &i, ID: e.ContentBlock.ID, Type: "function", Function: schema.FunctionCall{Name: e.ContentBlock.Name}})
+			}
+		case "content_block_delta":
+			if e.Delta.Type == "text_delta" {
+				m.Content = e.Delta.Text
+			}
+			if e.Delta.Type == "input_json_delta" {
+				i := e.Index
+				m.ToolCalls = append(m.ToolCalls, schema.ToolCall{Index: &i, Function: schema.FunctionCall{Arguments: e.Delta.Partial}})
+			}
+		case "message_delta":
+			m.ResponseMeta = &schema.ResponseMeta{FinishReason: e.Delta.Stop, Usage: &schema.TokenUsage{CompletionTokens: e.Usage.Output}}
+		}
+	case DialectGemini:
+		var r struct {
+			Candidates []struct {
+				Content struct {
+					Parts []struct {
+						Text string `json:"text"`
+						Call struct {
+							Name string `json:"name"`
+							Args any    `json:"args"`
+						} `json:"functionCall"`
+					} `json:"parts"`
+				}
+				Finish string `json:"finishReason"`
+			} `json:"candidates"`
+			Usage struct {
+				Prompt int `json:"promptTokenCount"`
+				Output int `json:"candidatesTokenCount"`
+				Total  int `json:"totalTokenCount"`
+			} `json:"usageMetadata"`
+		}
+		if err := json.Unmarshal(raw, &r); err != nil {
+			return nil, err
+		}
+		if len(r.Candidates) > 0 {
+			c := r.Candidates[0]
+			m.Content = ""
+			for _, p := range c.Content.Parts {
+				m.Content += p.Text
+				if p.Call.Name != "" {
+					i := 0
+					args, _ := json.Marshal(p.Call.Args)
+					m.ToolCalls = append(m.ToolCalls, schema.ToolCall{Index: &i, ID: p.Call.Name, Type: "function", Function: schema.FunctionCall{Name: p.Call.Name, Arguments: string(args)}})
+				}
+			}
+			if c.Finish != "" {
+				m.ResponseMeta = &schema.ResponseMeta{FinishReason: c.Finish}
+			}
+		}
+		if r.Usage.Total > 0 {
+			if m.ResponseMeta == nil {
+				m.ResponseMeta = &schema.ResponseMeta{}
+			}
+			m.ResponseMeta.Usage = &schema.TokenUsage{PromptTokens: r.Usage.Prompt, CompletionTokens: r.Usage.Output, TotalTokens: r.Usage.Total}
+		}
+	}
+	if m.Content == "" && len(m.ToolCalls) == 0 && m.ResponseMeta == nil {
+		return nil, nil
+	}
+	return []*schema.Message{&m}, nil
+}

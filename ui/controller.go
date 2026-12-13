@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/LLLin000/AsterUI/agent"
 
@@ -54,7 +56,13 @@ func NewLiveController(store *ChatStore, cfg ControllerConfig) *LiveController {
 		cfg.SessionID = "default"
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	return &LiveController{store: store, cfg: cfg, ctx: ctx, cancel: cancel}
+	ctrl := &LiveController{store: store, cfg: cfg, ctx: ctx, cancel: cancel}
+	store.OnTestConnection = func(st SettingsState) {
+		go func() {
+			_, _ = ctrl.TestConnection(ctrl.ctx, st)
+		}()
+	}
+	return ctrl
 }
 
 func (c *LiveController) postFn() func(func()) {
@@ -161,6 +169,8 @@ func (c *LiveController) ApplySettings(ctx context.Context, st SettingsState) er
 	}
 
 	c.store.Settings.Set(st)
+	c.store.SelectedModel.Set(st.ModelID)
+	_ = SaveSettingsFile(c.cfg.VaultRoot, st)
 	c.postFn()(func() {
 		unsub := c.store.BindBus(sess.Harness.Bus, c.postFn())
 		c.store.HydratePending(sess.PendingApproval())
@@ -181,9 +191,71 @@ func (c *LiveController) ensureSession() (*asternous.Session, error) {
 	return c.session(), nil
 }
 
+// TestConnection probes the configured model endpoint using the stored write-only API key
+// and updates ConnStatus / ConnLatencyMs / ConnError on the store.
+func (c *LiveController) TestConnection(ctx context.Context, st SettingsState) (int64, error) {
+	if ctx == nil {
+		ctx = c.ctx
+	}
+	key := c.store.APIKey()
+	if key == "" {
+		err := errNoAPIKey
+		c.store.ConnStatus.Set("error")
+		c.store.ConnError.Set(err.Error())
+		return 0, err
+	}
+	base := strings.TrimRight(strings.TrimSpace(st.BaseURL), "/")
+	if base == "" {
+		err := errors.New("base URL is required")
+		c.store.ConnStatus.Set("error")
+		c.store.ConnError.Set(err.Error())
+		return 0, err
+	}
+	probeURL := base + "/models"
+	reqCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, probeURL, nil)
+	if err != nil {
+		c.store.ConnStatus.Set("error")
+		c.store.ConnError.Set(err.Error())
+		return 0, err
+	}
+	switch st.Dialect {
+	case asternous.DialectAnthropic:
+		req.Header.Set("x-api-key", key)
+		req.Header.Set("anthropic-version", "2023-06-01")
+	case asternous.DialectGemini:
+		req.Header.Set("x-goog-api-key", key)
+	default:
+		req.Header.Set("Authorization", "Bearer "+key)
+	}
+	start := time.Now()
+	resp, err := (&http.Client{Timeout: 10 * time.Second}).Do(req)
+	latency := time.Since(start).Milliseconds()
+	if err != nil {
+		c.store.ConnStatus.Set("error")
+		c.store.ConnError.Set(err.Error())
+		return latency, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		err := fmt.Errorf("HTTP %d from %s", resp.StatusCode, probeURL)
+		c.store.ConnStatus.Set("error")
+		c.store.ConnError.Set(err.Error())
+		return latency, err
+	}
+	c.store.ConnStatus.Set("connected")
+	c.store.ConnLatencyMs.Set(latency)
+	c.store.ConnError.Set("")
+	return latency, nil
+}
+
 // Send begins a user turn and runs sess.SendContent on a goroutine. Bus
 // deltas land via BindBus; usage/trace/pending-approval land on completion.
 func (c *LiveController) Send(prompt string, atts []asternous.Attachment) {
+	if len(atts) == 0 {
+		atts = c.store.DrainAttachments()
+	}
 	sess, err := c.ensureSession()
 	if err != nil {
 		asst := c.store.BeginUserTurn(prompt, "")

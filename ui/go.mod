@@ -3,13 +3,13 @@ module github.com/LLLin000/AsterNous/ui
 go 1.27.3
 
 require (
+	github.com/LLLin000/AsterCore v0.0.0-20261213082139-56ad2956a589
 	github.com/LLLin000/AsterNous v0.0.0
-	github.com/LLLin000/AsterUI v0.0.0-20261213080248-ae98c345682a
+	github.com/LLLin000/AsterUI v0.0.0-20261213083522-d8d162260db5
 	github.com/egoist/mygo v1.0.0-beta.4
 )
 
 require (
-	github.com/LLLin000/AsterCore v0.0.0-20261213082139-56ad2956a589 // indirect
 	github.com/bahlo/generic-list-go v0.2.0 // indirect
 	github.com/buger/jsonparser v1.1.1 // indirect
 	github.com/bytedance/gopkg v0.1.3 // indirect

@@ -7,8 +7,11 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"time"
 
+	"github.com/LLLin000/AsterCore/asterviz"
 	"github.com/LLLin000/AsterUI/agent"
+	"github.com/LLLin000/AsterUI/components"
 	"github.com/egoist/mygo/ui"
 
 	asternous "github.com/LLLin000/AsterNous"
@@ -94,35 +97,55 @@ type ChatStore struct {
 	apiKey  string
 	exaKey  string
 
-	Turns          *ui.Signal[[]*agent.TurnModel]
-	Input          *ui.Signal[string]
-	Streaming      *ui.Signal[bool]
-	Effort         *ui.Signal[agent.EffortLevel]
-	Usage          *ui.Signal[agent.UsageSnapshot]
-	Settings       *ui.Signal[SettingsState]
-	Trace          *ui.Signal[TraceSnapshot]
-	ActiveTab      *ui.Signal[int] // 0 = Chat, 1 = Settings
-	MobilePreview  *ui.Signal[bool]
-	SettingsPage   *ui.Signal[SettingsSection]
-	MobileInDetail *ui.Signal[bool]
+	Turns           *ui.Signal[[]*agent.TurnModel]
+	Input           *ui.Signal[string]
+	Streaming       *ui.Signal[bool]
+	Effort          *ui.Signal[agent.EffortLevel]
+	Usage           *ui.Signal[agent.UsageSnapshot]
+	Settings        *ui.Signal[SettingsState]
+	Trace           *ui.Signal[TraceSnapshot]
+	ActiveTab       *ui.Signal[int] // 0 = Chat, 1 = Settings
+	MobilePreview   *ui.Signal[bool]
+	SettingsPage    *ui.Signal[SettingsSection]
+	MobileInDetail  *ui.Signal[bool]
+	Sessions        *ui.Signal[[]SessionMeta]
+	ActiveSessionID *ui.Signal[string]
+	Attachments     *ui.Signal[[]PendingAttachment]
+	AttachmentChips *ui.Signal[[]agent.AttachmentChip]
+	SelectedModel   *ui.Signal[string]
+	ModelPickerOpen *ui.Signal[bool]
+	ConnStatus       *ui.Signal[string]
+	ConnLatencyMs    *ui.Signal[int64]
+	ConnError        *ui.Signal[string]
+	OnInsertAsterML  func(string)
+	OnTestConnection func(SettingsState)
 }
 
 // NewChatStore creates a reactive ChatStore ready for headless tests or MyGo rendering.
 func NewChatStore() *ChatStore {
 	def := DefaultSettings()
 	return &ChatStore{
-		turns:          make(map[string]*agent.TurnModel),
-		Turns:          ui.NewSignalFunc[[]*agent.TurnModel](nil, nil),
-		Input:          ui.NewSignal(""),
-		Streaming:      ui.NewSignal(false),
-		Effort:         ui.NewSignal(def.Effort),
-		Usage:          ui.NewSignal(agent.UsageSnapshot{MaxToolSteps: def.MaxToolSteps}),
-		Settings:       ui.NewSignal(def),
-		Trace:          ui.NewSignal(TraceSnapshot{}),
-		ActiveTab:      ui.NewSignal(0),
-		MobilePreview:  ui.NewSignal(false),
-		SettingsPage:   ui.NewSignal(SectionModels),
-		MobileInDetail: ui.NewSignal(false),
+		turns:           make(map[string]*agent.TurnModel),
+		Turns:           ui.NewSignalFunc[[]*agent.TurnModel](nil, nil),
+		Input:           ui.NewSignal(""),
+		Streaming:       ui.NewSignal(false),
+		Effort:          ui.NewSignal(def.Effort),
+		Usage:           ui.NewSignal(agent.UsageSnapshot{MaxToolSteps: def.MaxToolSteps}),
+		Settings:        ui.NewSignal(def),
+		Trace:           ui.NewSignal(TraceSnapshot{}),
+		ActiveTab:       ui.NewSignal(0),
+		MobilePreview:   ui.NewSignal(false),
+		SettingsPage:    ui.NewSignal(SectionModels),
+		MobileInDetail:  ui.NewSignal(false),
+		Sessions:        ui.NewSignalFunc[[]SessionMeta](nil, nil),
+		ActiveSessionID: ui.NewSignal("default"),
+		Attachments:     ui.NewSignalFunc[[]PendingAttachment](nil, nil),
+		AttachmentChips: ui.NewSignalFunc[[]agent.AttachmentChip](nil, nil),
+		SelectedModel:   ui.NewSignal(def.ModelID),
+		ModelPickerOpen: ui.NewSignal(false),
+		ConnStatus:      ui.NewSignal(""),
+		ConnLatencyMs:   ui.NewSignal[int64](0),
+		ConnError:       ui.NewSignal(""),
 	}
 }
 
@@ -346,6 +369,134 @@ func (s *ChatStore) ClearApproval(interruptID string) {
 			tm.Approval.Set(nil)
 			tm.Status.Set(agent.StatusCompleted)
 		}
+	}
+}
+
+// AddAttachment stages a file or image attachment in the Composer.
+func (s *ChatStore) AddAttachment(att PendingAttachment) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if att.ID == "" {
+		s.nextSeq++
+		att.ID = fmt.Sprintf("att-%d", s.nextSeq)
+	}
+	list := append([]PendingAttachment(nil), s.Attachments.Peek()...)
+	list = append(list, att)
+	s.syncAttachmentsLocked(list)
+}
+
+// RemoveAttachment removes a staged attachment by ID.
+func (s *ChatStore) RemoveAttachment(id string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	cur := s.Attachments.Peek()
+	next := make([]PendingAttachment, 0, len(cur))
+	for _, a := range cur {
+		if a.ID != id {
+			next = append(next, a)
+		}
+	}
+	s.syncAttachmentsLocked(next)
+}
+
+// ClearAttachments empties staged attachments.
+func (s *ChatStore) ClearAttachments() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.syncAttachmentsLocked(nil)
+}
+
+// DrainAttachments returns and clears staged attachments as core Attachment values.
+func (s *ChatStore) DrainAttachments() []asternous.Attachment {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	cur := s.Attachments.Peek()
+	if len(cur) == 0 {
+		return nil
+	}
+	out := make([]asternous.Attachment, 0, len(cur))
+	for _, a := range cur {
+		k := a.Kind
+		if k != "image" {
+			k = "text"
+		}
+		out = append(out, asternous.Attachment{
+			Kind:     k,
+			MIMEType: a.MIMEType,
+			Data:     a.Data,
+		})
+	}
+	s.syncAttachmentsLocked(nil)
+	return out
+}
+
+func (s *ChatStore) syncAttachmentsLocked(list []PendingAttachment) {
+	s.Attachments.Set(list)
+	chips := make([]agent.AttachmentChip, 0, len(list))
+	for _, a := range list {
+		chips = append(chips, agent.AttachmentChip{
+			ID:        a.ID,
+			Name:      a.Name,
+			Kind:      a.Kind,
+			SizeBytes: int64(len(a.Data)),
+		})
+	}
+	s.AttachmentChips.Set(chips)
+}
+
+// SelectModel updates SelectedModel and aligns Settings.Dialect/BaseURL/ModelID.
+func (s *ChatStore) SelectModel(modelID string) {
+	s.SelectedModel.Set(modelID)
+	st := ApplyModelPreset(s.Settings.Peek(), modelID)
+	s.Settings.Set(st)
+}
+
+// NewSession adds a new session entry and switches ActiveSessionID to it.
+func (s *ChatStore) NewSession(title, docID string) string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.nextSeq++
+	id := fmt.Sprintf("sess-%d", s.nextSeq)
+	if strings.TrimSpace(title) == "" {
+		title = fmt.Sprintf("Session %d", s.nextSeq)
+	}
+	list := append([]SessionMeta(nil), s.Sessions.Peek()...)
+	list = append(list, SessionMeta{
+		ID:        id,
+		Title:     title,
+		DocID:     docID,
+		UpdatedAt: time.Now(),
+	})
+	s.Sessions.Set(list)
+	s.ActiveSessionID.Set(id)
+	s.turns = make(map[string]*agent.TurnModel)
+	s.turnOrd = nil
+	s.syncTurnsLocked()
+	return id
+}
+
+// SwitchSession changes ActiveSessionID.
+func (s *ChatStore) SwitchSession(id string) {
+	if strings.TrimSpace(id) == "" {
+		return
+	}
+	s.ActiveSessionID.Set(id)
+}
+
+// AttachInteractiveScene mounts an AsterCore/asterviz.InteractiveScene card on turnID's EmbedView.
+func (s *ChatStore) AttachInteractiveScene(turnID string, sc *asterviz.InteractiveScene) {
+	if sc == nil {
+		return
+	}
+	s.mu.Lock()
+	tm := s.turns[turnID]
+	s.mu.Unlock()
+	if tm == nil {
+		return
+	}
+	cardState := NewSceneCardState(sc)
+	tm.EmbedView = func() {
+		RenderInteractiveSceneCard(components.Tokens(), cardState, s.OnInsertAsterML)
 	}
 }
 

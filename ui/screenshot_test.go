@@ -30,11 +30,9 @@ func TestExportAsterNousScreenshots(t *testing.T) {
 		empty    bool
 		compact  bool
 	}{
-		{"asternous_v4_desktop_chat_light.png", 1180, 760, false, false, false, false},
-		{"asternous_v4_desktop_chat_dark.png", 1180, 760, true, false, false, false},
-		{"asternous_v4_welcome_light.png", 1180, 760, false, false, true, false},
-		{"asternous_v4_desktop_settings_light.png", 1180, 760, false, true, false, false},
-		{"asternous_v4_mobile_chat_402x874.png", 402, 874, false, false, false, true},
+		{"asternous_v5_interactive_chat_light.png", 1180, 860, false, false, false, false},
+		{"asternous_v5_interactive_chat_dark.png", 1180, 860, true, false, false, false},
+		{"asternous_v5_settings_models_light.png", 1180, 760, false, true, false, false},
 	}
 
 	for _, sh := range shots {
@@ -48,7 +46,11 @@ func TestExportAsterNousScreenshots(t *testing.T) {
 				if sh.settings {
 					RenderSettings(store, sh.compact, nil)
 				} else {
-					RenderChat(store, ChatCallbacks{StaticOrb: true})
+					RenderChat(store, ChatCallbacks{
+						StaticOrb:       true,
+						OnAttach:        func() {},
+						OnInsertAsterML: func(string) {},
+					})
 				}
 			}, sh.w, sh.h, ui.TesterOptions{Dark: sh.dark})
 			tt.Advance(300 * time.Millisecond)

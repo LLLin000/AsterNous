@@ -194,6 +194,26 @@ func renderSectionBody(tok tokens.Tokens, store *ChatStore, sec SettingsSection,
 		apiDraft := ui.NewSignal("")
 
 		settingsGroupCard(tok, "Models & Write-Only Credentials", func() {
+			labeledField(tok, "Provider Preset", func() {
+				ui.Row().Style(s.Wrap(true), s.Gap(float32(tok.Spacing4))).Children(func() {
+					for _, pr := range ProviderPresets() {
+						preset := pr
+						active := asternous.ModelDialect(dialect.Get()) == preset.Dialect && baseURL.Get() == preset.BaseURL
+						variant := components.ButtonOutline
+						if active {
+							variant = components.ButtonPrimary
+						}
+						components.ButtonWith(preset.Name, components.ButtonOptions{
+							Variant: variant,
+						}).OnClick(func() {
+							dialect.Set(string(preset.Dialect))
+							baseURL.Set(preset.BaseURL)
+							modelID.Set(preset.ModelID)
+						})
+					}
+				})
+			})
+			components.HairlineDivider()
 			labeledField(tok, "Dialect", func() {
 				components.SelectString(dialect, []string{
 					string(asternous.DialectOpenAI),
@@ -217,16 +237,56 @@ func renderSectionBody(tok tokens.Tokens, store *ChatStore, sec SettingsSection,
 			agent.WriteOnlySecretField(tok, "Model API Key", apiConfigured, apiDraft, store.SetAPIKey, store.ClearAPIKey)
 		})
 
-		rightAlignedAction(tok, "Apply Model Settings", func() {
-			next := store.Settings.Peek()
-			next.Dialect = asternous.ModelDialect(dialect.Peek())
-			next.BaseURL = baseURL.Peek()
-			next.ModelID = modelID.Peek()
-			next.FailoverModel = failover.Peek()
-			store.Settings.Set(next)
-			if onSave != nil {
-				onSave(next)
-			}
+		ui.Row().Style(
+			s.Width(s.Fill),
+			s.Align(s.Center),
+			s.Justify(s.SpaceBetween),
+			s.Gap(float32(tok.Spacing8)),
+		).Children(func() {
+			ui.Row().Style(s.Align(s.Center), s.Gap(float32(tok.Spacing8))).Children(func() {
+				components.ButtonWith("Test Connection", components.ButtonOptions{
+					Variant: components.ButtonOutline,
+				}).OnClick(func() {
+					next := store.Settings.Peek()
+					next.Dialect = asternous.ModelDialect(dialect.Peek())
+					next.BaseURL = baseURL.Peek()
+					next.ModelID = modelID.Peek()
+					if store.OnTestConnection != nil {
+						store.ConnStatus.Set("testing")
+						store.OnTestConnection(next)
+					} else {
+						store.ConnStatus.Set("error")
+						store.ConnError.Set("controller not attached")
+					}
+				})
+				switch store.ConnStatus.Get() {
+				case "connected":
+					components.Badge(fmt.Sprintf("Connected · %d ms", store.ConnLatencyMs.Get()), components.BadgeSuccess)
+				case "testing":
+					components.Badge("Testing…", components.BadgeNeutral)
+				case "error":
+					msg := store.ConnError.Get()
+					if msg == "" {
+						msg = "Connection failed"
+					}
+					components.Badge(msg, components.BadgeWarning)
+				}
+			})
+
+			components.ButtonWith("Apply Model Settings", components.ButtonOptions{
+				Variant: components.ButtonPrimary,
+			}).OnClick(func() {
+				next := store.Settings.Peek()
+				next.Dialect = asternous.ModelDialect(dialect.Peek())
+				next.BaseURL = baseURL.Peek()
+				next.ModelID = modelID.Peek()
+				next.FailoverModel = failover.Peek()
+				store.Settings.Set(next)
+				store.SelectedModel.Set(next.ModelID)
+				if onSave != nil {
+					onSave(next)
+				}
+			})
 		})
 
 	case SectionAgentLoop:

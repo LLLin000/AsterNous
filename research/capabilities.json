@@ -1,0 +1,133 @@
+{
+  "schema_version": 1,
+  "audited_at": "2026-12-13",
+  "branch": "chore/mygo-v1-migration",
+  "commit": "b3d2904",
+  "go_version": "1.27.3",
+  "capabilities": [
+    {
+      "capability_id": "astercmd.batch_exec",
+      "package": "prototypes/mygo-run/internal/astercmd",
+      "status": "implemented",
+      "read_only": false,
+      "entrypoints": {
+        "in_process": "astercmd.ExecuteBatch / astercmd.ExecuteBatchOnFile",
+        "cli": "asterlab asterdoc.preview / asterdoc.exec",
+        "ui": "Slash menu, + button, ModeLab inline actions"
+      },
+      "concurrency_policy": "expected_hash_sha256",
+      "idempotency": "partial_journal_in_cache_post_write",
+      "known_gaps": [
+        "cmd-journal.json stored under disposable .asterlab/cache/ and capped at 200 entries",
+        "WriteFileAtomic executes before saveJournal (crash window)"
+      ]
+    },
+    {
+      "capability_id": "asterdoc.scigraph",
+      "package": "prototypes/mygo-run/internal/asterdoc",
+      "status": "implemented",
+      "read_only": true,
+      "entrypoints": {
+        "in_process": "asterdoc.BuildSciGraph / ContextAt / CompactSummary",
+        "cli": "asterlab asterdoc.objects / asterdoc.relations"
+      },
+      "known_gaps": [
+        "Single-document scope only; no in-memory DraftGraph for unpersisted chat proposals"
+      ]
+    },
+    {
+      "capability_id": "asterdoc.schedule",
+      "package": "prototypes/mygo-run/internal/asterdoc",
+      "status": "implemented",
+      "read_only": true,
+      "entrypoints": {
+        "in_process": "asterdoc.ProjectSchedule / PreviewReschedule",
+        "cli": "asterlab vault.today"
+      }
+    },
+    {
+      "capability_id": "scimath.eval",
+      "package": "prototypes/mygo-run/internal/scimath",
+      "status": "partial",
+      "read_only": true,
+      "entrypoints": {
+        "in_process": "scimath.DimensionOf / Convert / ConvertConcWithMW / EvalLatex"
+      },
+      "known_gaps": [
+        "expr.go evaluates dimensionless float64 scalars; does not propagate physical units across arithmetic ops"
+      ]
+    },
+    {
+      "capability_id": "astercore.assess_analyze",
+      "package": "prototypes/mygo-run/internal/astercore",
+      "status": "implemented",
+      "read_only": true,
+      "entrypoints": {
+        "in_process": "astercore.AssessDocument / AnalyzeDocument",
+        "cli": "asterlab asterdoc.assess / asterdoc.analyze"
+      }
+    },
+    {
+      "capability_id": "asterviz.declarative_ui",
+      "package": "prototypes/mygo-run/internal/asterviz",
+      "status": "partial",
+      "read_only": true,
+      "entrypoints": {
+        "in_process": "asterviz.ParseDeclarativeScene / HumanSceneController / RenderCalculatorVerticalSlice",
+        "manuscript": "internal/manuscript.ProjectionRegistry"
+      },
+      "known_gaps": [
+        "allowedBindTargets hardcoded to 7 static keys + module/well patterns",
+        "No generic Level 4 interactive renderer for arbitrary LLM-composed input/derived/plate scenes",
+        "HumanSceneController save path in test stores JSON in prose block instead of compiling to asterml modules"
+      ]
+    },
+    {
+      "capability_id": "vault.live_doc_and_index",
+      "package": "prototypes/mygo-run/internal/vault",
+      "status": "implemented",
+      "read_only": false,
+      "entrypoints": {
+        "in_process": "vault.DocStore / LiveDocument / VaultIndex",
+        "cli": "asterlab vault.list / vault.search / vault.resource_refs"
+      },
+      "known_gaps": [
+        "ApplySourceDraft holds dirty memory buffer when ParseErr != nil",
+        "ReloadIfExternalChanged checks ModTime rather than SHA-256"
+      ]
+    },
+    {
+      "capability_id": "syncengine.multi_backend",
+      "package": "prototypes/mygo-run/internal/syncengine",
+      "status": "implemented",
+      "read_only": false,
+      "entrypoints": {
+        "in_process": "syncengine.Engine.Sync (WebDAV / OneDrive / GDrive)"
+      }
+    },
+    {
+      "capability_id": "nlengine.onnx_router",
+      "package": "prototypes/mygo-run/internal/nlengine",
+      "status": "partial",
+      "read_only": true,
+      "entrypoints": {
+        "in_process": "asterdoc.DefaultNLOnnxRouter / SuggestDocumentModules",
+        "cli": "asterlab asterdoc.suggest"
+      },
+      "known_gaps": [
+        "ort_other.go is a no-op stub outside Windows"
+      ]
+    },
+    {
+      "capability_id": "harness.scientific_runtime",
+      "package": "none",
+      "status": "missing",
+      "read_only": false,
+      "known_gaps": [
+        "No multi-turn LLM Provider adapter",
+        "No durable session/proposal store or Scientific Design Workspace",
+        "No unified source:// knowledge retrieval & web/literature tools"
+      ]
+    }
+  ]
+}

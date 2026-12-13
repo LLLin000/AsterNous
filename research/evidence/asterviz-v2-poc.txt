@@ -1,0 +1,67 @@
+=== astercviz-v2-poc (CGO_ENABLED=0 go test -v ./...) ===
+TEST_EXIT=0
+=== RUN   TestQuantityAware_DimensionalSafety
+    poc_test.go:23: blocked mixed dimension as expected: dimension mismatch: cannot add/subtract Volume and Mass
+--- PASS: TestQuantityAware_DimensionalSafety (0.00s)
+=== RUN   TestScenario1_ReplicateOveragePlateAndCompileToAsterML
+    poc_test.go:78: Compiled .asterml:
+        ## 实验设计 · 交互式用量规划
+        
+        ```group_table
+        id: grp-1
+        columns: [Group, Replicates]
+        rows:
+          - [Control, 4 well]
+          - [Low, 4 well]
+          - [Mid, 4 well]
+          - [High, 4 well]
+        ```
+        
+        ```plate
+        id: plate-1
+        format: 96-well
+        assignments:
+          A01: Control
+          A02: Control
+          A03: Control
+          A04: Control
+          A05: Low
+          A06: Low
+          A07: Low
+          A08: Low
+          A09: Mid
+          A10: Mid
+          A11: Mid
+          A12: Mid
+          B01: High
+          B02: High
+          B03: High
+          B04: High
+        ```
+        
+        ```calculator
+        id: calc-dose-plan
+        inputs:
+          groups: 4 group
+          replicates: 4 well
+          vol_per_well: 100 uL
+          overage: 20%
+        outputs:
+          total_wells: 16 wells
+          net_per_group: 400 uL
+          prep_per_group: 480 uL
+          total_prep: 1.92 mL
+        ```
+--- PASS: TestScenario1_ReplicateOveragePlateAndCompileToAsterML (0.00s)
+=== RUN   TestScenario2_SolutionDilutionC1V1
+    poc_test.go:115: Dilution violation triggered: [目标浓度 C2 不得高于母液浓度 C1]
+--- PASS: TestScenario2_SolutionDilutionC1V1 (0.00s)
+=== RUN   TestScenario3_CrossDayIFTimeConstraint
+    poc_test.go:153: Schedule conflict triggered: [操作完成时间晚于已预约次日 20:00 扫片窗口] (slack=-1.5 h)
+--- PASS: TestScenario3_CrossDayIFTimeConstraint (0.00s)
+PASS
+ok  	asterlab/research/asterviz-v2-poc	1.144s
+
+=== linux/arm64 cross-compile (go build ./...) ===
+BUILD_EXIT=0
+

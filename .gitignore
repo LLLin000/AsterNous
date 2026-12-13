@@ -1,0 +1,23 @@
+# Go binaries & test outputs
+*.exe
+*.dll
+*.so
+*.dylib
+*.test
+*.out
+*.bin
+/dist/
+/build/
+
+# OS & IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# Local secrets & env
+.env
+.env.*
+
+# AsterLab disposable cache
+.asterlab/cache/

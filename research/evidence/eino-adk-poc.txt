@@ -1,0 +1,18 @@
+=== eino-adk-poc (CGO_ENABLED=0 go test -v ./...) ===
+TEST_EXIT=0
+WARNING: sonic/ast only supports (go1.17~1.26 and amd64 CPU) or (go1.20~1.26 and arm64 CPU), but your environment is not suitable and will fallback to encoding/json
+=== RUN   TestEinoADK_FourPrimitives_ApproveAndResumeFromDisk
+    adk_poc_test.go:324: ADK final response: 已确认并将 replicates 更新为 4。
+--- PASS: TestEinoADK_FourPrimitives_ApproveAndResumeFromDisk (0.04s)
+=== RUN   TestEinoADK_EditRejected_FileUntouched
+--- PASS: TestEinoADK_EditRejected_FileUntouched (0.02s)
+PASS
+ok  	asterlab/research/eino-adk-poc	0.360s
+
+=== 6-target CGO_ENABLED=0 cross-compile (go build ./...) ===
+TARGET=windows/amd64 EXIT=0
+TARGET=darwin/arm64 EXIT=0
+TARGET=linux/amd64 EXIT=0
+TARGET=linux/arm64 EXIT=0
+TARGET=android/arm64 EXIT=0
+TARGET=ios/arm64 EXIT=0

@@ -1,0 +1,618 @@
+AsterLab G1 Harness Candidate Probe - 2026-12-13T11:22:18.6314317+08:00
+BASELINE_ARM64_SIZE: 2342424 bytes
+
+============================================================
+CANDIDATE: looprig (github.com/looprig/harness | import=github.com/looprig/harness/pkg/loop)
+============================================================
+go get github.com/looprig/harness@latest (exit=0):
+go: upgraded go 1.26 => 1.26.11
+go: added github.com/looprig/harness v0.45.3
+
+go get github.com/looprig/storage@latest (exit=0):
+
+ResolvedVersion: v0.45.3
+ModuleDir: C:\Users\Lin\go\pkg\mod\github.com\looprig\harness@v0.45.3
+LicenseFile: LICENSE ->                                  Apache License |                            Version 2.0, January 2004 |                         http://www.apache.org/licenses/ |  |    TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION
+TransitiveModuleCount: 67
+CgoPackagesCount: 0
+ARM64_CGO0_Build: OK (size=5492001 bytes)
+--- go doc github.com/looprig/harness/pkg/loop (head 45 lines) ---
+package loop // import "github.com/looprig/harness/pkg/loop"
+
+Package loop defines immutable loop recipes and the public contracts for live
+loops. Concrete loop actors and their construction remain internal to the
+harness; consumers compose definitions into a rig and interact with returned
+Handle or Controller values.
+
+const DefaultMaterializedToolResultBytes = 32 << 20
+const DefaultToolResultCaptureBytes = 8 << 20
+const ManagedInputQueueCapacity = 64
+const ReadToolResultToolName = "read_tool_result"
+const Unlimited = -1
+var ErrToolResultObjectIntegrity = errors.New("loop: tool result object failed integrity verification")
+func EffectiveSystem(system, instructions string) string
+func GateApprover() gate.Approver
+func IsReservedToolName(name string) bool
+func OccupancyBasisPoints(used, limit content.TokenCount) (event.BasisPoints, error)
+func PreparedCallFromContext(ctx context.Context) (tool.PreparedCall, bool)
+func RequestFingerprint(input RequestFingerprintInput) ([32]byte, error)
+func RequestUserInput(ctx context.Context, question string, choices []string) (string, error)
+func ToolUseIDFrom(ctx context.Context) (string, bool)
+func WithApprovalRequester(ctx context.Context, requester ApprovalRequestFunc) context.Context
+func WithPreparedCall(ctx context.Context, prepared tool.PreparedCall) context.Context
+func WithProvenance(ctx context.Context, p Provenance) context.Context
+func WithToolUseID(ctx context.Context, id string) context.Context
+func WithUserInputRequester(ctx context.Context, requester RequestUserInputFunc) context.Context
+type AccessGate interface{ ... }
+type AgentHarnessName string
+type ApprovalContextError struct{}
+type ApprovalRequestFunc func(ctx context.Context, prompt gate.ApprovalPrompt) (gate.ApprovalAction, error)
+type Backend interface{ ... }
+type BindError struct{ ... }
+type BindErrorKind string
+    const BindInvalidDefinition BindErrorKind = "invalid_definition" ...
+type BoundDefinition interface{ ... }
+    func OverrideBoundAccess(bound BoundDefinition, access AccessGate) (BoundDefinition, error)
+    func OverrideBoundRuntime(bound BoundDefinition, profile RuntimeProfileName, target model.Model, ...) (BoundDefinition, error)
+    func OverrideBoundRuntimeCatalog(bound BoundDefinition, catalog RuntimeCatalog) (BoundDefinition, error)
+    func OverrideBoundRuntimeManaged(bound BoundDefinition, profile RuntimeProfileName) (BoundDefinition, error)
+    func OverrideBoundRuntimeSelection(bound BoundDefinition, profile RuntimeProfileName, alias ModelAlias, ...) (BoundDefinition, error)
+    func OverrideBoundRuntimeSelectionWithIdentity(bound BoundDefinition, profile RuntimeProfileName, alias ModelAlias, ...) (BoundDefinition, error)
+    func SelectBoundMode(bound BoundDefinition, mode ModeName) (BoundDefinition, error)
+type BoundMode struct{ ... }
+type Change interface{ ... }
+    func ChangeEffort(effort model.Effort) Change
+
+
+============================================================
+CANDIDATE: eino (github.com/cloudwego/eino | import=github.com/cloudwego/eino/adk)
+============================================================
+go get github.com/cloudwego/eino@latest (exit=0):
+go: added github.com/cloudwego/eino v0.9.23
+
+ResolvedVersion: v0.9.23
+ModuleDir: C:\Users\Lin\go\pkg\mod\github.com\cloudwego\eino@v0.9.23
+LicenseFile: LICENSE-APACHE ->                                  Apache License |                            Version 2.0, January 2004 |                         http://www.apache.org/licenses/ |  |    TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION
+TransitiveModuleCount: 77
+CgoPackagesCount: 0
+ARM64_CGO0_Build: OK (size=11514827 bytes)
+--- go doc github.com/cloudwego/eino/adk (head 45 lines) ---
+package adk // import "github.com/cloudwego/eino/adk"
+
+Package adk provides core agent development kit utilities and types.
+
+const TransferToAgentToolName = "transfer_to_agent" ...
+const TransferToAgentInstruction = ... ...
+const ComponentOfAgent components.Component = "Agent"
+const ComponentOfAgenticAgent components.Component = "AgenticAgent"
+var ErrCancelTimeout = errors.New("cancel timed out") ...
+var ToolInfoExit ...
+var ErrExceedMaxIterations = errors.New("exceeds max iterations")
+var ErrExceedMaxRetries = errors.New("exceeds max retries")
+func AddSessionValue(ctx context.Context, key string, value any)
+func AddSessionValues(ctx context.Context, kvs map[string]any)
+func AppendAddressSegment(ctx context.Context, segType AddressSegmentType, segID string) context.Context
+func ClearRunCtx(ctx context.Context) context.Context
+func DeleteRunLocalValue(ctx context.Context, key string) error
+func EnsureMessageID[M MessageType](msg M)
+func GenTransferMessages(_ context.Context, destAgentName string) (Message, Message)
+func GetImplSpecificOptions[T any](base *T, opts ...AgentRunOption) *T
+func GetMessage(e *AgentEvent) (Message, *AgentEvent, error)
+func GetMessageID[M MessageType](msg M) string
+func GetRunLocalValue(ctx context.Context, key string) (any, bool, error)
+func GetSessionValue(ctx context.Context, key string) (any, bool)
+func GetSessionValues(ctx context.Context) map[string]any
+func NewAgentTool(_ context.Context, agent Agent, options ...AgentToolOption) tool.BaseTool
+func NewAsyncIteratorPair[T any]() (*AsyncIterator[T], *AsyncGenerator[T])
+func NewTypedAgentTool[M MessageType](_ context.Context, agent TypedAgent[M], options ...AgentToolOption) tool.BaseTool
+func SendEvent(ctx context.Context, event *AgentEvent) error
+func SendToolGenAction(ctx context.Context, toolName string, action *AgentAction) error
+func SetLanguage(lang Language) error
+func SetRunLocalValue(ctx context.Context, key string, value any) error
+func TypedSendEvent[M MessageType](ctx context.Context, event *TypedAgentEvent[M]) error
+func WithCancel() (AgentRunOption, AgentCancelFunc)
+type Address = core.Address
+type AddressSegment = core.AddressSegment
+type AddressSegmentType = core.AddressSegmentType
+    const AddressSegmentAgent AddressSegmentType = "agent" ...
+type Agent = TypedAgent[*schema.Message]
+    func AgentWithDeterministicTransferTo(_ context.Context, config *DeterministicTransferConfig) Agent
+    func AgentWithOptions(ctx context.Context, agent Agent, opts ...AgentOption) Agent
+type AgentAction struct{ ... }
+    func NewBreakLoopAction(agentName string) *AgentAction
+    func NewExitAction() *AgentAction
+    func NewTransferToAgentAction(destAgentName string) *AgentAction
+
+
+============================================================
+CANDIDATE: sausheong (github.com/sausheong/harness | import=github.com/sausheong/harness/runtime)
+============================================================
+go get github.com/sausheong/harness@latest (exit=0):
+go: upgraded go 1.26 => 1.26.0
+go: added github.com/sausheong/harness v0.6.4
+
+ResolvedVersion: v0.6.4
+ModuleDir: C:\Users\Lin\go\pkg\mod\github.com\sausheong\harness@v0.6.4
+LicenseFile: LICENSE -> MIT License |  | Copyright (c) 2026 Chang Sau Sheong |  | Permission is hereby granted, free of charge, to any person obtaining a copy
+TransitiveModuleCount: 129
+CgoPackagesCount: 0
+ARM64_CGO0_Build: OK (size=29206303 bytes)
+--- go doc github.com/sausheong/harness/runtime (head 45 lines) ---
+package runtime // import "github.com/sausheong/harness/runtime"
+
+Package runtime — Review primitive.
+
+runtime.Review runs a one-shot reviewer Runtime against a finished parent
+session, designed to be called from LifecycleHooks.OnStop in a goroutine.
+The reviewer sees a snapshot of the parent's conversation but writes durable
+memory/skills into the SHARED stores the parent reads from — that's how an agent
+built on harness curates its own memory and skill library across sessions.
+
+Typical wiring (10 lines from OnStop):
+
+    spec.Loop.Hooks.OnStop = func(ctx context.Context, reason string) {
+        if reason != "completed" { return }
+        go func() {
+            runtime.Review(context.Background(), rt, runtime.ReviewSpec{
+                Prompt: runtime.ReviewPromptDefault,
+                Tools:  reviewTools,
+            })
+        }()
+    }
+
+Note: pass context.Background() — the parent's ctx is canceled by the time
+OnStop fires.
+
+Concurrency: if your OnStop loop fires Review concurrently (e.g., back-to-back
+turns where reviewer N is still running when turn N+1 completes), ensure your
+MemoryStore/SkillStore are concurrency-safe. The bundled tool/memory/jsonl
+and tool/skills/disk implementations are; custom backends must guarantee safe
+concurrent writes.
+
+Package runtime — subagent factory + adapter.
+
+This file wires the per-Runtime task tool: it constructs a tool.SubagentFactory
+that builds a fresh Runtime for the named subagent, sets its Parent pointer (for
+event forwarding) and Depth (for the recursion cap), and adapts Runtime.Run to
+tool.SubagentRunner so the task tool can drain it.
+
+The factory enforces the depth cap (maxAgentDepth()) before constructing
+anything — a subagent that would exceed the limit returns an error that TaskTool
+surfaces as a tool result error, which the parent LLM then sees.
+
+const MCPConnectConcurrency = 4
+const MaxTransformedToolTextBytes = 256 << 10
+const PostCompactRestoreBytesPerFile = 5 * 1024
+
+
+============================================================
+CANDIDATE: scitrera (github.com/scitrera/agent-harness-go | import=github.com/scitrera/agent-harness-go/pkg/harness)
+============================================================
+go get github.com/scitrera/agent-harness-go@latest (exit=0):
+go: added github.com/scitrera/agent-harness-go v0.0.2
+
+ResolvedVersion: v0.0.2
+ModuleDir: C:\Users\Lin\go\pkg\mod\github.com\scitrera\agent-harness-go@v0.0.2
+LicenseFile: LICENSE ->                                  Apache License |                            Version 2.0, January 2004 |                         http://www.apache.org/licenses/ |  |    TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION
+TransitiveModuleCount: 60
+CgoPackagesCount: 0
+ARM64_CGO0_Build: OK (size=5711350 bytes)
+--- go doc github.com/scitrera/agent-harness-go/pkg/harness (head 45 lines) ---
+package harness // import "github.com/scitrera/agent-harness-go/pkg/harness"
+
+var ErrMissingThreadID = errors.New("harness: thread id required") ...
+type HistoryStore interface{ ... }
+type MemoryStore struct{ ... }
+    func NewMemoryStore() *MemoryStore
+type Session struct{ ... }
+    func NewEphemeralSession(addr protocol.MessageAddress, registry *tools.Registry, ...) (*Session, error)
+    func NewSession(ctx context.Context, addr protocol.MessageAddress, store HistoryStore, ...) (*Session, error)
+type WorkspaceHistoryStore interface{ ... }
+
+
+============================================================
+CANDIDATE: ms-maf (github.com/microsoft/agent-framework-go | import=github.com/microsoft/agent-framework-go/agent)
+============================================================
+go get github.com/microsoft/agent-framework-go@latest (exit=0):
+go: upgraded go 1.26 => 1.26.0
+go: added github.com/microsoft/agent-framework-go v0.4.0
+
+go mod tidy FAILED (exit=1):
+go: downloading github.com/openai/openai-go/v3 v3.111.0
+go: downloading github.com/Azure/azure-sdk-for-go/sdk/azcore v1.24.0
+go: downloading github.com/a2aproject/a2a-go/v2 v2.9.0
+go: downloading github.com/Azure/azure-sdk-for-go/sdk/data/azcosmos v1.5.0
+go: downloading github.com/ag-ui-protocol/ag-ui/sdks/community/go v0.0.0-20260312103001-8e7ab1df34c8
+go: downloading github.com/github/copilot-sdk/go v1.0.35
+go: downloading github.com/anthropics/anthropic-sdk-go v1.84.0
+go: downloading github.com/modelcontextprotocol/go-sdk v1.9.0
+go: downloading google.golang.org/genai v1.80.0
+go: downloading go.opentelemetry.io/otel v1.48.0
+go: downloading go.opentelemetry.io/otel/metric v1.48.0
+go: downloading go.opentelemetry.io/otel/trace v1.48.0
+go: downloading github.com/gofrs/flock v0.13.2
+go: harness-probe-ms-maf imports
+	github.com/microsoft/agent-framework-go/agent tested by
+	github.com/microsoft/agent-framework-go/agent.test imports
+	github.com/openai/openai-go/v3: github.com/openai/openai-go/v3@v3.111.0: read "https://proxy.golang.org/github.com/openai/openai-go/v3/@v/v3.111.0.zip": unexpected EOF
+go: harness-probe-ms-maf imports
+	github.com/microsoft/agent-framework-go/agent tested by
+	github.com/microsoft/agent-framework-go/agent.test imports
+	github.com/openai/openai-go/v3/responses: github.com/openai/openai-go/v3@v3.111.0: read "https://proxy.golang.org/github.com/openai/openai-go/v3/@v/v3.111.0.zip": unexpected EOF
+go: harness-probe-ms-maf imports
+	github.com/microsoft/agent-framework-go/agent imports
+	github.com/microsoft/agent-framework-go/internal/telemetry tested by
+	github.com/microsoft/agent-framework-go/internal/telemetry.test imports
+	github.com/Azure/azure-sdk-for-go/sdk/azcore: github.com/Azure/azure-sdk-for-go/sdk/azcore@v1.24.0: verifying module: github.com/Azure/azure-sdk-for-go/sdk/azcore@v1.24.0: Get "https://proxy.golang.org/sumdb/sum.golang.org/supported": unexpected EOF
+go: harness-probe-ms-maf imports
+	github.com/microsoft/agent-framework-go/agent imports
+	github.com/microsoft/agent-framework-go/internal/telemetry tested by
+	github.com/microsoft/agent-framework-go/internal/telemetry.test imports
+	github.com/Azure/azure-sdk-for-go/sdk/azcore/fake: github.com/Azure/azure-sdk-for-go/sdk/azcore@v1.24.0: verifying module: github.com/Azure/azure-sdk-for-go/sdk/azcore@v1.24.0: Get "https://proxy.golang.org/sumdb/sum.golang.org/supported": unexpected EOF
+go: harness-probe-ms-maf imports
+	github.com/microsoft/agent-framework-go/agent imports
+	github.com/microsoft/agent-framework-go/internal/telemetry tested by
+	github.com/microsoft/agent-framework-go/internal/telemetry.test imports
+	github.com/Azure/azure-sdk-for-go/sdk/azcore/policy: github.com/Azure/azure-sdk-for-go/sdk/azcore@v1.24.0: verifying module: github.com/Azure/azure-sdk-for-go/sdk/azcore@v1.24.0: Get "https://proxy.golang.org/sumdb/sum.golang.org/supported": unexpected EOF
+go: harness-probe-ms-maf imports
+	github.com/microsoft/agent-framework-go/agent imports
+	github.com/microsoft/agent-framework-go/internal/telemetry tested by
+	github.com/microsoft/agent-framework-go/internal/telemetry.test imports
+	github.com/Azure/azure-sdk-for-go/sdk/data/azcosmos: github.com/Azure/azure-sdk-for-go/sdk/data/azcosmos@v1.5.0: verifying module: github.com/Azure/azure-sdk-for-go/sdk/data/azcosmos@v1.5.0: Get "https://proxy.golang.org/sumdb/sum.golang.org/supported": unexpected EOF
+go: harness-probe-ms-maf imports
+	github.com/microsoft/agent-framework-go/agent imports
+	github.com/microsoft/agent-framework-go/internal/telemetry tested by
+	github.com/microsoft/agent-framework-go/internal/telemetry.test imports
+	github.com/a2aproject/a2a-go/v2/a2a: github.com/a2aproject/a2a-go/v2@v2.9.0: read "https://proxy.golang.org/github.com/a2aproject/a2a-go/v2/@v/v2.9.0.zip": unexpected EOF
+go: harness-probe-ms-maf imports
+	github.com/microsoft/agent-framework-go/agent imports
+	github.com/microsoft/agent-framework-go/internal/telemetry tested by
+	github.com/microsoft/agent-framework-go/internal/telemetry.test imports
+	github.com/a2aproject/a2a-go/v2/a2aclient: github.com/a2aproject/a2a-go/v2@v2.9.0: read "https://proxy.golang.org/github.com/a2aproject/a2a-go/v2/@v/v2.9.0.zip": unexpected EOF
+go: harness-probe-ms-maf imports
+	github.com/microsoft/agent-framework-go/agent imports
+	github.com/microsoft/agent-framework-go/internal/telemetry tested by
+	github.com/microsoft/agent-framework-go/internal/telemetry.test imports
+	github.com/a2aproject/a2a-go/v2/a2asrv: github.com/a2aproject/a2a-go/v2@v2.9.0: read "https://proxy.golang.org/github.com/a2aproject/a2a-go/v2/@v/v2.9.0.zip": unexpected EOF
+go: harness-probe-ms-maf imports
+	github.com/microsoft/agent-framework-go/agent imports
+	github.com/microsoft/agent-framework-go/internal/telemetry tested by
+	github.com/microsoft/agent-framework-go/internal/telemetry.test imports
+	github.com/ag-ui-protocol/ag-ui/sdks/community/go/pkg/client/sse: github.com/ag-ui-protocol/ag-ui/sdks/community/go@v0.0.0-20260312103001-8e7ab1df34c8: Get "https://proxy.golang.org/github.com/ag-ui-protocol/ag-ui/sdks/community/go/@v/v0.0.0-20260312103001-8e7ab1df34c8.zip": unexpected EOF
+go: harness-probe-ms-maf imports
+	github.com/microsoft/agent-framework-go/agent imports
+	github.com/microsoft/agent-framework-go/internal/telemetry tested by
+	github.com/microsoft/agent-framework-go/internal/telemetry.test imports
+	github.com/anthropics/anthropic-sdk-go: github.com/anthropics/anthropic-sdk-go@v1.84.0: read "https://proxy.golang.org/github.com/anthropics/anthropic-sdk-go/@v/v1.84.0.zip": unexpected EOF
+go: harness-probe-ms-maf imports
+	github.com/microsoft/agent-framework-go/agent imports
+	github.com/microsoft/agent-framework-go/internal/telemetry tested by
+	github.com/microsoft/agent-framework-go/internal/telemetry.test imports
+	github.com/anthropics/anthropic-sdk-go/option: github.com/anthropics/anthropic-sdk-go@v1.84.0: read "https://proxy.golang.org/github.com/anthropics/anthropic-sdk-go/@v/v1.84.0.zip": unexpected EOF
+go: harness-probe-ms-maf imports
+	github.com/microsoft/agent-framework-go/agent imports
+	github.com/microsoft/agent-framework-go/internal/telemetry tested by
+	github.com/microsoft/agent-framework-go/internal/telemetry.test imports
+	github.com/github/copilot-sdk/go: github.com/github/copilot-sdk/go@v1.0.35: read "https://proxy.golang.org/github.com/github/copilot-sdk/go/@v/v1.0.35.zip": unexpected EOF
+go: harness-probe-ms-maf imports
+	github.com/microsoft/agent-framework-go/agent imports
+	github.com/microsoft/agent-framework-go/internal/telemetry tested by
+	github.com/microsoft/agent-framework-go/internal/telemetry.test imports
+	github.com/modelcontextprotocol/go-sdk/mcp: github.com/modelcontextprotocol/go-sdk@v1.9.0: read "https://proxy.golang.org/github.com/modelcontextprotocol/go-sdk/@v/v1.9.0.zip": unexpected EOF
+go: harness-probe-ms-maf imports
+	github.com/microsoft/agent-framework-go/agent imports
+	github.com/microsoft/agent-framework-go/internal/telemetry tested by
+	github.com/microsoft/agent-framework-go/internal/telemetry.test imports
+	github.com/openai/openai-go/v3/option: github.com/openai/openai-go/v3@v3.111.0: read "https://proxy.golang.org/github.com/openai/openai-go/v3/@v/v3.111.0.zip": unexpected EOF
+go: harness-probe-ms-maf imports
+	github.com/microsoft/agent-framework-go/agent imports
+	github.com/microsoft/agent-framework-go/internal/telemetry tested by
+	github.com/microsoft/agent-framework-go/internal/telemetry.test imports
+	google.golang.org/genai: google.golang.org/genai@v1.80.0: read "https://proxy.golang.org/google.golang.org/genai/@v/v1.80.0.zip": unexpected EOF
+go: harness-probe-ms-maf imports
+	github.com/microsoft/agent-framework-go/agent tested by
+	github.com/microsoft/agent-framework-go/agent.test imports
+	github.com/microsoft/agent-framework-go/provider/openaiprovider imports
+	github.com/openai/openai-go/v3/packages/param: github.com/openai/openai-go/v3@v3.111.0: read "https://proxy.golang.org/github.com/openai/openai-go/v3/@v/v3.111.0.zip": unexpected EOF
+go: harness-probe-ms-maf imports
+	github.com/microsoft/agent-framework-go/agent tested by
+	github.com/microsoft/agent-framework-go/agent.test imports
+	github.com/microsoft/agent-framework-go/provider/openaiprovider imports
+	github.com/openai/openai-go/v3/packages/ssestream: github.com/openai/openai-go/v3@v3.111.0: read "https://proxy.golang.org/github.com/openai/openai-go/v3/@v/v3.111.0.zip": unexpected EOF
+go: harness-probe-ms-maf imports
+	github.com/microsoft/agent-framework-go/agent tested by
+	github.com/microsoft/agent-framework-go/agent.test imports
+	github.com/microsoft/agent-framework-go/provider/openaiprovider imports
+	github.com/openai/openai-go/v3/shared: github.com/openai/openai-go/v3@v3.111.0: read "https://proxy.golang.org/github.com/openai/openai-go/v3/@v/v3.111.0.zip": unexpected EOF
+go: harness-probe-ms-maf imports
+	github.com/microsoft/agent-framework-go/agent imports
+	github.com/microsoft/agent-framework-go/internal/telemetry tested by
+	github.com/microsoft/agent-framework-go/internal/telemetry.test imports
+	github.com/microsoft/agent-framework-go/agent/skills/mcpskills imports
+	github.com/modelcontextprotocol/go-sdk/jsonrpc: github.com/modelcontextprotocol/go-sdk@v1.9.0: read "https://proxy.golang.org/github.com/modelcontextprotocol/go-sdk/@v/v1.9.0.zip": unexpected EOF
+go: harness-probe-ms-maf imports
+	github.com/microsoft/agent-framework-go/agent imports
+	github.com/microsoft/agent-framework-go/internal/telemetry tested by
+	github.com/microsoft/agent-framework-go/internal/telemetry.test imports
+	github.com/microsoft/agent-framework-go/provider/a2aprovider imports
+	github.com/a2aproject/a2a-go/v2/a2aclient/agentcard: github.com/a2aproject/a2a-go/v2@v2.9.0: read "https://proxy.golang.org/github.com/a2aproject/a2a-go/v2/@v/v2.9.0.zip": unexpected EOF
+go: harness-probe-ms-maf imports
+	github.com/microsoft/agent-framework-go/agent imports
+	github.com/microsoft/agent-framework-go/internal/telemetry tested by
+	github.com/microsoft/agent-framework-go/internal/telemetry.test imports
+	github.com/microsoft/agent-framework-go/provider/a2aprovider imports
+	github.com/a2aproject/a2a-go/v2/a2asrv/taskstore: github.com/a2aproject/a2a-go/v2@v2.9.0: read "https://proxy.golang.org/github.com/a2aproject/a2a-go/v2/@v/v2.9.0.zip": unexpected EOF
+go: harness-probe-ms-maf imports
+	github.com/microsoft/agent-framework-go/agent imports
+	github.com/microsoft/agent-framework-go/internal/telemetry tested by
+	github.com/microsoft/agent-framework-go/internal/telemetry.test imports
+	github.com/microsoft/agent-framework-go/provider/aguiprovider imports
+	github.com/ag-ui-protocol/ag-ui/sdks/community/go/pkg/core/events: github.com/ag-ui-protocol/ag-ui/sdks/community/go@v0.0.0-20260312103001-8e7ab1df34c8: Get "https://proxy.golang.org/github.com/ag-ui-protocol/ag-ui/sdks/community/go/@v/v0.0.0-20260312103001-8e7ab1df34c8.zip": unexpected EOF
+go: harness-probe-ms-maf imports
+	github.com/microsoft/agent-framework-go/agent imports
+	github.com/microsoft/agent-framework-go/internal/telemetry tested by
+	github.com/microsoft/agent-framework-go/internal/telemetry.test imports
+	github.com/microsoft/agent-framework-go/provider/aguiprovider imports
+	github.com/ag-ui-protocol/ag-ui/sdks/community/go/pkg/core/types: github.com/ag-ui-protocol/ag-ui/sdks/community/go@v0.0.0-20260312103001-8e7ab1df34c8: Get "https://proxy.golang.org/github.com/ag-ui-protocol/ag-ui/sdks/community/go/@v/v0.0.0-20260312103001-8e7ab1df34c8.zip": unexpected EOF
+go: harness-probe-ms-maf imports
+	github.com/microsoft/agent-framework-go/agent imports
+	github.com/microsoft/agent-framework-go/internal/telemetry tested by
+	github.com/microsoft/agent-framework-go/internal/telemetry.test imports
+	github.com/microsoft/agent-framework-go/provider/aguiprovider imports
+	github.com/ag-ui-protocol/ag-ui/sdks/community/go/pkg/encoding/sse: github.com/ag-ui-protocol/ag-ui/sdks/community/go@v0.0.0-20260312103001-8e7ab1df34c8: Get "https://proxy.golang.org/github.com/ag-ui-protocol/ag-ui/sdks/community/go/@v/v0.0.0-20260312103001-8e7ab1df34c8.zip": unexpected EOF
+go: harness-probe-ms-maf imports
+	github.com/microsoft/agent-framework-go/agent imports
+	github.com/microsoft/agent-framework-go/internal/telemetry tested by
+	github.com/microsoft/agent-framework-go/internal/telemetry.test imports
+	github.com/microsoft/agent-framework-go/provider/azureprovider imports
+	github.com/Azure/azure-sdk-for-go/sdk/azcore/runtime: github.com/Azure/azure-sdk-for-go/sdk/azcore@v1.24.0: verifying module: github.com/Azure/azure-sdk-for-go/sdk/azcore@v1.24.0: Get "https://proxy.golang.org/sumdb/sum.golang.org/supported": unexpected EOF
+go: harness-probe-ms-maf imports
+	github.com/microsoft/agent-framework-go/agent imports
+	github.com/microsoft/agent-framework-go/internal/telemetry tested by
+	github.com/microsoft/agent-framework-go/internal/telemetry.test imports
+	github.com/microsoft/agent-framework-go/provider/foundryprovider imports
+	github.com/openai/openai-go/v3/azure: github.com/openai/openai-go/v3@v3.111.0: read "https://proxy.golang.org/github.com/openai/openai-go/v3/@v/v3.111.0.zip": unexpected EOF
+go: harness-probe-ms-maf imports
+	github.com/microsoft/agent-framework-go/agent imports
+	github.com/microsoft/agent-framework-go/internal/telemetry tested by
+	github.com/microsoft/agent-framework-go/internal/telemetry.test imports
+	github.com/microsoft/agent-framework-go/agent/harness imports
+	github.com/microsoft/agent-framework-go/provider/otelprovider imports
+	go.opentelemetry.io/otel: go.opentelemetry.io/otel@v1.48.0: read "https://proxy.golang.org/go.opentelemetry.io/otel/@v/v1.48.0.zip": unexpected EOF
+go: harness-probe-ms-maf imports
+	github.com/microsoft/agent-framework-go/agent imports
+	github.com/microsoft/agent-framework-go/internal/telemetry tested by
+	github.com/microsoft/agent-framework-go/internal/telemetry.test imports
+	github.com/microsoft/agent-framework-go/agent/harness imports
+	github.com/microsoft/agent-framework-go/provider/otelprovider imports
+	go.opentelemetry.io/otel/attribute: go.opentelemetry.io/otel@v1.48.0: read "https://proxy.golang.org/go.opentelemetry.io/otel/@v/v1.48.0.zip": unexpected EOF
+go: harness-probe-ms-maf imports
+	github.com/microsoft/agent-framework-go/agent imports
+	github.com/microsoft/agent-framework-go/internal/telemetry tested by
+	github.com/microsoft/agent-framework-go/internal/telemetry.test imports
+	github.com/microsoft/agent-framework-go/agent/harness imports
+	github.com/microsoft/agent-framework-go/provider/otelprovider imports
+	go.opentelemetry.io/otel/codes: go.opentelemetry.io/otel@v1.48.0: read "https://proxy.golang.org/go.opentelemetry.io/otel/@v/v1.48.0.zip": unexpected EOF
+go: harness-probe-ms-maf imports
+	github.com/microsoft/agent-framework-go/agent imports
+	github.com/microsoft/agent-framework-go/internal/telemetry tested by
+	github.com/microsoft/agent-framework-go/internal/telemetry.test imports
+	github.com/microsoft/agent-framework-go/agent/harness imports
+	github.com/microsoft/agent-framework-go/provider/otelprovider imports
+	go.opentelemetry.io/otel/metric: go.opentelemetry.io/otel/metric@v1.48.0: verifying module: go.opentelemetry.io/otel/metric@v1.48.0: Get "https://proxy.golang.org/sumdb/sum.golang.org/supported": unexpected EOF
+go: harness-probe-ms-maf imports
+	github.com/microsoft/agent-framework-go/agent imports
+	github.com/microsoft/agent-framework-go/internal/telemetry tested by
+	github.com/microsoft/agent-framework-go/internal/telemetry.test imports
+	github.com/microsoft/agent-framework-go/agent/harness imports
+	github.com/microsoft/agent-framework-go/provider/otelprovider imports
+	go.opentelemetry.io/otel/semconv/v1.41.0: go.opentelemetry.io/otel@v1.48.0: read "https://proxy.golang.org/go.opentelemetry.io/otel/@v/v1.48.0.zip": unexpected EOF
+go: harness-probe-ms-maf imports
+	github.com/microsoft/agent-framework-go/agent imports
+	github.com/microsoft/agent-framework-go/internal/telemetry tested by
+	github.com/microsoft/agent-framework-go/internal/telemetry.test imports
+	github.com/microsoft/agent-framework-go/agent/harness imports
+	github.com/microsoft/agent-framework-go/provider/otelprovider imports
+	go.opentelemetry.io/otel/semconv/v1.41.0/genaiconv: go.opentelemetry.io/otel@v1.48.0: read "https://proxy.golang.org/go.opentelemetry.io/otel/@v/v1.48.0.zip": unexpected EOF
+go: harness-probe-ms-maf imports
+	github.com/microsoft/agent-framework-go/agent imports
+	github.com/microsoft/agent-framework-go/internal/telemetry tested by
+	github.com/microsoft/agent-framework-go/internal/telemetry.test imports
+	github.com/microsoft/agent-framework-go/agent/harness imports
+	github.com/microsoft/agent-framework-go/provider/otelprovider imports
+	go.opentelemetry.io/otel/trace: go.opentelemetry.io/otel/trace@v1.48.0: verifying module: go.opentelemetry.io/otel/trace@v1.48.0: Get "https://proxy.golang.org/sumdb/sum.golang.org/supported": unexpected EOF
+go: harness-probe-ms-maf imports
+	github.com/microsoft/agent-framework-go/agent imports
+	github.com/microsoft/agent-framework-go/internal/telemetry tested by
+	github.com/microsoft/agent-framework-go/internal/telemetry.test imports
+	github.com/microsoft/agent-framework-go/provider/foundryprovider imports
+	github.com/microsoft/agent-framework-go/internal/azaiprojects imports
+	github.com/Azure/azure-sdk-for-go/sdk/azcore/cloud: github.com/Azure/azure-sdk-for-go/sdk/azcore@v1.24.0: verifying module: github.com/Azure/azure-sdk-for-go/sdk/azcore@v1.24.0: Get "https://proxy.golang.org/sumdb/sum.golang.org/supported": unexpected EOF
+go: harness-probe-ms-maf imports
+	github.com/microsoft/agent-framework-go/agent imports
+	github.com/microsoft/agent-framework-go/internal/telemetry tested by
+	github.com/microsoft/agent-framework-go/internal/telemetry.test imports
+	github.com/microsoft/agent-framework-go/provider/foundryprovider imports
+	github.com/microsoft/agent-framework-go/internal/azaiprojects imports
+	github.com/Azure/azure-sdk-for-go/sdk/azcore/runtime/datetime: github.com/Azure/azure-sdk-for-go/sdk/azcore@v1.24.0: verifying module: github.com/Azure/azure-sdk-for-go/sdk/azcore@v1.24.0: Get "https://proxy.golang.org/sumdb/sum.golang.org/supported": unexpected EOF
+go: harness-probe-ms-maf imports
+	github.com/microsoft/agent-framework-go/agent imports
+	github.com/microsoft/agent-framework-go/internal/telemetry tested by
+	github.com/microsoft/agent-framework-go/internal/telemetry.test imports
+	github.com/microsoft/agent-framework-go/workflow/agentworkflow imports
+	github.com/microsoft/agent-framework-go/workflow/checkpoint imports
+	github.com/gofrs/flock: github.com/gofrs/flock@v0.13.2: verifying module: github.com/gofrs/flock@v0.13.2: Get "https://proxy.golang.org/sumdb/sum.golang.org/supported": unexpected EOF
+
+ResolvedVersion: v0.4.0
+ModuleDir: C:\Users\Lin\go\pkg\mod\github.com\microsoft\agent-framework-go@v0.4.0
+LicenseFile: LICENSE ->     MIT License |  |     Copyright (c) Microsoft Corporation. |  |     Permission is hereby granted, free of charge, to any person obtaining a copy
+TransitiveModuleCount: 70
+CgoPackagesCount: 2
+CgoPackages: C:\Users\Lin\go\pkg\mod\github.com\microsoft\agent-framework-go@v0.4.0\agent\agent.go:14:2: missing go.sum entry for module providing package github.com/google/uuid (imported by github.com/microsoft/agent-framework-go/agent); to add:, 	go get github.com/microsoft/agent-framework-go/agent@v0.4.0
+ARM64_CGO0_Build: FAILED (exit=1)
+C:\Users\Lin\go\pkg\mod\github.com\microsoft\agent-framework-go@v0.4.0\agent\agent.go:14:2: missing go.sum entry for module providing package github.com/google/uuid (imported by github.com/microsoft/agent-framework-go/agent); to add:
+	go get github.com/microsoft/agent-framework-go/agent@v0.4.0
+
+--- go doc github.com/microsoft/agent-framework-go/agent (head 45 lines) ---
+package agent // import "github.com/microsoft/agent-framework-go/agent"
+
+Package agent provides the provider-agnostic agent abstraction at the core of
+the framework.
+
+An Agent is built from a ProviderConfig whose ProviderConfig.Run is a
+streaming provider function; around it the agent layers conversation
+history, context providers, and middleware. Agents exchange
+github.com/microsoft/agent-framework-go/message.Message values and are run
+with Agent.Run, Agent.RunText, or Agent.RunMessage, each returning a streaming
+ResponseStream. Concrete agents are normally created through a provider
+constructor (see the provider packages) rather than directly.
+
+const SourceTypeContextProvider message.SourceType = "context-provider"
+const SourceTypeHistoryProvider message.SourceType = "history-provider"
+const SourceTypeMiddleware message.SourceType = "middleware"
+func AllOptions[T any](opts []Option, setter func(T) Option) iter.Seq[T]
+func GetOption[T any](opts []Option, setter func(T) Option) (T, bool)
+type Agent struct{ ... }
+    func AgentFromContext(ctx context.Context) (*Agent, bool)
+    func New(prov ProviderConfig, cfg Config) *Agent
+type CallMiddleware struct{ ... }
+type Config struct{ ... }
+type ContextProvider interface{ ... }
+    func NewContextProvider(config ContextProviderConfig) ContextProvider
+type ContextProviderConfig struct{ ... }
+type FunctionHook func(next func(context.Context) (any, error), ctx context.Context, ...) (any, error)
+type FunctionInvocationContext struct{ ... }
+type HistoryProvider interface{ ... }
+    func NewHistoryProvider(config HistoryProviderConfig) HistoryProvider
+    func NewInMemoryHistoryProvider(config InMemoryHistoryProviderConfig) HistoryProvider
+type HistoryProviderConfig struct{ ... }
+type Hooks struct{ ... }
+type InMemoryHistoryProviderConfig struct{ ... }
+type InvokedContext struct{ ... }
+type InvokingContext struct{ ... }
+type Middleware interface{ ... }
+type MiddlewareContextProvider interface{ ... }
+type Option interface{ ... }
+    func AllowBackgroundResponses(allow bool) Option
+    func Stream(stream bool) Option
+    func WithContinuationToken(token string) Option
+    func WithInstructions(instructions string) Option
+    func WithMiddleware(m Middleware) Option
+    func WithResponseFormat(format format.ResponseFormat) Option
+
+
+============================================================
+CANDIDATE: go-ai (github.com/digitallysavvy/go-ai | import=github.com/digitallysavvy/go-ai/pkg/ai)
+============================================================
+go get github.com/digitallysavvy/go-ai@latest (exit=0):
+go: upgraded go 1.26 => 1.26.0
+go: added github.com/digitallysavvy/go-ai v0.5.3
+
+ResolvedVersion: v0.5.3
+ModuleDir: C:\Users\Lin\go\pkg\mod\github.com\digitallysavvy\go-ai@v0.5.3
+LicenseFile: LICENSE ->                                  Apache License |                            Version 2.0, January 2004 |                         http://www.apache.org/licenses/ |  |    TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION
+TransitiveModuleCount: 80
+CgoPackagesCount: 0
+ARM64_CGO0_Build: OK (size=10824989 bytes)
+--- go doc github.com/digitallysavvy/go-ai/pkg/ai (head 45 lines) ---
+package ai // import "github.com/digitallysavvy/go-ai/pkg/ai"
+
+Package ai is the main entry point of the Go AI SDK. It provides the functions
+you call to generate text, stream text, produce structured objects, call tools,
+and work with embeddings, images, speech, transcription, video, and reranking,
+all against any provider.
+
+You pick a provider (OpenAI, Anthropic, Google, and many more under
+pkg/providers), ask it for a model, and pass that model to one of the functions
+in this package. The same call works with every provider.
+
+# Generate text
+
+    provider := openai.New(openai.Config{APIKey: os.Getenv("OPENAI_API_KEY")})
+    model, err := provider.LanguageModel(openai.ModelGPT6Astra)
+    if err != nil {
+    	log.Fatal(err)
+    }
+
+    result, err := ai.GenerateText(ctx, ai.GenerateTextOptions{
+    	Model:  model,
+    	Prompt: "What is an agent?",
+    })
+    if err != nil {
+    	log.Fatal(err)
+    }
+    fmt.Println(result.Text)
+
+# Stream text
+
+StreamText returns as soon as the request starts. Read the chunks as they
+arrive:
+
+    stream, err := ai.StreamText(ctx, ai.StreamTextOptions{Model: model, Prompt: "Tell me a story."})
+    if err != nil {
+    	log.Fatal(err)
+    }
+    defer stream.Close()
+    for chunk := range stream.Chunks() {
+    	if chunk.Type == provider.ChunkTypeText {
+    		fmt.Print(chunk.Text)
+    	}
+    }
+
+To serve a chat UI built with the AI SDK useChat hook, pass the stream to
+
+
+============================================================
+CANDIDATE: adk-go (google.golang.org/adk/v2 | import=google.golang.org/adk/v2/agent)
+============================================================
+go get google.golang.org/adk/v2@latest (exit=0):
+go: upgraded go 1.26 => 1.26.10
+go: added google.golang.org/adk/v2 v2.9.2
+
+ResolvedVersion: v2.9.2
+ModuleDir: C:\Users\Lin\go\pkg\mod\google.golang.org\adk\v2@v2.9.2
+LicenseFile: LICENSE ->  |                                  Apache License |                            Version 2.0, January 2004 |                         http://www.apache.org/licenses/ | 
+TransitiveModuleCount: 133
+CgoPackagesCount: 0
+ARM64_CGO0_Build: OK (size=19583572 bytes)
+--- go doc google.golang.org/adk/v2/agent (head 45 lines) ---
+package agent // import "google.golang.org/adk/v2/agent"
+
+Package agent provides entities to build agents using ADK.
+
+var ErrLLMCallsLimitExceeded = errors.New("max number of llm calls exceeded")
+type AfterAgentCallback func(Context) (*genai.Content, error)
+type Agent interface{ ... }
+    func New(cfg Config) (Agent, error)
+type Artifacts interface{ ... }
+type BeforeAgentCallback func(Context) (*genai.Content, error)
+type CommonContextDelta struct{ ... }
+type Config struct{ ... }
+type Context interface{ ... }
+    func NewCallbackContext(ic InvocationContext, actions *session.EventActions) Context
+    func NewCallbackContextWithArtifactTracking(ic InvocationContext, actions *session.EventActions) Context
+    func NewCleanToolContextTestOnly(ctx Context, functionCallID string, actions *session.EventActions, ...) (Context, error)
+    func NewContext(parent InvocationContext) Context
+    func NewToolContext(ic InvocationContext, functionCallID string, actions *session.EventActions, ...) Context
+    func Promote(parent InvocationContext) Context
+    func PromoteWithDelta(ctx InvocationContext, delta *CommonContextDelta) Context
+type ContextMock struct{}
+type DynamicSubScheduler interface{ ... }
+type Identity struct{ ... }
+    func IdentityFromContext(ctx context.Context) (Identity, bool)
+type InvocationContext interface{ ... }
+type InvocationContextDelta struct{ ... }
+type LiveRequest struct{ ... }
+type LiveRunConfig struct{ ... }
+type LiveSession interface{ ... }
+type Loader interface{ ... }
+    func NewMultiLoader(root Agent, agents ...Agent) (Loader, error)
+    func NewSingleLoader(a Agent) Loader
+type Memory interface{ ... }
+type ReadonlyContext interface{ ... }
+type RunConfig struct{ ... }
+type StreamingMode string
+    const StreamingModeNone StreamingMode = "none" ...
+type StrictContextMock struct{ ... }
+    func NewStrictContextMock(ctx context.Context) StrictContextMock
+

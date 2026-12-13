@@ -1,0 +1,21 @@
+=== intent-wal-poc (CGO_ENABLED=0 go test -v ./...) ===
+TEST_EXIT=0
+=== RUN   TestHybridEdit_HashlineAndStableBlockID
+--- PASS: TestHybridEdit_HashlineAndStableBlockID (0.01s)
+=== RUN   TestFault1_CrashAfterAtomicWrite_ZeroDuplicateOnRecover
+--- PASS: TestFault1_CrashAfterAtomicWrite_ZeroDuplicateOnRecover (0.04s)
+=== RUN   TestFault2_WipeCachePreservesWALIdempotency
+--- PASS: TestFault2_WipeCachePreservesWALIdempotency (0.03s)
+=== RUN   TestFault3_ExternalConcurrentEditBlocked
+--- PASS: TestFault3_ExternalConcurrentEditBlocked (0.02s)
+=== RUN   TestFault4_DirtyLiveDocumentBlocked
+--- PASS: TestFault4_DirtyLiveDocumentBlocked (0.00s)
+=== RUN   TestFault5_UserUndoAwareness
+    fault_test.go:168: Undo detected: user reverted or modified document after AI commit (eca14968 -> 772e8d20)
+--- PASS: TestFault5_UserUndoAwareness (0.01s)
+PASS
+ok  	asterlab/research/intent-wal-poc	1.437s
+
+=== linux/arm64 cross-compile (go build ./...) ===
+BUILD_EXIT=0
+

@@ -99,6 +99,7 @@ func BuildStaticPrefix(skillIndex string) string {
 	b.WriteString("## L0 · AsterNous Scientific Harness Rules\n")
 	b.WriteString("Use the 4 orthogonal primitives (read, edit, calc, viz).\n")
 	b.WriteString("Never fabricate numbers, citations, DOIs, or RRIDs. Never do unit conversions mentally; use calc.\n")
+	b.WriteString("Read built-in workspace state via read (calendar://, pantry://, vivarium://, timer://, vault://index, cmd://list, cmd://describe/<id>); execute structured document commands in-process via edit command_id ops (never shell/CLI).\n")
 	if strings.TrimSpace(skillIndex) != "" {
 		b.WriteString("\n")
 		b.WriteString(strings.TrimSpace(skillIndex))

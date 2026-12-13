@@ -15,6 +15,7 @@ import (
 	"github.com/LLLin000/AsterNous/pkg/compaction"
 	"github.com/LLLin000/AsterNous/pkg/control"
 	"github.com/LLLin000/AsterNous/pkg/host"
+	astercorehost "github.com/LLLin000/AsterNous/pkg/host/astercore"
 	"github.com/LLLin000/AsterNous/pkg/host/standalone"
 	"github.com/LLLin000/AsterNous/pkg/mcp"
 	"github.com/LLLin000/AsterNous/pkg/scimath"
@@ -33,7 +34,8 @@ type EditInterruptState struct {
 	URI            string
 	ExpectedHash   string
 	IdempotencyKey string
-	Ops            []tx.EditOp
+	Ops            []tx.EditOp `gob:"-"`
+	OpsJSON        []byte
 }
 
 type ApprovalDecision struct {
@@ -140,6 +142,7 @@ type ReadTool struct {
 	Router       *source.Router
 	Doc          *tx.LiveDocument
 	Docs         host.DocumentHost
+	Workspace    host.WorkspaceHost
 	Skills       *skills.Registry
 	MCP          *mcp.Registry
 	SpillMaxByte int
@@ -149,9 +152,9 @@ type ReadTool struct {
 func (t *ReadTool) Info(context.Context) (*schema.ToolInfo, error) {
 	return &schema.ToolInfo{
 		Name: "read",
-		Desc: "Unified read over vault://<relpath>, asterml://current/{raw|objects|graph|schedule|assess}, skill://, mcp://, source://, doi://, pmid://, pmc://, rrid://, pubchem://, https://",
+		Desc: "Unified read over workspace state (cmd://, calendar://, pantry://, vivarium://, timer://, vault://index), vault://<relpath>, asterml://current/{raw|objects|graph|schedule|assess}, skill://, mcp://, source://, doi://, pmid://, pmc://, rrid://, pubchem://, https://",
 		ParamsOneOf: schema.NewParamsOneOfByParams(map[string]*schema.ParameterInfo{
-			"uri":     {Type: schema.String, Required: true, Desc: "URI: vault://<relpath> (file in vault), asterml://current/{raw|objects|graph|schedule|assess} (active doc view), skill://, mcp://, source://, doi://, pmid://, pmc://, rrid://, pubchem://, https://"},
+			"uri":     {Type: schema.String, Required: true, Desc: "URI: cmd://{list|describe/<id>}, calendar://{today|upcoming|date/YYYY-MM-DD|range|all}, pantry://{all|low|expiring|expired|matched|search?q=...}, vivarium://{all|cages|alerts}, timer://active, vault://index, vault://<relpath>, asterml://current/{raw|objects|graph|schedule|assess}, skill://, mcp://, source://, doi://, pmid://, pmc://, rrid://, pubchem://, https://"},
 			"section": {Type: schema.String, Desc: "Section heading to read within the resource"},
 			"offset":  {Type: schema.Integer, Desc: "Line/record offset"},
 			"limit":   {Type: schema.Integer, Desc: "Maximum lines/records to return"},
@@ -177,6 +180,36 @@ func (t *ReadTool) InvokableRun(ctx context.Context, argsJSON string, _ ...tool.
 	}
 	if req.URI == "" {
 		return "", t.Telemetry.record("read", argsJSON, start, codedErr("INVALID_ARGS", "uri is required", `set uri, e.g. "vault://exp.asterml"`))
+	}
+
+	if strings.HasPrefix(req.URI, "cmd://") ||
+		strings.HasPrefix(req.URI, "calendar://") ||
+		strings.HasPrefix(req.URI, "pantry://") ||
+		strings.HasPrefix(req.URI, "vivarium://") ||
+		strings.HasPrefix(req.URI, "timer://") ||
+		req.URI == "vault://index" ||
+		strings.HasPrefix(req.URI, "vault://index?") {
+		var out string
+		var err error
+		if t.Workspace != nil {
+			out, err = t.Workspace.ReadWorkspace(req.URI, req.Query, req.Offset, req.Limit)
+		} else if strings.HasPrefix(req.URI, "cmd://") {
+			out, err = astercorehost.ReadBuiltinWorkspace("", req.URI, req.Query, req.Offset, req.Limit)
+		} else {
+			err = codedErr("WORKSPACE_UNAVAILABLE", "workspace host is not attached", "attach host.WorkspaceHost to read calendar/pantry/vivarium/timer/vault://index")
+		}
+		if err != nil {
+			return "", t.Telemetry.record("read", argsJSON, start, err)
+		}
+		if t.SpillMaxByte > 0 && len(out) > t.SpillMaxByte {
+			reduced, _, rerr := compaction.ReduceToolResult("read", out, t.SpillMaxByte, func(body string) (string, error) {
+				return req.URI, nil
+			})
+			if rerr == nil {
+				out = reduced
+			}
+		}
+		return out, t.Telemetry.record("read", argsJSON, start, nil)
 	}
 
 	if strings.HasPrefix(req.URI, "asterml://") {
@@ -597,7 +630,7 @@ type EditTool struct {
 func (t *EditTool) Info(context.Context) (*schema.ToolInfo, error) {
 	return &schema.ToolInfo{
 		Name: "edit",
-		Desc: "Surgical hybrid edit (line:hash anchor or target_id block patch) governed by Harness Gate + Intent WAL",
+		Desc: "Atomic hybrid & semantic document edit (in-process astercmd command_id batches, line:hash anchors, or target_block_id patches) governed by Harness Gate + Intent WAL",
 		ParamsOneOf: schema.NewParamsOneOfByParams(map[string]*schema.ParameterInfo{
 			"uri":             {Type: schema.String, Required: true, Desc: "Target document URI"},
 			"expected_hash":   {Type: schema.String, Required: true, Desc: "SHA-256 of current on-disk content the edit is based on"},
@@ -605,10 +638,13 @@ func (t *EditTool) Info(context.Context) (*schema.ToolInfo, error) {
 			"ops": {
 				Type:     schema.Array,
 				Required: true,
-				Desc:     "Edit operations: each {anchor, replacement, target_block_id, field, value}",
+				Desc:     "Edit operations: either semantic astercmd {command_id, args, client_ref} (inspect commands via read('cmd://list') / read('cmd://describe/<id>')) OR surgical {anchor, replacement} / {target_block_id, field, value}",
 				ElemInfo: &schema.ParameterInfo{
 					Type: schema.Object,
 					SubParams: map[string]*schema.ParameterInfo{
+						"command_id":      {Type: schema.String, Desc: "In-process astercmd command ID (e.g. group.create, plate.create, plate.assign_wells, step.create, block.insert, block.update, lab.check)"},
+						"args":            {Type: schema.Object, Desc: "Arguments object for command_id (schema from read('cmd://describe/<id>'))"},
+						"client_ref":      {Type: schema.String, Desc: "Optional intra-batch reference ID so later ops (e.g. plate.assign_wells) can reference an ID created earlier in the same batch"},
 						"anchor":          {Type: schema.String, Desc: "Line anchor 'line:hash' for raw replacement"},
 						"replacement":     {Type: schema.String, Desc: "Replacement text for anchor"},
 						"target_block_id": {Type: schema.String, Desc: "Target fenced block id"},
@@ -624,16 +660,22 @@ func (t *EditTool) Info(context.Context) (*schema.ToolInfo, error) {
 // editOpJSON accepts both snake_case keys (as declared in Info) and the
 // capitalized keys of tx.EditOp (existing callers/tests).
 type editOpJSON struct {
-	Anchor        string `json:"anchor"`
-	Replacement   string `json:"replacement"`
-	TargetBlockID string `json:"target_block_id"`
-	Field         string `json:"field"`
-	Value         string `json:"value"`
-	AnchorAlt     string `json:"Anchor"`
-	ReplAlt       string `json:"Replacement"`
-	TargetAlt     string `json:"TargetBlockID"`
-	FieldAlt      string `json:"Field"`
-	ValueAlt      string `json:"Value"`
+	Anchor        string         `json:"anchor"`
+	Replacement   string         `json:"replacement"`
+	TargetBlockID string         `json:"target_block_id"`
+	Field         string         `json:"field"`
+	Value         string         `json:"value"`
+	CommandID     string         `json:"command_id"`
+	Args          map[string]any `json:"args"`
+	ClientRef     string         `json:"client_ref"`
+	AnchorAlt     string         `json:"Anchor"`
+	ReplAlt       string         `json:"Replacement"`
+	TargetAlt     string         `json:"TargetBlockID"`
+	FieldAlt      string         `json:"Field"`
+	ValueAlt      string         `json:"Value"`
+	CommandAlt    string         `json:"CommandID"`
+	ArgsAlt       map[string]any `json:"Args"`
+	ClientRefAlt  string         `json:"ClientRef"`
 }
 
 func (o editOpJSON) toEditOp() tx.EditOp {
@@ -643,12 +685,19 @@ func (o editOpJSON) toEditOp() tx.EditOp {
 		}
 		return b
 	}
+	args := o.Args
+	if args == nil {
+		args = o.ArgsAlt
+	}
 	return tx.EditOp{
 		Anchor:        pick(o.Anchor, o.AnchorAlt),
 		Replacement:   pick(o.Replacement, o.ReplAlt),
 		TargetBlockID: pick(o.TargetBlockID, o.TargetAlt),
 		Field:         pick(o.Field, o.FieldAlt),
 		Value:         pick(o.Value, o.ValueAlt),
+		CommandID:     pick(o.CommandID, o.CommandAlt),
+		Args:          args,
+		ClientRef:     pick(o.ClientRef, o.ClientRefAlt),
 	}
 }
 
@@ -676,31 +725,32 @@ func (t *EditTool) InvokableRun(ctx context.Context, argsJSON string, _ ...tool.
 			ops[i] = o.toEditOp()
 		}
 		if t.Docs != nil {
-			if t.Docs.ModeLab() {
-				return "", t.Telemetry.record("edit", argsJSON, start, tx.ErrModeLabShield)
-			}
 			if t.Docs.Dirty() {
 				return "", t.Telemetry.record("edit", argsJSON, start, tx.ErrUnsavedDraft)
 			}
 			if _, err := t.Docs.RefreshContext(); err != nil {
 				return "", t.Telemetry.record("edit", argsJSON, start, err)
 			}
-			if t.Docs.DiskHash() != req.ExpectedHash {
+			if tx.NormalizeHash(t.Docs.DiskHash()) != tx.NormalizeHash(req.ExpectedHash) {
 				return "", t.Telemetry.record("edit", argsJSON, start, fmt.Errorf("%w: disk=%s expected=%s | hint: re-read the document and retry with its current hash", tx.ErrConflict, safeShort(t.Docs.DiskHash()), safeShort(req.ExpectedHash)))
 			}
 			diff, err := t.Docs.PreviewEdit(req.ExpectedHash, ops)
 			if err != nil {
-				return "", t.Telemetry.record("edit", argsJSON, start, codedErr("EDIT_FAILED", err.Error(), "check anchor/target_block_id values, then re-read the document"))
+				if strings.Contains(err.Error(), tx.ErrModeLabShield.Error()) {
+					return "", t.Telemetry.record("edit", argsJSON, start, err)
+				}
+				return "", t.Telemetry.record("edit", argsJSON, start, codedErr("EDIT_FAILED", err.Error(), "check command_id/args or anchor/target_block_id values, then re-read the document"))
 			}
+			opsJSON, _ := json.Marshal(ops)
 			return "", tool.StatefulInterrupt(ctx,
 				&EditPromptInfo{URI: req.URI, ExpectedHash: req.ExpectedHash, DiffPreview: diff},
-				&EditInterruptState{URI: req.URI, ExpectedHash: req.ExpectedHash, IdempotencyKey: req.IdempotencyKey, Ops: ops},
+				&EditInterruptState{URI: req.URI, ExpectedHash: req.ExpectedHash, IdempotencyKey: req.IdempotencyKey, OpsJSON: opsJSON},
 			)
 		}
 		if t.Doc == nil || t.Gate == nil {
 			return "", t.Telemetry.record("edit", argsJSON, start, codedErr("EDIT_UNAVAILABLE", "no active document/gate", "open a session with a document before editing"))
 		}
-		if t.Gate.ModeLab {
+		if t.Gate.ModeLab && t.Gate.ApplyFn == nil {
 			return "", t.Telemetry.record("edit", argsJSON, start, tx.ErrModeLabShield)
 		}
 		if t.Doc.Dirty {
@@ -709,28 +759,44 @@ func (t *EditTool) InvokableRun(ctx context.Context, argsJSON string, _ ...tool.
 		if _, err := t.Doc.RefreshContext(); err != nil {
 			return "", t.Telemetry.record("edit", argsJSON, start, err)
 		}
-		if t.Doc.DiskHash != req.ExpectedHash {
+		if tx.NormalizeHash(t.Doc.DiskHash) != tx.NormalizeHash(req.ExpectedHash) {
 			return "", t.Telemetry.record("edit", argsJSON, start, fmt.Errorf("%w: disk=%s expected=%s | hint: re-read the document and retry with its current hash", tx.ErrConflict, safeShort(t.Doc.DiskHash), safeShort(req.ExpectedHash)))
 		}
-		nextSrc, err := tx.ApplyHybridEdit(t.Doc.Buffer, ops)
+		var nextSrc string
+		var err error
+		if t.Gate.ApplyFn != nil {
+			nextSrc, err = t.Gate.ApplyFn(t.Doc.Buffer, ops, t.Gate.ModeLab)
+		} else {
+			nextSrc, err = tx.ApplyHybridEdit(t.Doc.Buffer, ops)
+		}
 		if err != nil {
-			return "", t.Telemetry.record("edit", argsJSON, start, codedErr("EDIT_FAILED", err.Error(), "check anchor/target_block_id values, then re-read the document"))
+			if strings.Contains(err.Error(), tx.ErrModeLabShield.Error()) {
+				return "", t.Telemetry.record("edit", argsJSON, start, err)
+			}
+			return "", t.Telemetry.record("edit", argsJSON, start, codedErr("EDIT_FAILED", err.Error(), "check command_id/args or anchor/target_block_id values, then re-read the document"))
 		}
 		diff := tx.UnifiedDiff(t.Doc.Buffer, nextSrc, t.Doc.Path)
+		opsJSON, _ := json.Marshal(ops)
 		return "", tool.StatefulInterrupt(ctx,
 			&EditPromptInfo{URI: req.URI, ExpectedHash: req.ExpectedHash, DiffPreview: diff},
-			&EditInterruptState{URI: req.URI, ExpectedHash: req.ExpectedHash, IdempotencyKey: req.IdempotencyKey, Ops: ops},
+			&EditInterruptState{URI: req.URI, ExpectedHash: req.ExpectedHash, IdempotencyKey: req.IdempotencyKey, OpsJSON: opsJSON},
 		)
 	}
 	if !hasState {
 		return "", fmt.Errorf("missing edit interrupt state")
+	}
+	ops := st.Ops
+	if len(ops) == 0 && len(st.OpsJSON) > 0 {
+		if err := json.Unmarshal(st.OpsJSON, &ops); err != nil {
+			return "", fmt.Errorf("decode edit interrupt ops: %w", err)
+		}
 	}
 	isResume, hasData, ans := tool.GetResumeContext[*ApprovalDecision](ctx)
 	if !isResume || !hasData || !ans.Approved {
 		return "edit_declined_by_user", t.Telemetry.record("edit", argsJSON, start, nil)
 	}
 	if t.Docs != nil {
-		res, err := t.Docs.CommitEdit(st.ExpectedHash, st.IdempotencyKey, st.Ops)
+		res, err := t.Docs.CommitEdit(st.ExpectedHash, st.IdempotencyKey, ops)
 		if err != nil {
 			return "", t.Telemetry.record("edit", argsJSON, start, err)
 		}
@@ -739,7 +805,7 @@ func (t *EditTool) InvokableRun(ctx context.Context, argsJSON string, _ ...tool.
 	}
 	prevApprove := t.Gate.ApproveFn
 	t.Gate.ApproveFn = func(string) bool { return true }
-	res, err := t.Gate.ExecuteEdit(t.Doc, st.ExpectedHash, st.IdempotencyKey, st.Ops)
+	res, err := t.Gate.ExecuteEdit(t.Doc, st.ExpectedHash, st.IdempotencyKey, ops)
 	t.Gate.ApproveFn = prevApprove
 	if err != nil {
 		return "", t.Telemetry.record("edit", argsJSON, start, err)

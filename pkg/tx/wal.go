@@ -49,6 +49,7 @@ type HarnessGate struct {
 	WALPath               string
 	ModeLab               bool
 	ApproveFn             func(diffPreview string) bool
+	ApplyFn               func(src string, ops []EditOp, modeLab bool) (string, error)
 	InjectCrashAfterWrite bool
 	DiskWrites            int
 	mu                    sync.Mutex
@@ -151,7 +152,7 @@ func (g *HarnessGate) Recover() (int, error) {
 func (g *HarnessGate) ExecuteEdit(doc *LiveDocument, expectedHash, idempotencyKey string, ops []EditOp) (CommitResult, error) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	if g.ModeLab {
+	if g.ModeLab && g.ApplyFn == nil {
 		return CommitResult{}, ErrModeLabShield
 	}
 	if prior, ok, err := g.isCommitted(idempotencyKey); err != nil {
@@ -167,10 +168,15 @@ func (g *HarnessGate) ExecuteEdit(doc *LiveDocument, expectedHash, idempotencyKe
 		return CommitResult{}, err
 	}
 	currentHash := SHA256Hex(current)
-	if currentHash != expectedHash {
+	if NormalizeHash(currentHash) != NormalizeHash(expectedHash) {
 		return CommitResult{}, fmt.Errorf("%w: disk=%s expected=%s", ErrConflict, currentHash[:8], prefixHash(expectedHash))
 	}
-	next, err := ApplyHybridEdit(string(current), ops)
+	var next string
+	if g.ApplyFn != nil {
+		next, err = g.ApplyFn(string(current), ops, g.ModeLab)
+	} else {
+		next, err = ApplyHybridEdit(string(current), ops)
+	}
 	if err != nil {
 		return CommitResult{}, err
 	}

@@ -64,9 +64,17 @@ type SceneStoreHost interface {
 	RestoreScenes(raw []byte) error
 }
 
+// WorkspaceHost provides read-only access to built-in laboratory workspace
+// subsystems (calendar, pantry/reagents, vivarium, active timers, vault index)
+// and in-process astercmd command discovery (cmd://).
+type WorkspaceHost interface {
+	ReadWorkspace(uri string, query string, offset, limit int) (string, error)
+}
+
 // Host bundles the capability interfaces injected into the core.
 type Host struct {
-	Docs    DocumentHost
-	Compute ComputeHost
-	Viz     VizHost
+	Docs      DocumentHost
+	Compute   ComputeHost
+	Viz       VizHost
+	Workspace WorkspaceHost
 }

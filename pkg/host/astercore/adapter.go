@@ -8,9 +8,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 
+	"github.com/LLLin000/AsterCore/astercmd"
 	"github.com/LLLin000/AsterCore/asterdoc"
 	"github.com/LLLin000/AsterCore/asterviz"
 	corescimath "github.com/LLLin000/AsterCore/scimath"
@@ -34,6 +36,7 @@ var (
 	_ host.ComputeHost    = (*coreHost)(nil)
 	_ host.VizHost        = (*coreHost)(nil)
 	_ host.SceneStoreHost = (*coreHost)(nil)
+	_ host.WorkspaceHost  = (*coreHost)(nil)
 )
 
 // sceneJSON renders SnapshotJSON enriched with spec exprs/transfers so the
@@ -159,13 +162,16 @@ func (h *coreHost) RestoreScenes(raw []byte) error {
 // NewHost returns a host.Host backed by the authoritative astercore scientific
 // kernel (asterdoc, scimath, asterviz) and doc/gate for transactional edits.
 func NewHost(doc *tx.LiveDocument, gate *tx.HarnessGate) *host.Host {
+	if gate != nil && gate.ApplyFn == nil {
+		gate.ApplyFn = ApplyOps
+	}
 	h := &coreHost{
 		doc:      doc,
 		gate:     gate,
 		fallback: standalone.NewHost(doc, gate),
 		scenes:   make(map[string]*asterviz.InteractiveScene),
 	}
-	return &host.Host{Docs: h, Compute: h, Viz: h}
+	return &host.Host{Docs: h, Compute: h, Viz: h, Workspace: h}
 }
 
 // --- DocumentHost ---
@@ -263,15 +269,84 @@ func (h *coreHost) PreviewEdit(expectedHash string, ops []tx.EditOp) (string, er
 	}
 	src := h.currentSource()
 	if expectedHash != "" {
-		if cur := tx.SHA256Hex([]byte(src)); cur != expectedHash {
+		if cur := tx.SHA256Hex([]byte(src)); tx.NormalizeHash(cur) != tx.NormalizeHash(expectedHash) {
 			return "", fmt.Errorf("%w: disk=%s expected=%s", tx.ErrConflict, shortHash(cur), shortHash(expectedHash))
 		}
 	}
-	next, err := tx.ApplyHybridEdit(src, ops)
+	next, err := ApplyOps(src, ops, h.ModeLab())
 	if err != nil {
 		return "", err
 	}
 	return tx.UnifiedDiff(src, next, h.doc.Path), nil
+}
+
+// ApplyOps executes mixed semantic astercmd operations and surgical hybrid text
+// operations in order. Contiguous astercmd operations are batched together so
+// intra-batch client_ref references (e.g. group.create -> plate.assign_wells)
+// resolve natively in-process without any CLI subprocess.
+func ApplyOps(src string, ops []tx.EditOp, modeLab bool) (string, error) {
+	if modeLab && len(ops) == 0 {
+		return "", tx.ErrModeLabShield
+	}
+	working := src
+	mode := astercmd.ModeEdit
+	if modeLab {
+		mode = astercmd.ModeLab
+	}
+	for i := 0; i < len(ops); {
+		if ops[i].CommandID != "" {
+			j := i
+			batchOps := make([]astercmd.Operation, 0, 4)
+			for j < len(ops) && ops[j].CommandID != "" {
+				batchOps = append(batchOps, astercmd.Operation{
+					CommandID: ops[j].CommandID,
+					Args:      ops[j].Args,
+					ClientRef: ops[j].ClientRef,
+				})
+				j++
+			}
+			res := astercmd.ExecuteBatch(working, astercmd.BatchRequest{
+				Mode:       mode,
+				Operations: batchOps,
+			})
+			if !res.OK {
+				if res.Error != nil {
+					if res.Error.Code == "MODE_BLOCKED" {
+						return "", fmt.Errorf("%w: %s", tx.ErrModeLabShield, res.Error.Message)
+					}
+					return "", fmt.Errorf("astercmd [%s] %s: %s", res.Error.Code, res.Error.CommandID, res.Error.Message)
+				}
+				return "", fmt.Errorf("astercmd batch failed")
+			}
+			working = res.NextSource
+			i = j
+			continue
+		}
+		if modeLab {
+			return "", tx.ErrModeLabShield
+		}
+		var err error
+		working, err = tx.ApplyHybridEdit(working, []tx.EditOp{ops[i]})
+		if err != nil {
+			return "", err
+		}
+		i++
+	}
+	return working, nil
+}
+
+func (h *coreHost) vaultRoot() string {
+	if h.gate != nil && h.gate.WALPath != "" {
+		// WALPath is <vaultRoot>/.asterlab/tx/wal.jsonl
+		dir := filepath.Dir(filepath.Dir(filepath.Dir(h.gate.WALPath)))
+		if dir != "" && dir != "." {
+			return dir
+		}
+	}
+	if h.doc != nil && h.doc.Path != "" {
+		return filepath.Dir(h.doc.Path)
+	}
+	return ""
 }
 
 func (h *coreHost) CommitEdit(expectedHash, idempotencyKey string, ops []tx.EditOp) (tx.CommitResult, error) {

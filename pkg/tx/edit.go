@@ -13,18 +13,30 @@ func HashlineTag(lineNo int, text string) string {
 	return fmt.Sprintf("%d:%s", lineNo, hex.EncodeToString(sum[:2]))
 }
 
+// NormalizeHash strips an optional "sha256:" prefix so bare SHA-256 hex and
+// astercmd.DocumentHash values compare identically.
+func NormalizeHash(h string) string {
+	h = strings.TrimSpace(h)
+	return strings.TrimPrefix(h, "sha256:")
+}
+
 type EditOp struct {
-	Anchor        string
-	Replacement   string
-	TargetBlockID string
-	Field         string
-	Value         string
+	Anchor        string         `json:"anchor,omitempty"`
+	Replacement   string         `json:"replacement,omitempty"`
+	TargetBlockID string         `json:"target_block_id,omitempty"`
+	Field         string         `json:"field,omitempty"`
+	Value         string         `json:"value,omitempty"`
+	CommandID     string         `json:"command_id,omitempty"`
+	Args          map[string]any `json:"args,omitempty"`
+	ClientRef     string         `json:"client_ref,omitempty"`
 }
 
 func ApplyHybridEdit(src string, ops []EditOp) (string, error) {
 	lines := strings.Split(src, "\n")
 	for _, op := range ops {
 		switch {
+		case op.CommandID != "":
+			return "", fmt.Errorf("semantic command_id %q requires an astercore-backed host", op.CommandID)
 		case op.Anchor != "":
 			parts := strings.SplitN(op.Anchor, ":", 2)
 			if len(parts) != 2 {
@@ -49,7 +61,7 @@ func ApplyHybridEdit(src string, ops []EditOp) (string, error) {
 				return "", err
 			}
 		default:
-			return "", fmt.Errorf("edit op must specify Anchor or TargetBlockID")
+			return "", fmt.Errorf("edit op must specify Anchor, TargetBlockID, or CommandID")
 		}
 	}
 	out := strings.Join(lines, "\n")

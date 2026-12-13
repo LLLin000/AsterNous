@@ -95,7 +95,7 @@ func NewScientificHarness(ctx context.Context, cfg HarnessConfig) (*ScientificHa
 	tt := &toolTelemetry{Bus: bus, Doom: doom, Budget: budget, Trace: trace}
 	viz := &VizTool{Viz: effectiveHost.Viz, Telemetry: tt}
 	tools := []tool.BaseTool{
-		&ReadTool{Router: cfg.Router, Doc: cfg.Doc, Docs: effectiveHost.Docs, Skills: reg, MCP: mcpReg, SpillMaxByte: 16384, Telemetry: tt},
+		&ReadTool{Router: cfg.Router, Doc: cfg.Doc, Docs: effectiveHost.Docs, Workspace: effectiveHost.Workspace, Skills: reg, MCP: mcpReg, SpillMaxByte: 16384, Telemetry: tt},
 		&CalcTool{Compute: effectiveHost.Compute, Telemetry: tt},
 		viz,
 		&EditTool{Doc: cfg.Doc, Docs: effectiveHost.Docs, Gate: cfg.Gate, Telemetry: tt},

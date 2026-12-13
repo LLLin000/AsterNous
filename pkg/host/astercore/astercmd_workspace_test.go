@@ -108,6 +108,9 @@ func TestCmdDiscoveryAndInProcessBatchCommit(t *testing.T) {
 	if res1.Deduplicated || res1.WritesCount != 1 {
 		t.Fatalf("unexpected commit result: %+v", res1)
 	}
+	if res1.CreatedIDs["grp1"] == "" || res1.CreatedIDs["plt1"] == "" || len(res1.AffectedIDs) == 0 || len(res1.DiffSummary) == 0 {
+		t.Fatalf("expected structured astercmd metadata in CommitResult, got %+v", res1)
+	}
 
 	// Idempotent replay
 	res2, err := h.Docs.CommitEdit(doc.DiskHash, "batch-1", ops)

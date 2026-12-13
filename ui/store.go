@@ -124,7 +124,8 @@ type ChatStore struct {
 	// OnPatchScene fires when a scene-card stepper patches an input locally;
 	// LiveController wires it to Session.PatchScene (persist + broadcast)
 	// and returns the updated authoritative snapshot JSON (or error).
-	OnPatchScene func(sceneID, inputID string, value float64) (string, error)
+	OnPatchScene      func(sceneID, inputID string, value float64) (string, error)
+	OnPatchSceneState func(sceneID, stateID string, value any) (string, error)
 }
 
 // NewChatStore creates a reactive ChatStore ready for headless tests or MyGo rendering.
@@ -269,7 +270,16 @@ func (s *ChatStore) ApplyEvent(ev control.HarnessEvent) {
 		s.applySceneUpdatedLocked(ev)
 		return
 	}
-	tm := s.ensureAssistantTurnLocked(ev.TurnID)
+	turnID := ev.TurnID
+	if ev.Kind == control.EventToolResult && ev.SourceURI != "" && turnID == "" {
+		for i := len(s.turnOrd) - 1; i >= 0; i-- {
+			if candidate := s.turns[s.turnOrd[i]]; candidate != nil && !candidate.Mine {
+				turnID = candidate.ID
+				break
+			}
+		}
+	}
+	tm := s.ensureAssistantTurnLocked(turnID)
 	switch ev.Kind {
 	case control.EventTextDelta:
 		tm.Text.Set(tm.Text.Peek() + ev.Text)
@@ -314,6 +324,26 @@ func (s *ChatStore) ApplyEvent(ev control.HarnessEvent) {
 		u := s.Usage.Peek()
 		u.ToolSteps++
 		s.Usage.Set(u)
+		if ev.SourceURI != "" && !ev.IsError {
+			label := ev.SourceLabel
+			if label == "" {
+				label = ev.SourceURI
+			}
+			citations := tm.Citations.Peek()
+			found := false
+			for _, citation := range citations {
+				if citation.ID == ev.SourceID || citation.URI == ev.SourceURI {
+					found = true
+					break
+				}
+			}
+			if !found {
+				citations = append(append([]agent.CitationItem(nil), citations...), agent.CitationItem{
+					ID: ev.SourceID, Label: label, URI: ev.SourceURI,
+				})
+				tm.Citations.Set(citations)
+			}
+		}
 	case control.EventApprovalRequired:
 		tm.Approval.Set(&agent.ApprovalSpec{
 			InterruptID: ev.InterruptID,
@@ -531,6 +561,7 @@ func (s *ChatStore) applySceneUpdatedLocked(ev control.HarnessEvent) {
 	}
 	cardState := NewSceneCardState(sc)
 	cardState.OnPatch = s.OnPatchScene
+	cardState.OnPatchState = s.OnPatchSceneState
 	s.sceneCards[ev.SceneID] = cardState
 	tm.UpsertPart(agent.TurnPart{
 		ID:   "scene:" + ev.SceneID,
@@ -565,6 +596,7 @@ func (s *ChatStore) AttachInteractiveScene(turnID string, sc *asterviz.Interacti
 	}
 	cardState := NewSceneCardState(sc)
 	cardState.OnPatch = s.OnPatchScene
+	cardState.OnPatchState = s.OnPatchSceneState
 	s.sceneCards[sc.SceneID] = cardState
 	s.mu.Unlock()
 	if tm == nil {

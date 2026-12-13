@@ -43,6 +43,17 @@ type CommitResult struct {
 	Deduplicated bool
 	NewHash      string
 	WritesCount  int
+	CreatedIDs   map[string]string `json:"created_ids,omitempty"`
+	AffectedIDs  []string          `json:"affected_ids,omitempty"`
+	DiffSummary  []string          `json:"diff_summary,omitempty"`
+}
+
+// ApplyResult carries the next document text plus structured astercmd metadata.
+type ApplyResult struct {
+	NextSource  string
+	CreatedIDs  map[string]string
+	AffectedIDs []string
+	DiffSummary []string
 }
 
 type HarnessGate struct {
@@ -50,6 +61,7 @@ type HarnessGate struct {
 	ModeLab               bool
 	ApproveFn             func(diffPreview string) bool
 	ApplyFn               func(src string, ops []EditOp, modeLab bool) (string, error)
+	ApplyMetaFn           func(src string, ops []EditOp, modeLab bool) (ApplyResult, error)
 	InjectCrashAfterWrite bool
 	DiskWrites            int
 	mu                    sync.Mutex
@@ -171,15 +183,22 @@ func (g *HarnessGate) ExecuteEdit(doc *LiveDocument, expectedHash, idempotencyKe
 	if NormalizeHash(currentHash) != NormalizeHash(expectedHash) {
 		return CommitResult{}, fmt.Errorf("%w: disk=%s expected=%s", ErrConflict, currentHash[:8], prefixHash(expectedHash))
 	}
-	var next string
-	if g.ApplyFn != nil {
+	var applyRes ApplyResult
+	if g.ApplyMetaFn != nil {
+		applyRes, err = g.ApplyMetaFn(string(current), ops, g.ModeLab)
+	} else if g.ApplyFn != nil {
+		var next string
 		next, err = g.ApplyFn(string(current), ops, g.ModeLab)
+		applyRes.NextSource = next
 	} else {
+		var next string
 		next, err = ApplyHybridEdit(string(current), ops)
+		applyRes.NextSource = next
 	}
 	if err != nil {
 		return CommitResult{}, err
 	}
+	next := applyRes.NextSource
 	preview := UnifiedDiff(string(current), next, doc.Path)
 	if g.ApproveFn != nil && !g.ApproveFn(preview) {
 		return CommitResult{}, ErrDeclined
@@ -201,7 +220,13 @@ func (g *HarnessGate) ExecuteEdit(doc *LiveDocument, expectedHash, idempotencyKe
 		return CommitResult{}, err
 	}
 	doc.DiskHash, doc.Buffer, doc.LastCommittedHash = rec.NextHash, next, rec.NextHash
-	return CommitResult{NewHash: rec.NextHash, WritesCount: 1}, nil
+	return CommitResult{
+		NewHash:     rec.NextHash,
+		WritesCount: 1,
+		CreatedIDs:  applyRes.CreatedIDs,
+		AffectedIDs: applyRes.AffectedIDs,
+		DiffSummary: applyRes.DiffSummary,
+	}, nil
 }
 
 func prefixHash(hash string) string {

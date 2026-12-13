@@ -27,16 +27,18 @@ const (
 // HarnessEvent is the single strong-typed event stream consumed by UI (§3.1).
 // Fields not relevant to a Kind stay at their zero value.
 type HarnessEvent struct {
-	Kind        EventKind
-	TurnID      string
-	Text        string // TextDelta / ThinkingDelta payload
-	ToolName    string // ToolStarted / ToolResult
-	SourceID    string // ToolResult provenance (e.g. source://ref-xxx)
-	IsError     bool   // ToolResult failed
-	Spilled     bool   // ToolResult payload overflowed to disk
-	InterruptID string // ApprovalRequired: checkpoint/interrupt to resume
-	DiffPreview string // ApprovalRequired: pending diff preview
-	Error       string // EventError / actionable tool error text
+	Kind          EventKind
+	TurnID        string
+	Text          string // TextDelta / ThinkingDelta payload
+	ToolName      string // ToolStarted / ToolResult
+	SourceID      string // ToolResult provenance (e.g. source://ref-xxx)
+	SourceLabel   string // ToolResult human-readable provenance label
+	SourceURI     string // ToolResult canonical provenance URI
+	IsError       bool   // ToolResult failed
+	Spilled       bool   // ToolResult payload overflowed to disk
+	InterruptID   string // ApprovalRequired: checkpoint/interrupt to resume
+	DiffPreview   string // ApprovalRequired: pending diff preview
+	Error         string // EventError / actionable tool error text
 	Timestamp     string // RFC3339Nano; filled by Publish when empty
 	SessionID     string // Session identifier for explicit scene/turn attribution
 	SceneID       string // SceneUpdated: scene identifier

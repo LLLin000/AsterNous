@@ -115,17 +115,27 @@ func (tt *toolTelemetry) preCheck(toolName string) error {
 }
 
 func (tt *toolTelemetry) record(toolName, argsJSON string, start time.Time, err error) error {
+	return tt.recordSource(toolName, argsJSON, start, "", "", "", err)
+}
+
+func (tt *toolTelemetry) recordSource(toolName, argsJSON string, start time.Time, sourceID, sourceLabel, sourceURI string, err error) error {
 	durMs := time.Since(start).Milliseconds()
 	errCode := ""
 	if err != nil {
 		errCode = err.Error()
 	}
 	if tt != nil && tt.Bus != nil {
+		sessionID, turnID := tt.activeTurn()
 		tt.Bus.Publish(control.HarnessEvent{
-			Kind:     control.EventToolResult,
-			ToolName: toolName,
-			IsError:  err != nil,
-			Error:    errCode,
+			Kind:        control.EventToolResult,
+			SessionID:   sessionID,
+			TurnID:      turnID,
+			ToolName:    toolName,
+			SourceID:    sourceID,
+			SourceLabel: sourceLabel,
+			SourceURI:   sourceURI,
+			IsError:     err != nil,
+			Error:       errCode,
 		})
 	}
 	if tt != nil && tt.Trace != nil {
@@ -284,7 +294,7 @@ func (t *ReadTool) InvokableRun(ctx context.Context, argsJSON string, _ ...tool.
 		return "", t.Telemetry.record("read", argsJSON, start, err)
 	}
 	out, err := json.Marshal(rec)
-	return string(out), t.Telemetry.record("read", argsJSON, start, err)
+	return string(out), t.Telemetry.recordSource("read", argsJSON, start, rec.SourceID, rec.Title, rec.URI, err)
 }
 
 // --- 2. calc ---
@@ -299,7 +309,10 @@ func (t *CalcTool) Info(context.Context) (*schema.ToolInfo, error) {
 		Name: "calc",
 		Desc: "Deterministic Quantity-Aware scientific expression evaluator",
 		ParamsOneOf: schema.NewParamsOneOfByParams(map[string]*schema.ParameterInfo{
-			"expr":         {Type: schema.String, Required: true, Desc: "Scientific expression, e.g. \"4 * 3 * 100 uL\""},
+			"expr": {Type: schema.String, Desc: "Scientific expression, e.g. \"4 * 3 * 100 uL\""},
+			"steps": {Type: schema.Array, Desc: "Optional sequential calculations: [{id,expr,display_unit}]", ElemInfo: &schema.ParameterInfo{Type: schema.Object, SubParams: map[string]*schema.ParameterInfo{
+				"id": {Type: schema.String, Required: true}, "expr": {Type: schema.String, Required: true}, "display_unit": {Type: schema.String},
+			}}},
 			"display_unit": {Type: schema.String, Desc: "Optional unit to format the result in, e.g. mL"},
 			"vars": {
 				Type: schema.Object,
@@ -324,13 +337,69 @@ func (t *CalcTool) InvokableRun(_ context.Context, argsJSON string, _ ...tool.Op
 	var req struct {
 		Expr        string `json:"expr"`
 		DisplayUnit string `json:"display_unit"`
-		Vars        map[string]struct {
+		Steps       []struct {
+			ID          string `json:"id"`
+			Expr        string `json:"expr"`
+			DisplayUnit string `json:"display_unit"`
+		} `json:"steps"`
+		Vars map[string]struct {
 			Value float64 `json:"value"`
 			Unit  string  `json:"unit"`
 		} `json:"vars"`
 	}
 	if err := json.Unmarshal([]byte(argsJSON), &req); err != nil {
 		return "", t.Telemetry.record("calc", argsJSON, start, codedErr("INVALID_ARGS", "malformed JSON arguments: "+err.Error(), `resend calc args as {"expr":"..."}`))
+	}
+	if len(req.Steps) > 0 {
+		if err := validateCalcSteps(req.Steps); err != nil {
+			return "", t.Telemetry.record("calc", argsJSON, start, err)
+		}
+		vars := make(map[string]host.QuantityInput, len(req.Vars)+len(req.Steps))
+		for k, v := range req.Vars {
+			vars[k] = host.QuantityInput{Value: v.Value, Unit: v.Unit}
+		}
+		results := make([]map[string]any, 0, len(req.Steps))
+		var final map[string]any
+		for _, step := range req.Steps {
+			var formatted, dim string
+			var base float64
+			if t.Compute != nil {
+				res, err := t.Compute.Eval(step.Expr, vars, step.DisplayUnit)
+				if err != nil {
+					return "", t.Telemetry.record("calc", argsJSON, start, err)
+				}
+				formatted, base, dim = res.Formatted, res.Base, res.Dim
+			} else {
+				qvars := make(map[string]scimath.Quantity, len(vars))
+				for k, v := range vars {
+					q, err := scimath.NewQuantity(v.Value, v.Unit)
+					if err != nil {
+						return "", t.Telemetry.record("calc", argsJSON, start, fmt.Errorf("var %s: %w", k, err))
+					}
+					qvars[k] = q
+				}
+				q, err := scimath.Eval(step.Expr, qvars)
+				if err != nil {
+					return "", t.Telemetry.record("calc", argsJSON, start, err)
+				}
+				formatted, base, dim = fmt.Sprintf("%g (%s)", q.Base, q.Dim.String()), q.Base, q.Dim.String()
+				if step.DisplayUnit != "" {
+					formatted, err = q.Format(step.DisplayUnit)
+					if err != nil {
+						return "", t.Telemetry.record("calc", argsJSON, start, err)
+					}
+				}
+			}
+			unit, err := calcBaseUnit(dim)
+			if err != nil {
+				return "", t.Telemetry.record("calc", argsJSON, start, err)
+			}
+			vars[step.ID] = host.QuantityInput{Value: base, Unit: unit}
+			final = map[string]any{"id": step.ID, "formatted": formatted, "base": base, "dim": dim}
+			results = append(results, final)
+		}
+		b, _ := json.Marshal(map[string]any{"steps": results, "final": final})
+		return string(b), t.Telemetry.record("calc", argsJSON, start, nil)
 	}
 	if req.Expr == "" {
 		return "", t.Telemetry.record("calc", argsJSON, start, codedErr("INVALID_ARGS", "expr is required", `set expr, e.g. "4 * 100 uL"`))
@@ -371,6 +440,42 @@ func (t *CalcTool) InvokableRun(_ context.Context, argsJSON string, _ ...tool.Op
 	return string(b), t.Telemetry.record("calc", argsJSON, start, nil)
 }
 
+func validateCalcSteps(steps []struct {
+	ID          string `json:"id"`
+	Expr        string `json:"expr"`
+	DisplayUnit string `json:"display_unit"`
+}) error {
+	seen := make(map[string]bool, len(steps))
+	for _, step := range steps {
+		if step.ID == "" || step.Expr == "" || seen[step.ID] {
+			return codedErr("INVALID_ARGS", "each calc step requires a unique id and expr", "provide non-empty, unique step ids and expressions")
+		}
+		seen[step.ID] = true
+	}
+	return nil
+}
+
+func calcBaseUnit(dim string) (string, error) {
+	switch dim {
+	case "Dimensionless":
+		return "1", nil
+	case "Mass":
+		return "g", nil
+	case "Volume":
+		return "L", nil
+	case "Time":
+		return "s", nil
+	case "Amount":
+		return "mol", nil
+	case "MassConcentration":
+		return "g/L", nil
+	case "Molarity":
+		return "M", nil
+	default:
+		return "", fmt.Errorf("cannot chain calc result with unsupported dimension %q", dim)
+	}
+}
+
 // --- 3. viz ---
 
 type VizTool struct {
@@ -404,11 +509,18 @@ func (t *VizTool) Info(context.Context) (*schema.ToolInfo, error) {
 					"title":  {Type: schema.String, Desc: "Scene title"},
 					"size":   {Type: schema.String, Enum: []string{"inline", "small", "medium", "large"}, Desc: "Widget size class: inline | small | medium | large"},
 					"groups": {Type: schema.Array, Desc: "Group names", ElemInfo: &schema.ParameterInfo{Type: schema.String}},
-					"inputs": {Type: schema.Array, Desc: "Inputs: [{id,label,value:number,unit,min:number,max:number,step:number}]", ElemInfo: &schema.ParameterInfo{Type: schema.Object, SubParams: map[string]*schema.ParameterInfo{
+					"inputs": {Type: schema.Array, Desc: "Numeric inputs: [{id,label,value:number,unit,min:number,max:number,step:number}]", ElemInfo: &schema.ParameterInfo{Type: schema.Object, SubParams: map[string]*schema.ParameterInfo{
 						"id": {Type: schema.String}, "label": {Type: schema.String}, "value": {Type: schema.Number, Desc: "Initial numeric value"}, "unit": {Type: schema.String, Desc: "Unit e.g. uL, mL (empty for dimensionless counts)"}, "min": {Type: schema.Number}, "max": {Type: schema.Number}, "step": {Type: schema.Number},
 					}}},
-					"derived": {Type: schema.Array, Desc: "Derived values: [{id,label,expr,unit}] — field is `unit`, NOT display_unit", ElemInfo: &schema.ParameterInfo{Type: schema.Object, SubParams: map[string]*schema.ParameterInfo{
-						"id": {Type: schema.String}, "label": {Type: schema.String}, "expr": {Type: schema.String, Desc: "Quantity-aware expr over input/derived ids, e.g. replicates * well_vol * 1.2"}, "unit": {Type: schema.String, Desc: "Display unit, e.g. mL"},
+					"state": {Type: schema.Array, Desc: "Typed reactive state: [{id,label,type(number|quantity|bool|enum|selection|collection),value,unit,min,max,step,options,items,ephemeral}]", ElemInfo: &schema.ParameterInfo{Type: schema.Object, SubParams: map[string]*schema.ParameterInfo{
+						"id": {Type: schema.String}, "label": {Type: schema.String}, "type": {Type: schema.String, Enum: []string{"number", "quantity", "bool", "enum", "selection", "collection"}}, "unit": {Type: schema.String}, "min": {Type: schema.Number}, "max": {Type: schema.Number}, "step": {Type: schema.Number}, "ephemeral": {Type: schema.Boolean},
+					}}},
+					"derived": {Type: schema.Array, Desc: "Derived values: [{id,label,kind(''|'seq'),expr,prefix,count,unit}]", ElemInfo: &schema.ParameterInfo{Type: schema.Object, SubParams: map[string]*schema.ParameterInfo{
+						"id": {Type: schema.String}, "label": {Type: schema.String}, "kind": {Type: schema.String, Desc: "Optional 'seq' to generate S01..Snn list"}, "expr": {Type: schema.String, Desc: "Quantity-aware or ternary (cond ? a : b) expr"}, "prefix": {Type: schema.String}, "count": {Type: schema.String}, "unit": {Type: schema.String, Desc: "Display unit, e.g. mL"},
+					}}},
+					"root": {Type: schema.String, Desc: "Optional root component id for flat adjacency-list layout"},
+					"components": {Type: schema.Array, Desc: "Flat layout/control components: [{id,type(row|column|grid|wrap|repeat|number_input|segmented|checkbox|chip_select|readout|vessel|pipette|slide|plate_grid|badge),relation,role,columns,label,children,from,as,template,bindings,on_click}]", ElemInfo: &schema.ParameterInfo{Type: schema.Object, SubParams: map[string]*schema.ParameterInfo{
+						"id": {Type: schema.String}, "type": {Type: schema.String}, "relation": {Type: schema.String}, "role": {Type: schema.String}, "columns": {Type: schema.Integer}, "label": {Type: schema.String},
 					}}},
 					"constraints": {Type: schema.Array, Desc: "Constraints: [{id,label,expr,severity}] — dimensional comparisons (e.g. prep_vol <= 5 mL) must include units on both sides", ElemInfo: &schema.ParameterInfo{Type: schema.Object, SubParams: map[string]*schema.ParameterInfo{
 						"id": {Type: schema.String}, "label": {Type: schema.String}, "expr": {Type: schema.String, Desc: "Boolean expr; include units on both sides if dimensional, e.g. prep_vol <= 5 mL"}, "severity": {Type: schema.String, Desc: "warning|error"},
@@ -424,8 +536,9 @@ func (t *VizTool) Info(context.Context) (*schema.ToolInfo, error) {
 					}}},
 				},
 			},
-			"input_id": {Type: schema.String, Desc: "Input id to patch (patch action)"},
-			"value":    {Type: schema.Number, Desc: "New numeric value for input_id (patch action)"},
+			"input_id": {Type: schema.String, Desc: "Input or state id to patch (patch action)"},
+			"state_id": {Type: schema.String, Desc: "Alias for input_id when patching typed state"},
+			"value":    {Type: schema.String, Desc: "New value for input_id/state_id (JSON number, boolean, or string)"},
 		}),
 	}, nil
 }
@@ -480,7 +593,8 @@ func (t *VizTool) InvokableRun(_ context.Context, argsJSON string, _ ...tool.Opt
 		Component string             `json:"component"`
 		Spec      *scimath.SceneSpec `json:"spec"`
 		InputID   string             `json:"input_id"`
-		Value     float64            `json:"value"`
+		StateID   string             `json:"state_id"`
+		Value     any                `json:"value"`
 	}
 	if err := json.Unmarshal([]byte(argsJSON), &req); err != nil {
 		return "", t.Telemetry.record("viz", argsJSON, start, codedErr("INVALID_ARGS", "malformed JSON arguments: "+err.Error(), `resend viz args as {"action":"catalog"}`))
@@ -537,12 +651,14 @@ func (t *VizTool) InvokableRun(_ context.Context, argsJSON string, _ ...tool.Opt
 				return "", t.Telemetry.record("viz", argsJSON, start, codedErr("INVALID_ARGS", "compose requires spec", "call viz schema for the spec format"))
 			}
 			var probe struct {
-				Inputs  []any `json:"inputs"`
-				Derived []any `json:"derived"`
-				Nodes   []any `json:"nodes"`
+				Inputs     []any `json:"inputs"`
+				State      []any `json:"state"`
+				Derived    []any `json:"derived"`
+				Nodes      []any `json:"nodes"`
+				Components []any `json:"components"`
 			}
-			if json.Unmarshal(specJSON, &probe) == nil && len(probe.Inputs) == 0 && len(probe.Derived) == 0 && len(probe.Nodes) == 0 {
-				return "", t.Telemetry.record("viz", argsJSON, start, codedErr("INVALID_ARGS", fmt.Sprintf("compose spec must declare at least one of inputs, derived, or nodes (got args=%s)", argsJSON), "provide non-empty inputs/derived/nodes inside spec"))
+			if json.Unmarshal(specJSON, &probe) == nil && len(probe.Inputs) == 0 && len(probe.State) == 0 && len(probe.Derived) == 0 && len(probe.Nodes) == 0 && len(probe.Components) == 0 {
+				return "", t.Telemetry.record("viz", argsJSON, start, codedErr("INVALID_ARGS", fmt.Sprintf("compose spec must declare at least one of inputs, state, derived, nodes, or components (got args=%s)", argsJSON), "provide non-empty inputs/state/derived/nodes/components inside spec"))
 			}
 			out, err := t.Viz.Compose(req.SceneID, specJSON)
 			if err == nil {
@@ -550,10 +666,22 @@ func (t *VizTool) InvokableRun(_ context.Context, argsJSON string, _ ...tool.Opt
 			}
 			return out, t.Telemetry.record("viz", argsJSON, start, err)
 		case "patch":
-			if req.InputID == "" {
-				return "", t.Telemetry.record("viz", argsJSON, start, codedErr("INVALID_ARGS", "input_id is required for patch", "set input_id and value"))
+			targetID := req.InputID
+			if targetID == "" {
+				targetID = req.StateID
 			}
-			out, err := t.Viz.Patch(req.SceneID, req.InputID, req.Value)
+			if targetID == "" {
+				return "", t.Telemetry.record("viz", argsJSON, start, codedErr("INVALID_ARGS", "input_id or state_id is required for patch", "set input_id/state_id and value"))
+			}
+			var out string
+			var err error
+			if sv, ok := t.Viz.(host.StateVizHost); ok {
+				out, err = sv.PatchState(req.SceneID, targetID, req.Value)
+			} else if f, ok := req.Value.(float64); ok {
+				out, err = t.Viz.Patch(req.SceneID, targetID, f)
+			} else {
+				err = codedErr("INVALID_ARGS", "value must be numeric on this host", "provide numeric value or astercore host")
+			}
 			if err != nil && strings.Contains(err.Error(), "unknown scene_id") {
 				return "", t.Telemetry.record("viz", argsJSON, start, codedErr("UNKNOWN_SCENE", err.Error(), "compose the scene first with action compose"))
 			}
@@ -629,14 +757,22 @@ func (t *VizTool) InvokableRun(_ context.Context, argsJSON string, _ ...tool.Opt
 		t.publishScene(req.SceneID, string(b))
 		return string(b), t.Telemetry.record("viz", argsJSON, start, nil)
 	case "patch":
-		if req.InputID == "" {
+		targetID := req.InputID
+		if targetID == "" {
+			targetID = req.StateID
+		}
+		if targetID == "" {
 			return "", t.Telemetry.record("viz", argsJSON, start, codedErr("INVALID_ARGS", "input_id is required for patch", "set input_id and value"))
 		}
 		rs, ok := t.scenes[req.SceneID]
 		if !ok {
 			return "", t.Telemetry.record("viz", argsJSON, start, codedErr("UNKNOWN_SCENE", fmt.Sprintf("unknown scene_id %q", req.SceneID), "compose the scene first with action compose"))
 		}
-		if err := rs.Patch(req.InputID, req.Value); err != nil {
+		fval, ok := req.Value.(float64)
+		if !ok {
+			return "", t.Telemetry.record("viz", argsJSON, start, codedErr("INVALID_ARGS", "value must be numeric on standalone runtime scene", "pass numeric value"))
+		}
+		if err := rs.Patch(targetID, fval); err != nil {
 			return "", t.Telemetry.record("viz", argsJSON, start, err)
 		}
 		b, _ := json.Marshal(map[string]any{"scene_id": req.SceneID, "formatted": rs.LastEval.Formatted, "violations": rs.LastEval.Violations, "wells": len(rs.LastEval.Wells)})

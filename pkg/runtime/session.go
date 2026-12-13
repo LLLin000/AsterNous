@@ -201,10 +201,25 @@ func (s *Session) persistScenes() error {
 // PatchScene deterministically patches a live scene input (0 LLM calls),
 // persists scenes atomically, and broadcasts EventSceneUpdated.
 func (s *Session) PatchScene(sceneID, inputID string, value float64) (string, error) {
+	return s.PatchSceneState(sceneID, inputID, value)
+}
+
+// PatchSceneState deterministically patches any typed state (number, quantity,
+// bool, enum, selection, collection) with 0 LLM calls, persists scenes
+// atomically, and broadcasts EventSceneUpdated.
+func (s *Session) PatchSceneState(sceneID, stateID string, value any) (string, error) {
 	if s.Host == nil || s.Host.Viz == nil {
 		return "", codedErr("NO_VIZ_HOST", "no viz host configured", "configure Host.Viz")
 	}
-	out, err := s.Host.Viz.Patch(sceneID, inputID, value)
+	var out string
+	var err error
+	if sv, ok := s.Host.Viz.(host.StateVizHost); ok {
+		out, err = sv.PatchState(sceneID, stateID, value)
+	} else if f, ok := value.(float64); ok {
+		out, err = s.Host.Viz.Patch(sceneID, stateID, f)
+	} else {
+		return "", codedErr("NO_STATE_VIZ_HOST", "host does not support non-numeric state patching", "use astercore host")
+	}
 	if err != nil {
 		return "", err
 	}

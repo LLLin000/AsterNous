@@ -35,6 +35,7 @@ var (
 	_ host.DocumentHost   = (*coreHost)(nil)
 	_ host.ComputeHost    = (*coreHost)(nil)
 	_ host.VizHost        = (*coreHost)(nil)
+	_ host.StateVizHost   = (*coreHost)(nil)
 	_ host.SceneStoreHost = (*coreHost)(nil)
 	_ host.WorkspaceHost  = (*coreHost)(nil)
 )
@@ -82,8 +83,13 @@ func (h *coreHost) RestoreScenes(raw []byte) error {
 // NewHost returns a host.Host backed by the authoritative astercore scientific
 // kernel (asterdoc, scimath, asterviz) and doc/gate for transactional edits.
 func NewHost(doc *tx.LiveDocument, gate *tx.HarnessGate) *host.Host {
-	if gate != nil && gate.ApplyFn == nil {
-		gate.ApplyFn = ApplyOps
+	if gate != nil {
+		if gate.ApplyMetaFn == nil {
+			gate.ApplyMetaFn = ApplyOpsWithMeta
+		}
+		if gate.ApplyFn == nil {
+			gate.ApplyFn = ApplyOps
+		}
 	}
 	h := &coreHost{
 		doc:      doc,
@@ -201,13 +207,27 @@ func (h *coreHost) PreviewEdit(expectedHash string, ops []tx.EditOp) (string, er
 }
 
 // ApplyOps executes mixed semantic astercmd operations and surgical hybrid text
-// operations in order. Contiguous astercmd operations are batched together so
-// intra-batch client_ref references (e.g. group.create -> plate.assign_wells)
-// resolve natively in-process without any CLI subprocess.
+// operations in order.
 func ApplyOps(src string, ops []tx.EditOp, modeLab bool) (string, error) {
-	if modeLab && len(ops) == 0 {
-		return "", tx.ErrModeLabShield
+	res, err := ApplyOpsWithMeta(src, ops, modeLab)
+	if err != nil {
+		return "", err
 	}
+	return res.NextSource, nil
+}
+
+// ApplyOpsWithMeta executes mixed semantic astercmd operations and surgical
+// hybrid text operations in order, returning NextSource plus CreatedIDs,
+// AffectedIDs, and DiffSummary aggregated from astercmd.ExecuteBatch.
+func ApplyOpsWithMeta(src string, ops []tx.EditOp, modeLab bool) (tx.ApplyResult, error) {
+	if modeLab && len(ops) == 0 {
+		return tx.ApplyResult{}, tx.ErrModeLabShield
+	}
+	out := tx.ApplyResult{
+		NextSource: src,
+		CreatedIDs: map[string]string{},
+	}
+	affectedSeen := map[string]bool{}
 	working := src
 	mode := astercmd.ModeEdit
 	if modeLab {
@@ -232,27 +252,38 @@ func ApplyOps(src string, ops []tx.EditOp, modeLab bool) (string, error) {
 			if !res.OK {
 				if res.Error != nil {
 					if res.Error.Code == "MODE_BLOCKED" {
-						return "", fmt.Errorf("%w: %s", tx.ErrModeLabShield, res.Error.Message)
+						return tx.ApplyResult{}, fmt.Errorf("%w: %s", tx.ErrModeLabShield, res.Error.Message)
 					}
-					return "", fmt.Errorf("astercmd [%s] %s: %s", res.Error.Code, res.Error.CommandID, res.Error.Message)
+					return tx.ApplyResult{}, fmt.Errorf("astercmd [%s] %s: %s", res.Error.Code, res.Error.CommandID, res.Error.Message)
 				}
-				return "", fmt.Errorf("astercmd batch failed")
+				return tx.ApplyResult{}, fmt.Errorf("astercmd batch failed")
 			}
 			working = res.NextSource
+			for k, v := range res.CreatedIDs {
+				out.CreatedIDs[k] = v
+			}
+			for _, id := range res.AffectedIDs {
+				if id != "" && !affectedSeen[id] {
+					affectedSeen[id] = true
+					out.AffectedIDs = append(out.AffectedIDs, id)
+				}
+			}
+			out.DiffSummary = append(out.DiffSummary, res.DiffSummary...)
 			i = j
 			continue
 		}
 		if modeLab {
-			return "", tx.ErrModeLabShield
+			return tx.ApplyResult{}, tx.ErrModeLabShield
 		}
 		var err error
 		working, err = tx.ApplyHybridEdit(working, []tx.EditOp{ops[i]})
 		if err != nil {
-			return "", err
+			return tx.ApplyResult{}, err
 		}
 		i++
 	}
-	return working, nil
+	out.NextSource = working
+	return out, nil
 }
 
 func (h *coreHost) vaultRoot() string {
@@ -402,6 +433,22 @@ func (h *coreHost) Patch(sceneID, inputID string, value float64) (string, error)
 		return string(b), err
 	}
 	return h.fallback.Viz.Patch(sceneID, inputID, value)
+}
+
+func (h *coreHost) PatchState(sceneID, stateID string, value any) (string, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if sc := h.scenes[sceneID]; sc != nil {
+		if err := sc.PatchState(stateID, value); err != nil {
+			return "", err
+		}
+		b, err := sc.SnapshotJSON()
+		return string(b), err
+	}
+	if sv, ok := h.fallback.Viz.(host.StateVizHost); ok {
+		return sv.PatchState(sceneID, stateID, value)
+	}
+	return "", fmt.Errorf("unknown scene_id %q", sceneID)
 }
 
 func (h *coreHost) CompileToAsterML(sceneID string) (string, error) {

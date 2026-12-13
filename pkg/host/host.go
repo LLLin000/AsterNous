@@ -57,6 +57,12 @@ type VizHost interface {
 	CompileToAsterML(sceneID string) (string, error)
 }
 
+// StateVizHost is an optional VizHost extension for typed state patching
+// (number, quantity, bool, enum, selection, collection).
+type StateVizHost interface {
+	PatchState(sceneID, stateID string, value any) (string, error)
+}
+
 // SceneStoreHost is an optional VizHost extension: snapshot/restore live
 // scenes across process restarts (raw values are JSON snapshots).
 type SceneStoreHost interface {

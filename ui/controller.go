@@ -60,6 +60,9 @@ func NewLiveController(store *ChatStore, cfg ControllerConfig) *LiveController {
 	store.OnPatchScene = func(sceneID, inputID string, value float64) (string, error) {
 		return ctrl.PatchScene(sceneID, inputID, value)
 	}
+	store.OnPatchSceneState = func(sceneID, stateID string, value any) (string, error) {
+		return ctrl.PatchSceneState(sceneID, stateID, value)
+	}
 	store.OnTestConnection = func(st SettingsState) {
 		go func() {
 			_, _ = ctrl.TestConnection(ctrl.ctx, st)
@@ -285,11 +288,17 @@ func (c *LiveController) Wait() { c.wg.Wait() }
 // PatchScene deterministically patches a live scene input via the session
 // (0 LLM calls): persists .scenes.json and broadcasts EventSceneUpdated.
 func (c *LiveController) PatchScene(sceneID, inputID string, value float64) (string, error) {
+	return c.PatchSceneState(sceneID, inputID, value)
+}
+
+// PatchSceneState deterministically patches any typed state (number, bool,
+// enum, selection, collection) via the session with 0 LLM calls.
+func (c *LiveController) PatchSceneState(sceneID, stateID string, value any) (string, error) {
 	sess := c.session()
 	if sess == nil {
 		return "", errors.New("no live session: configure a model key first")
 	}
-	return sess.PatchScene(sceneID, inputID, value)
+	return sess.PatchSceneState(sceneID, stateID, value)
 }
 
 // SwitchSession points the controller at a different persisted session id,

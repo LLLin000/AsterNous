@@ -118,6 +118,27 @@ func NewScientificHarness(ctx context.Context, cfg HarnessConfig) (*ScientificHa
 		ToolsConfig: adk.ToolsConfig{
 			ToolsNodeConfig: compose.ToolsNodeConfig{
 				Tools: tools,
+				ToolCallMiddlewares: []compose.ToolMiddleware{
+					{
+						Invokable: func(next compose.InvokableToolEndpoint) compose.InvokableToolEndpoint {
+							return func(ctx context.Context, input *compose.ToolInput) (*compose.ToolOutput, error) {
+								out, err := next(ctx, input)
+								if err != nil {
+									if _, ok := compose.ExtractInterruptInfo(err); ok {
+										return out, err
+									}
+									if _, ok := compose.IsInterruptRerunError(err); ok {
+										return out, err
+									}
+									return &compose.ToolOutput{
+										Result: fmt.Sprintf("[TOOL_ERROR] %s", err.Error()),
+									}, nil
+								}
+								return out, nil
+							}
+						},
+					},
+				},
 			},
 		},
 	})
@@ -187,6 +208,27 @@ func RunResearchSubContext(ctx context.Context, m model.ToolCallingChatModel, ro
 		ToolsConfig: adk.ToolsConfig{
 			ToolsNodeConfig: compose.ToolsNodeConfig{
 				Tools: tools,
+				ToolCallMiddlewares: []compose.ToolMiddleware{
+					{
+						Invokable: func(next compose.InvokableToolEndpoint) compose.InvokableToolEndpoint {
+							return func(ctx context.Context, input *compose.ToolInput) (*compose.ToolOutput, error) {
+								out, err := next(ctx, input)
+								if err != nil {
+									if _, ok := compose.ExtractInterruptInfo(err); ok {
+										return out, err
+									}
+									if _, ok := compose.IsInterruptRerunError(err); ok {
+										return out, err
+									}
+									return &compose.ToolOutput{
+										Result: fmt.Sprintf("[TOOL_ERROR] %s", err.Error()),
+									}, nil
+								}
+								return out, nil
+							}
+						},
+					},
+				},
 			},
 		},
 	})

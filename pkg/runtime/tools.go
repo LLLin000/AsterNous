@@ -493,19 +493,21 @@ func validateCalcSteps(steps []struct {
 
 func calcBaseUnit(dim string) (string, error) {
 	switch dim {
-	case "Dimensionless":
+	case "Dimensionless", "dimensionless", "1", "":
 		return "1", nil
-	case "Mass":
+	case "Mass", "M^1":
 		return "g", nil
-	case "Volume":
+	case "Volume", "V^1", "L^3":
 		return "L", nil
-	case "Time":
+	case "Length", "L^1":
+		return "m", nil
+	case "Time", "T^1":
 		return "s", nil
-	case "Amount":
+	case "Amount", "N^1":
 		return "mol", nil
-	case "MassConcentration":
+	case "MassConcentration", "M^1 L^-3", "M^1 V^-1":
 		return "g/L", nil
-	case "Molarity":
+	case "Molarity", "N^1 L^-3", "N^1 V^-1":
 		return "M", nil
 	default:
 		return "", fmt.Errorf("cannot chain calc result with unsupported dimension %q", dim)

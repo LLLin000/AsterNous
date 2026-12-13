@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/LLLin000/AsterCore/asterviz"
 	"github.com/LLLin000/AsterNous/pkg/host"
 	"github.com/LLLin000/AsterNous/pkg/tx"
 )
@@ -49,6 +50,31 @@ title: IF 17 Samples
 		t.Fatalf("got %q, want 1.2 mL", res.Formatted)
 	}
 
+	eq, err := h.Compute.Eval("C1*V1", map[string]host.QuantityInput{
+		"C1": {Value: 10, Unit: "mg/mL"},
+		"V1": {Value: 2, Unit: "mL"},
+	}, "mg")
+	if err != nil || eq.Formatted != "20 mg" {
+		t.Fatalf("dimensional C1*V1 = %+v, %v", eq, err)
+	}
+	overage, err := h.Compute.Eval("total * 1.2", map[string]host.QuantityInput{
+		"total": {Value: 100, Unit: "uL"},
+	}, "uL")
+	if err != nil || overage.Formatted != "120 uL" {
+		t.Fatalf("overage = %+v, %v", overage, err)
+	}
+	for _, tc := range []struct {
+		expr string
+		vars map[string]host.QuantityInput
+	}{
+		{expr: "10 mL + 5 mg"},
+		{expr: "a + b", vars: map[string]host.QuantityInput{"a": {Value: 10, Unit: "mL"}, "b": {Value: 5, Unit: "mg"}}},
+	} {
+		if _, err := h.Compute.Eval(tc.expr, tc.vars, ""); err == nil {
+			t.Errorf("Eval(%q) unexpectedly accepted incompatible units", tc.expr)
+		}
+	}
+
 	sres, err := h.Compute.Eval(`\frac{C_2 \times V_2}{C_1}`, map[string]host.QuantityInput{
 		"C_1": {Value: 100},
 		"C_2": {Value: 2},
@@ -66,9 +92,20 @@ title: IF 17 Samples
 		t.Fatalf("Viz.Catalog failed: err=%v cat=%s", err, cat)
 	}
 
-	specJSON := json.RawMessage(`{"id":"d1","title":"Dilution","groups":["Ctrl"],"inputs":[{"id":"v","label":"Vol","value":100,"unit":"uL"}],"derived":[{"id":"tot","label":"Tot","expr":"2 * v","display_unit":"uL"}]}`)
+	specJSON := json.RawMessage(`{"id":"d1","title":"Dilution","groups":["Ctrl"],"nodes":[{"id":"n1","kind":"vessel","role":"primary","label":"Total","bind":"tot"}],"inputs":[{"id":"v","label":"Vol","value":100,"unit":"uL"}],"derived":[{"id":"tot","label":"Tot","expr":"2 * v","unit":"uL"}],"constraints":[{"id":"positive","label":"Positive","expr":"v > 0 uL"}]}`)
 	out, err := h.Viz.Compose("d1", specJSON)
-	if err != nil || !strings.Contains(out, "200") {
+	if err != nil || !strings.Contains(out, `"formatted": "200 uL"`) {
 		t.Fatalf("Viz.Compose failed: err=%v out=%s", err, out)
+	}
+	out, err = h.Viz.Patch("d1", "v", 150)
+	if err != nil || !strings.Contains(out, `"formatted": "300 uL"`) || !strings.Contains(out, `"value_label": "300 uL"`) {
+		t.Fatalf("Viz.Patch failed to update derived/node: err=%v out=%s", err, out)
+	}
+	compiled, err := h.Viz.CompileToAsterML("d1")
+	if err != nil || !strings.Contains(compiled, `expr: "2 * v"`) {
+		t.Fatalf("Viz.CompileToAsterML lost formula: err=%v out=%s", err, compiled)
+	}
+	if _, ok := interface{}(asterviz.InteractiveScene{}).(asterviz.InteractiveScene); !ok {
+		t.Fatal("unreachable")
 	}
 }

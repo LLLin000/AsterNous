@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"sync"
 
 	"github.com/LLLin000/AsterCore/asterdoc"
 	"github.com/LLLin000/AsterCore/asterviz"
@@ -24,6 +25,8 @@ type coreHost struct {
 	doc      *tx.LiveDocument
 	gate     *tx.HarnessGate
 	fallback *host.Host
+	mu       sync.RWMutex
+	scenes   map[string]*asterviz.InteractiveScene
 }
 
 var (
@@ -39,6 +42,7 @@ func NewHost(doc *tx.LiveDocument, gate *tx.HarnessGate) *host.Host {
 		doc:      doc,
 		gate:     gate,
 		fallback: standalone.NewHost(doc, gate),
+		scenes:   make(map[string]*asterviz.InteractiveScene),
 	}
 	return &host.Host{Docs: h, Compute: h, Viz: h}
 }
@@ -190,31 +194,38 @@ func shortHash(s string) string {
 // --- ComputeHost ---
 
 func (h *coreHost) Eval(expr string, vars map[string]host.QuantityInput, displayUnit string) (host.ComputeResult, error) {
-	if res, err := h.fallback.Compute.Eval(expr, vars, displayUnit); err == nil {
-		return res, nil
-	} else if len(vars) > 0 {
-		// Try astercore/scimath scalar evaluation (e.g. LaTeX formulas without inline units).
-		scalars := make(map[string]float64, len(vars))
-		for k, v := range vars {
-			scalars[k] = v.Value
+	qVars := make(map[string]corescimath.Quantity, len(vars))
+	scalars := make(map[string]float64, len(vars))
+	hasUnits := false
+	for name, v := range vars {
+		q, err := corescimath.NewQuantity(v.Value, v.Unit)
+		if err != nil {
+			return host.ComputeResult{}, err
 		}
-		if val, cerr := corescimath.Eval(expr, scalars); cerr == nil {
-			return host.ComputeResult{
-				Formatted: corescimath.FormatNumber(val),
-				Base:      val,
-				Dim:       "scalar",
-			}, nil
+		qVars[name] = q
+		scalars[name] = v.Value
+		hasUnits = hasUnits || v.Unit != ""
+	}
+	q, err := corescimath.EvalQuantity(expr, qVars)
+	if err == nil {
+		targetUnit := displayUnit
+		if targetUnit == "" {
+			targetUnit = q.DisplayUnit
 		}
-		return host.ComputeResult{}, err
-	} else if val, cerr := corescimath.Eval(expr, nil); cerr == nil {
-		return host.ComputeResult{
-			Formatted: corescimath.FormatNumber(val),
-			Base:      val,
-			Dim:       "scalar",
-		}, nil
-	} else {
+		formatted, err := corescimath.FormatQuantity(q, targetUnit)
+		if err != nil {
+			return host.ComputeResult{}, err
+		}
+		return host.ComputeResult{Formatted: formatted, Base: q.Base, Dim: q.Dim.String()}, nil
+	}
+	if hasUnits || displayUnit != "" || strings.Contains(strings.ToLower(err.Error()), "dimensional") || strings.Contains(strings.ToLower(err.Error()), "unit") {
 		return host.ComputeResult{}, err
 	}
+	val, scalarErr := corescimath.Eval(expr, scalars)
+	if scalarErr != nil {
+		return host.ComputeResult{}, err
+	}
+	return host.ComputeResult{Formatted: corescimath.FormatNumber(val), Base: val, Dim: "scalar"}, nil
 }
 
 // --- VizHost ---
@@ -253,31 +264,35 @@ func (h *coreHost) Schema(component string) (string, error) {
 }
 
 func (h *coreHost) Compose(sceneID string, specJSON json.RawMessage) (string, error) {
-	// If the caller supplied a full declarative asterviz.SceneSpec, validate it
-	// through the authoritative astercore/asterviz validator.
-	var probe struct {
-		Nodes []any `json:"nodes"`
+	sc, err := asterviz.ComposeInteractiveScene(sceneID, specJSON)
+	if err != nil {
+		return "", err
 	}
-	if json.Unmarshal(specJSON, &probe) == nil && len(probe.Nodes) > 0 {
-		spec, err := asterviz.ParseDeclarativeSceneStrict(specJSON)
-		if err != nil {
-			return "", err
-		}
-		b, _ := json.Marshal(map[string]any{
-			"engine":   "astercore/asterviz",
-			"scene_id": sceneID,
-			"title":    spec.Title,
-			"nodes":    len(spec.Nodes),
-		})
-		return string(b), nil
-	}
-	return h.fallback.Viz.Compose(sceneID, specJSON)
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.scenes[sceneID] = sc
+	snap, err := sc.SnapshotJSON()
+	return string(snap), err
 }
 
 func (h *coreHost) Patch(sceneID, inputID string, value float64) (string, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if sc := h.scenes[sceneID]; sc != nil {
+		if err := sc.PatchInput(inputID, value); err != nil {
+			return "", err
+		}
+		snap, err := sc.SnapshotJSON()
+		return string(snap), err
+	}
 	return h.fallback.Viz.Patch(sceneID, inputID, value)
 }
 
 func (h *coreHost) CompileToAsterML(sceneID string) (string, error) {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	if sc := h.scenes[sceneID]; sc != nil {
+		return sc.CompileToAsterML()
+	}
 	return h.fallback.Viz.CompileToAsterML(sceneID)
 }

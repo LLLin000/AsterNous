@@ -9,7 +9,7 @@ require (
 )
 
 require (
-	github.com/LLLin000/AsterCore v0.0.0-20261213053831-906f776c80c8 // indirect
+	github.com/LLLin000/AsterCore v0.0.0-20261213082139-56ad2956a589 // indirect
 	github.com/bahlo/generic-list-go v0.2.0 // indirect
 	github.com/buger/jsonparser v1.1.1 // indirect
 	github.com/bytedance/gopkg v0.1.3 // indirect

@@ -4,11 +4,70 @@ import (
 	"bytes"
 	"compress/zlib"
 	"context"
+	"encoding/base64"
+	"encoding/json"
 	"fmt"
 	"io"
+	"net/http"
 	"strconv"
 	"strings"
 )
+
+type PDFParseResult struct {
+	Markdown   string  `json:"markdown"`
+	Engine     string  `json:"engine"`
+	Pages      int     `json:"pages"`
+	Confidence float64 `json:"confidence"`
+}
+
+type PDFParser interface {
+	ParsePDF(ctx context.Context, raw []byte, filename string) (PDFParseResult, error)
+}
+
+type RemotePDFParser struct {
+	Endpoint    string
+	BearerToken string
+	Client      *http.Client
+	Engine      string
+}
+
+func (p *RemotePDFParser) ParsePDF(ctx context.Context, raw []byte, filename string) (PDFParseResult, error) {
+	body, err := json.Marshal(struct {
+		Filename      string `json:"filename"`
+		ContentBase64 string `json:"content_base64"`
+	}{Filename: filename, ContentBase64: base64.StdEncoding.EncodeToString(raw)})
+	if err != nil {
+		return PDFParseResult{}, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, p.Endpoint, bytes.NewReader(body))
+	if err != nil {
+		return PDFParseResult{}, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if p.BearerToken != "" {
+		req.Header.Set("Authorization", "Bearer "+p.BearerToken)
+	}
+	client := p.Client
+	if client == nil {
+		client = http.DefaultClient
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return PDFParseResult{}, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return PDFParseResult{}, fmt.Errorf("PDF parser: HTTP %d", resp.StatusCode)
+	}
+	var result PDFParseResult
+	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
+		return PDFParseResult{}, err
+	}
+	if result.Engine == "" {
+		result.Engine = p.Engine
+	}
+	return result, nil
+}
 
 // ExtractPDFText extracts text from BT..ET Tj/TJ operators in stream blocks,
 // decompressing /FlateDecode streams with zlib.
@@ -244,6 +303,15 @@ func parsePDFHex(s string) (string, int) {
 func (r *Router) finishPDF(ctx context.Context, rec *SourceRecord, raw []byte, uri string, o ReadOptions) (*SourceRecord, error) {
 	if rec.Metadata.Extra == nil {
 		rec.Metadata.Extra = map[string]any{}
+	}
+	if parser := r.Config.PDFParser; parser != nil {
+		if parsed, err := parser.ParsePDF(ctx, raw, uri); err == nil && strings.TrimSpace(parsed.Markdown) != "" {
+			rec.FullText = parsed.Markdown
+			rec.Metadata.Extra["pdf_extraction"] = parsed.Engine
+			rec.Metadata.Extra["pdf_pages"] = parsed.Pages
+			rec.Metadata.Extra["pdf_confidence"] = parsed.Confidence
+			return r.finish(rec, o)
+		}
 	}
 	text, readable, ratio := ExtractPDFText(raw)
 	rec.Metadata.Extra["garble_ratio"] = ratio

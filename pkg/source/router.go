@@ -128,6 +128,7 @@ type RouterConfig struct {
 	SpillThresholdBytes int // <=0 means DefaultSpillThreshold
 	HTTPClient          *http.Client
 	HTMLExtractor       HTMLExtractor
+	PDFParser           PDFParser
 	SearchProvider      SearchProvider
 	ExaAPIKey           string
 	ExaBaseURL          string

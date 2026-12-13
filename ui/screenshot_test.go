@@ -7,6 +7,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/LLLin000/AsterUI/agent"
+	"github.com/LLLin000/AsterUI/tokens"
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -27,11 +30,11 @@ func TestExportAsterNousScreenshots(t *testing.T) {
 		empty    bool
 		compact  bool
 	}{
-		{"asternous_v2_desktop_chat_light.png", 1180, 760, false, false, false, false},
-		{"asternous_v2_desktop_chat_dark.png", 1180, 760, true, false, false, false},
-		{"asternous_v2_welcome_light.png", 1180, 760, false, false, true, false},
-		{"asternous_v2_desktop_settings_light.png", 1180, 760, false, true, false, false},
-		{"asternous_v2_mobile_chat_402x874.png", 402, 874, false, false, false, true},
+		{"asternous_v3_desktop_chat_light.png", 1180, 760, false, false, false, false},
+		{"asternous_v3_desktop_chat_dark.png", 1180, 760, true, false, false, false},
+		{"asternous_v3_welcome_light.png", 1180, 760, false, false, true, false},
+		{"asternous_v3_desktop_settings_light.png", 1180, 760, false, true, false, false},
+		{"asternous_v3_mobile_chat_402x874.png", 402, 874, false, false, false, true},
 	}
 
 	for _, sh := range shots {
@@ -74,4 +77,66 @@ func TestExportAsterNousScreenshots(t *testing.T) {
 			t.Logf("%s: %dx%d (%d bytes)", sh.filename, b.Dx(), b.Dy(), info.Size())
 		})
 	}
+
+	t.Run("asternous_v3_emblem_showcase.png", func(t *testing.T) {
+		tt := ui.NewTesterWith(func() {
+			lightTok := tokens.LightTokens()
+			darkTok := tokens.DarkTokens()
+			renderRow := func(tok tokens.Tokens, bg s.Color, label string) {
+				ui.Row().Style(
+					s.Width(s.Fill),
+					s.Padding(16, 24),
+					s.Background(bg),
+					s.Align(s.Center),
+					s.Gap(24),
+				).Children(func() {
+					ui.Text(label).Style(
+						s.Width(56),
+						s.FontSize(12),
+						s.FontWeight(s.Semibold),
+						s.TextColor(tok.TextMuted),
+					)
+					for _, item := range []struct {
+						name  string
+						size  float32
+						state agent.OrbState
+					}{
+						{"Idle", 64, agent.OrbIdle},
+						{"Thinking", 64, agent.OrbThinking},
+						{"Approval", 64, agent.OrbApproval},
+						{"Open", 64, agent.OrbOpen},
+						{"Avatar 24", 24, agent.OrbIdle},
+					} {
+						item := item
+						ui.Column().Style(s.Align(s.Center), s.Gap(6), s.Width(84)).Children(func() {
+							agent.AsterOrb(tok, agent.OrbOptions{Size: item.size, State: item.state, Static: true})
+							ui.Text(item.name).Style(s.FontSize(11), s.TextColor(tok.TextMuted))
+						})
+					}
+				})
+			}
+			ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
+				renderRow(lightTok, lightTok.Canvas, "LIGHT")
+				renderRow(darkTok, darkTok.Canvas, "DARK")
+			})
+		}, 720, 260, ui.TesterOptions{})
+		tt.Advance(200 * time.Millisecond)
+
+		img := tt.Image()
+		if img == nil {
+			t.Fatal("nil rendered image for showcase")
+		}
+		dest := filepath.Join(outDir, "asternous_v3_emblem_showcase.png")
+		f, err := os.Create(dest)
+		if err != nil {
+			t.Fatalf("create %s: %v", dest, err)
+		}
+		if err := png.Encode(f, img); err != nil {
+			_ = f.Close()
+			t.Fatalf("encode %s: %v", dest, err)
+		}
+		if err := f.Close(); err != nil {
+			t.Fatalf("close %s: %v", dest, err)
+		}
+	})
 }

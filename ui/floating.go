@@ -46,7 +46,7 @@ func RenderFloatingAssistant(store *ChatStore, opts FloatingOptions) ui.Element 
 
 	return ui.Column().Style(
 		s.Position(s.Absolute),
-		s.Right(20),
+		s.Right(22),
 		s.Bottom(44),
 		s.Align(s.End),
 		s.Gap(float32(tok.Spacing12)),
@@ -57,7 +57,7 @@ func RenderFloatingAssistant(store *ChatStore, opts FloatingOptions) ui.Element 
 		})
 
 		agent.FloatingOrbButton(tok, agent.OrbOptions{
-			Size:   56,
+			Size:   60,
 			State:  orbState,
 			Static: opts.StaticOrb,
 		}, func() {

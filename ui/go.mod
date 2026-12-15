@@ -3,7 +3,7 @@ module github.com/LLLin000/AsterNous/ui
 go 1.27.3
 
 require (
-	github.com/LLLin000/AsterCore v0.0.0-20261213142515-e7b0a022491d
+	github.com/LLLin000/AsterCore v0.0.0-20261214154842-325b4f944093
 	github.com/LLLin000/AsterCore/vizui v0.7.1
 	github.com/LLLin000/AsterNous v0.0.0
 	github.com/LLLin000/AsterUI v0.0.0-20261213101500-1876b44685bb
@@ -46,4 +46,9 @@ require (
 	gopkg.in/yaml.v3 v3.0.1 // indirect
 )
 
-replace github.com/LLLin000/AsterNous => ..
+replace (
+	github.com/LLLin000/AsterCore => ../../AsterCore
+	github.com/LLLin000/AsterCore/vizui => ../../AsterCore/vizui
+	github.com/LLLin000/AsterNous => ..
+	github.com/LLLin000/AsterUI => ../../AsterUI
+)

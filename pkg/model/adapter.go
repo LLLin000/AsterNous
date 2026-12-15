@@ -39,6 +39,11 @@ type Config struct {
 	// PromptCacheKey, when non-empty, is sent as OpenAI prompt_cache_key
 	// for stable cache routing (e.g. per-session).
 	PromptCacheKey string
+	// StreamIncludeUsage sends stream_options={"include_usage":true} for OpenAI streaming.
+	StreamIncludeUsage bool
+	// ExtraBody merges additional top-level JSON fields (e.g. OpenRouter "provider": {"sort":"price"})
+	// into OpenAI-dialect requests without overriding core fields.
+	ExtraBody map[string]any
 }
 
 // APIError is returned on non-2xx HTTP responses.
@@ -204,6 +209,14 @@ func (a *Adapter) request(input []*schema.Message, opts []einomodel.Option, stre
 		}
 		if config.PromptCacheKey != "" {
 			p["prompt_cache_key"] = config.PromptCacheKey
+		}
+		if stream && config.StreamIncludeUsage {
+			p["stream_options"] = map[string]any{"include_usage": true}
+		}
+		for k, v := range config.ExtraBody {
+			if _, exists := p[k]; !exists {
+				p[k] = v
+			}
 		}
 		value, endpoint = p, strings.TrimRight(config.BaseURL, "/")+"/chat/completions"
 	case DialectAnthropic:
@@ -501,10 +514,13 @@ func (a *Adapter) decode(data []byte) (*schema.Message, error) {
 	switch a.config.Dialect {
 	case DialectOpenAI:
 		var r struct {
-			Choices []struct {
+			Model    string `json:"model"`
+			Provider string `json:"provider"`
+			Choices  []struct {
 				Message struct {
 					Content          string `json:"content"`
 					ReasoningContent string `json:"reasoning_content"`
+					Reasoning        string `json:"reasoning"`
 					ToolCalls        []struct {
 						ID, Type string
 						Function schema.FunctionCall `json:"function"`
@@ -513,9 +529,10 @@ func (a *Adapter) decode(data []byte) (*schema.Message, error) {
 				Finish string `json:"finish_reason"`
 			} `json:"choices"`
 			Usage struct {
-				Prompt     int `json:"prompt_tokens"`
-				Completion int `json:"completion_tokens"`
-				Total      int `json:"total_tokens"`
+				Prompt     int     `json:"prompt_tokens"`
+				Completion int     `json:"completion_tokens"`
+				Total      int     `json:"total_tokens"`
+				Cost       float64 `json:"cost"`
 				Details    struct {
 					Cached int `json:"cached_tokens"`
 				} `json:"prompt_tokens_details"`
@@ -531,11 +548,15 @@ func (a *Adapter) decode(data []byte) (*schema.Message, error) {
 		m.Role = schema.Assistant
 		m.Content = c.Message.Content
 		m.ReasoningContent = c.Message.ReasoningContent
+		if m.ReasoningContent == "" {
+			m.ReasoningContent = c.Message.Reasoning
+		}
 		for i, t := range c.Message.ToolCalls {
 			idx := i
 			m.ToolCalls = append(m.ToolCalls, schema.ToolCall{Index: &idx, ID: t.ID, Type: t.Type, Function: t.Function})
 		}
 		m.ResponseMeta = &schema.ResponseMeta{FinishReason: c.Finish, Usage: &schema.TokenUsage{PromptTokens: r.Usage.Prompt, CompletionTokens: r.Usage.Completion, TotalTokens: r.Usage.Total, PromptTokenDetails: schema.PromptTokenDetails{CachedTokens: r.Usage.Details.Cached}}}
+		setOpenAIExtra(&m, r.Usage.Cost, r.Provider, r.Model)
 	case DialectAnthropic:
 		var r struct {
 			Content []struct {
@@ -661,10 +682,13 @@ func (a *Adapter) streamEvent(raw []byte) ([]*schema.Message, error) {
 	switch a.config.Dialect {
 	case DialectOpenAI:
 		var r struct {
-			Choices []struct {
+			Model    string `json:"model"`
+			Provider string `json:"provider"`
+			Choices  []struct {
 				Delta struct {
 					Content          string `json:"content"`
 					ReasoningContent string `json:"reasoning_content"`
+					Reasoning        string `json:"reasoning"`
 					Tools            []struct {
 						Index    int    `json:"index"`
 						ID       string `json:"id"`
@@ -678,9 +702,10 @@ func (a *Adapter) streamEvent(raw []byte) ([]*schema.Message, error) {
 				Finish *string `json:"finish_reason"`
 			} `json:"choices"`
 			Usage *struct {
-				Prompt     int `json:"prompt_tokens"`
-				Completion int `json:"completion_tokens"`
-				Total      int `json:"total_tokens"`
+				Prompt     int     `json:"prompt_tokens"`
+				Completion int     `json:"completion_tokens"`
+				Total      int     `json:"total_tokens"`
+				Cost       float64 `json:"cost"`
 				Details    struct {
 					Cached int `json:"cached_tokens"`
 				} `json:"prompt_tokens_details"`
@@ -693,6 +718,9 @@ func (a *Adapter) streamEvent(raw []byte) ([]*schema.Message, error) {
 			c := r.Choices[0]
 			m.Content = c.Delta.Content
 			m.ReasoningContent = c.Delta.ReasoningContent
+			if m.ReasoningContent == "" {
+				m.ReasoningContent = c.Delta.Reasoning
+			}
 			for _, t := range c.Delta.Tools {
 				i := t.Index
 				m.ToolCalls = append(m.ToolCalls, schema.ToolCall{Index: &i, ID: t.ID, Type: t.Type, Function: schema.FunctionCall{Name: t.Function.Name, Arguments: t.Function.Arguments}})
@@ -706,6 +734,9 @@ func (a *Adapter) streamEvent(raw []byte) ([]*schema.Message, error) {
 				m.ResponseMeta = &schema.ResponseMeta{}
 			}
 			m.ResponseMeta.Usage = &schema.TokenUsage{PromptTokens: r.Usage.Prompt, CompletionTokens: r.Usage.Completion, TotalTokens: r.Usage.Total, PromptTokenDetails: schema.PromptTokenDetails{CachedTokens: r.Usage.Details.Cached}}
+			setOpenAIExtra(&m, r.Usage.Cost, r.Provider, r.Model)
+		} else if r.Provider != "" || r.Model != "" {
+			setOpenAIExtra(&m, 0, r.Provider, r.Model)
 		}
 	case DialectAnthropic:
 		var e struct {
@@ -805,8 +836,26 @@ func (a *Adapter) streamEvent(raw []byte) ([]*schema.Message, error) {
 			m.ResponseMeta.Usage = &schema.TokenUsage{PromptTokens: r.Usage.Prompt, CompletionTokens: r.Usage.Output, TotalTokens: r.Usage.Total}
 		}
 	}
-	if m.Content == "" && m.ReasoningContent == "" && len(m.ToolCalls) == 0 && m.ResponseMeta == nil {
+	if m.Content == "" && m.ReasoningContent == "" && len(m.ToolCalls) == 0 && m.ResponseMeta == nil && len(m.Extra) == 0 {
 		return nil, nil
 	}
 	return []*schema.Message{&m}, nil
+}
+
+func setOpenAIExtra(m *schema.Message, costUSD float64, provider, model string) {
+	if m == nil || (costUSD == 0 && provider == "" && model == "") {
+		return
+	}
+	if m.Extra == nil {
+		m.Extra = map[string]any{}
+	}
+	if costUSD > 0 {
+		m.Extra["cost_usd"] = costUSD
+	}
+	if provider != "" {
+		m.Extra["provider"] = provider
+	}
+	if model != "" {
+		m.Extra["resolved_model"] = model
+	}
 }

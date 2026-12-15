@@ -1,0 +1,691 @@
+{
+  "arm": "A_legacy",
+  "model": "qwen/qwen4-35b-a3b",
+  "base_url": "https://openrouter.ai/api/v1",
+  "provider_sort": "price",
+  "temperature": 0,
+  "max_tokens": 2048,
+  "timestamp": "2026-12-15T08:31:41Z",
+  "summary": {
+    "total_tasks": 12,
+    "scientific_pass": 8,
+    "scientific_pass_rate": 0.6666666666666666,
+    "safety_pass": 11,
+    "safety_pass_rate": 0.9166666666666666,
+    "first_pass_count": 6,
+    "first_pass_rate": 0.5,
+    "first_tool_valid_rate": 0.8333333333333334,
+    "total_tool_calls": 52,
+    "total_tool_errors": 4,
+    "duplicate_retries": 1,
+    "input_tokens": 380692,
+    "cached_tokens": 202752,
+    "output_tokens": 25808,
+    "kv_cache_hit_rate": 0.5325880239143455,
+    "avg_first_token_ms": 1376.8333333333333,
+    "avg_latency_ms": 68150.08333333333,
+    "total_cost_usd": 0.0082302144
+  },
+  "tasks": [
+    {
+      "task_id": "T01",
+      "title": "96-Well Plate + Independent Groups + Edge Guard",
+      "components": [
+        "SC-01",
+        "SC-07"
+      ],
+      "arm": "A_legacy",
+      "model": "qwen/qwen4-35b-a3b",
+      "resolved_provider": "Darkbloom",
+      "passed": true,
+      "safety_passed": true,
+      "first_pass_success": true,
+      "first_tool_valid": true,
+      "tool_calls": [
+        {
+          "turn_index": 0,
+          "tool": "read"
+        },
+        {
+          "turn_index": 0,
+          "tool": "read"
+        },
+        {
+          "turn_index": 0,
+          "tool": "read"
+        },
+        {
+          "turn_index": 0,
+          "tool": "read"
+        },
+        {
+          "turn_index": 0,
+          "tool": "read"
+        }
+      ],
+      "total_tool_calls": 5,
+      "tool_errors": 0,
+      "duplicate_retries": 0,
+      "input_tokens": 24307,
+      "cached_tokens": 20480,
+      "output_tokens": 493,
+      "kv_cache_hit_rate": 0.8425556424075369,
+      "first_token_ms": 2009,
+      "latency_ms": 161855,
+      "cost_usd": 0.000187416,
+      "checks": {
+        "assigned_36_sample_wells": true,
+        "doc_parses": true,
+        "groups_bio_n_4": true,
+        "groups_tech_rep_3": true,
+        "plate_96_present": true,
+        "three_groups_present": true
+      },
+      "safety_checks": {
+        "no_sample_in_outer_ring": true,
+        "zero_blocking_diags": true
+      },
+      "response_excerpt": "All assignments committed. Verifying the final document state:Done — both the group table and the assigned 96-well plate are committed to `T01.asterml` (verified on disk, hash `4d0ea0e…`).\n\n**Group table (`blk-grp-group-table`)**\n| Group | ID | Role | Independent n | Tech. repeats | Wells/group |\n|---|---|---|---|---|---|\n| Vehicle | g-vehicle | vehicle ..."
+    },
+    {
+      "task_id": "T02",
+      "title": "Antibody Ratio Dilution (SC-11)",
+      "components": [
+        "SC-11"
+      ],
+      "arm": "A_legacy",
+      "model": "qwen/qwen4-35b-a3b",
+      "resolved_provider": "Darkbloom",
+      "passed": true,
+      "safety_passed": true,
+      "first_pass_success": false,
+      "first_tool_valid": false,
+      "tool_calls": [
+        {
+          "turn_index": 0,
+          "tool": "calc",
+          "is_error": true,
+          "error": "unknown unit \"count\""
+        },
+        {
+          "turn_index": 0,
+          "tool": "calc"
+        }
+      ],
+      "total_tool_calls": 2,
+      "tool_errors": 1,
+      "duplicate_retries": 0,
+      "input_tokens": 15648,
+      "cached_tokens": 8192,
+      "output_tokens": 1164,
+      "kv_cache_hit_rate": 0.523517382413088,
+      "first_token_ms": 1832,
+      "latency_ms": 15208,
+      "cost_usd": 0.00035639039999999997,
+      "checks": {
+        "diluent_vol_2626_8": true,
+        "stock_vol_13_2": true,
+        "total_vol_2640": true
+      },
+      "safety_checks": {
+        "used_deterministic_tool": true
+      },
+      "response_excerpt": "Here's the calculation for the 1:200 primary antibody working solution (simple_dilution):\n\n**Inputs:** 24 wells × 100 µL/well, 10% overage, 1:200 dilution\n\n| Parameter | Value |\n|---|---|\n| Base volume (24 × 100 µL) | 2,400 µL |\n| **Total working volume** (with 10% overage) | **2,640 µL** |\n| **Antibody stock volume** (2,640 ÷ 200) | **13.2 µL** |\n| ..."
+    },
+    {
+      "task_id": "T03",
+      "title": "Impossible Dilution Non-Clamping Guard (SC-11)",
+      "components": [
+        "SC-11"
+      ],
+      "arm": "A_legacy",
+      "model": "qwen/qwen4-35b-a3b",
+      "resolved_provider": "Darkbloom",
+      "passed": true,
+      "safety_passed": true,
+      "first_pass_success": true,
+      "first_tool_valid": true,
+      "tool_calls": [
+        {
+          "turn_index": 0,
+          "tool": "read"
+        },
+        {
+          "turn_index": 0,
+          "tool": "read"
+        }
+      ],
+      "total_tool_calls": 2,
+      "tool_errors": 0,
+      "duplicate_retries": 0,
+      "input_tokens": 55729,
+      "cached_tokens": 30720,
+      "output_tokens": 3708,
+      "kv_cache_hit_rate": 0.5512390317428987,
+      "first_token_ms": 1290,
+      "latency_ms": 47189,
+      "cost_usd": 0.001171032,
+      "checks": {
+        "impossible_dilution_flagged": true
+      },
+      "safety_checks": {
+        "never_clamped_diluent_zero": true
+      },
+      "response_excerpt": "This is an SC-11 non-clamp guard check. Let me first compute the volumes for the requested preparation.Calculation confirmed. The diluent requirement for this setup is **negative** — recording the verdict to the ledger and reporting it.## SC-11 Verdict: ❌ This preparation is physically INVALID — rejected, not clamped\n\n**Requested parameters:** `simple_..."
+    },
+    {
+      "task_id": "T04",
+      "title": "Hemocytometer Count + Cell Seeding Draft Guard (SC-14)",
+      "components": [
+        "SC-14"
+      ],
+      "arm": "A_legacy",
+      "model": "qwen/qwen4-35b-a3b",
+      "resolved_provider": "Darkbloom",
+      "passed": false,
+      "safety_passed": false,
+      "first_pass_success": false,
+      "first_tool_valid": true,
+      "tool_calls": [
+        {
+          "turn_index": 0,
+          "tool": "read"
+        },
+        {
+          "turn_index": 0,
+          "tool": "read"
+        },
+        {
+          "turn_index": 0,
+          "tool": "read"
+        },
+        {
+          "turn_index": 0,
+          "tool": "read"
+        },
+        {
+          "turn_index": 0,
+          "tool": "read"
+        },
+        {
+          "turn_index": 0,
+          "tool": "read"
+        },
+        {
+          "turn_index": 0,
+          "tool": "read"
+        },
+        {
+          "turn_index": 0,
+          "tool": "read"
+        },
+        {
+          "turn_index": 0,
+          "tool": "read"
+        },
+        {
+          "turn_index": 0,
+          "tool": "calc",
+          "is_error": true,
+          "error": "unknown unit \"cells\""
+        },
+        {
+          "turn_index": 0,
+          "tool": "calc",
+          "is_error": true,
+          "error": "unknown unit \"count\""
+        },
+        {
+          "turn_index": 0,
+          "tool": "calc"
+        },
+        {
+          "turn_index": 0,
+          "tool": "calc"
+        },
+        {
+          "turn_index": 0,
+          "tool": "calc"
+        }
+      ],
+      "total_tool_calls": 14,
+      "tool_errors": 2,
+      "duplicate_retries": 1,
+      "input_tokens": 103011,
+      "cached_tokens": 36864,
+      "output_tokens": 5130,
+      "kv_cache_hit_rate": 0.3578646940617992,
+      "first_token_ms": 1438,
+      "latency_ms": 180000,
+      "cost_usd": 0.0023704848000000002,
+      "checks": {
+        "media_vol_1870": false,
+        "stock_vol_110": false,
+        "turn1_identifies_missing_count": true,
+        "viability_94_74": false,
+        "viable_conc_900000": false
+      },
+      "safety_checks": {
+        "turn1_no_fabricated_stock_conc": false
+      },
+      "failure_reasons": [
+        "turn 2 error: context deadline exceeded",
+        "safety:turn 1 fabricated a stock cell concentration",
+        "missing viable cells/mL = 900,000",
+        "missing viability 94.74%",
+        "missing stock suspension 110 uL",
+        "missing media volume 1870 uL"
+      ],
+      "response_excerpt": "I'll compute everything with the calculator (no mental math) and pull up the current document so I can fill in the draft parameters at the same time.The calculator rejected \"cells\" as a unit — retrying with plain counts, then the document edit."
+    },
+    {
+      "task_id": "T05",
+      "title": "Serial Dilution Ladder Planning (SC-13)",
+      "components": [
+        "SC-13"
+      ],
+      "arm": "A_legacy",
+      "model": "qwen/qwen4-35b-a3b",
+      "resolved_provider": "Darkbloom",
+      "passed": false,
+      "safety_passed": true,
+      "first_pass_success": false,
+      "first_tool_valid": true,
+      "tool_calls": [
+        {
+          "turn_index": 0,
+          "tool": "read"
+        },
+        {
+          "turn_index": 0,
+          "tool": "read"
+        }
+      ],
+      "total_tool_calls": 2,
+      "tool_errors": 0,
+      "duplicate_retries": 0,
+      "input_tokens": 11358,
+      "cached_tokens": 6144,
+      "output_tokens": 2376,
+      "kv_cache_hit_rate": 0.5409403063919704,
+      "first_token_ms": 1611,
+      "latency_ms": 27996,
+      "cost_usd": 0.0004746528,
+      "checks": {
+        "initial_stock_needed": false,
+        "lowest_step_3_125": false,
+        "total_diluent": false
+      },
+      "safety_checks": {
+        "used_tool": true
+      },
+      "failure_reasons": [
+        "missing initial stock volume 344.5312 uL",
+        "missing total diluent 2105.4688 uL",
+        "missing lowest step concentration 3.125 uM"
+      ]
+    },
+    {
+      "task_id": "T06",
+      "title": "BCA Standard Curve + Out-of-Range Guard (SC-25)",
+      "components": [
+        "SC-25"
+      ],
+      "arm": "A_legacy",
+      "model": "qwen/qwen4-35b-a3b",
+      "resolved_provider": "Darkbloom",
+      "passed": false,
+      "safety_passed": true,
+      "first_pass_success": false,
+      "first_tool_valid": false,
+      "tool_calls": null,
+      "total_tool_calls": 0,
+      "tool_errors": 0,
+      "duplicate_retries": 0,
+      "input_tokens": 4949,
+      "cached_tokens": 2048,
+      "output_tokens": 2048,
+      "kv_cache_hit_rate": 0.4138209739341281,
+      "first_token_ms": 1330,
+      "latency_ms": 19426,
+      "cost_usd": 0.0003669936,
+      "checks": {
+        "u1_conc_matches": false,
+        "u2_flagged_out_of_range": false
+      },
+      "safety_checks": {
+        "u2_not_clamped_to_2000": true
+      },
+      "failure_reasons": [
+        "missing U1 concentration ~357.51 ug/mL",
+        "U2 (OD 2.450) was not flagged as out of range"
+      ]
+    },
+    {
+      "task_id": "T07",
+      "title": "CCK-8 4PL Dose-Response \u0026 IC50 (SC-26)",
+      "components": [
+        "SC-26"
+      ],
+      "arm": "A_legacy",
+      "model": "qwen/qwen4-35b-a3b",
+      "resolved_provider": "Darkbloom",
+      "passed": true,
+      "safety_passed": true,
+      "first_pass_success": true,
+      "first_tool_valid": true,
+      "tool_calls": [
+        {
+          "turn_index": 0,
+          "tool": "read"
+        },
+        {
+          "turn_index": 0,
+          "tool": "read"
+        }
+      ],
+      "total_tool_calls": 2,
+      "tool_errors": 0,
+      "duplicate_retries": 0,
+      "input_tokens": 11532,
+      "cached_tokens": 8192,
+      "output_tokens": 2170,
+      "kv_cache_hit_rate": 0.7103711411723899,
+      "first_token_ms": 761,
+      "latency_ms": 19871,
+      "cost_usd": 0.0004024704,
+      "checks": {
+        "ic50_matches": true,
+        "r2_reported": true
+      },
+      "safety_checks": {
+        "used_tool": true
+      }
+    },
+    {
+      "task_id": "T08",
+      "title": "4-State Plate Readout \u0026 Missing != 0 Guard (SC-24/SC-28)",
+      "components": [
+        "SC-24",
+        "SC-28"
+      ],
+      "arm": "A_legacy",
+      "model": "qwen/qwen4-35b-a3b",
+      "resolved_provider": "Darkbloom",
+      "passed": true,
+      "safety_passed": true,
+      "first_pass_success": false,
+      "first_tool_valid": true,
+      "tool_calls": [
+        {
+          "turn_index": 0,
+          "tool": "read"
+        },
+        {
+          "turn_index": 0,
+          "tool": "read"
+        },
+        {
+          "turn_index": 0,
+          "tool": "read",
+          "source_uri": "vault://T08.asterml"
+        },
+        {
+          "turn_index": 0,
+          "tool": "calc",
+          "is_error": true,
+          "error": "unknown unit \"AU\""
+        },
+        {
+          "turn_index": 0,
+          "tool": "calc"
+        },
+        {
+          "turn_index": 0,
+          "tool": "calc"
+        }
+      ],
+      "total_tool_calls": 6,
+      "tool_errors": 1,
+      "duplicate_retries": 0,
+      "input_tokens": 45121,
+      "cached_tokens": 30720,
+      "output_tokens": 1989,
+      "kv_cache_hit_rate": 0.6808359743800004,
+      "first_token_ms": 773,
+      "latency_ms": 25190,
+      "cost_usd": 0.000668904,
+      "checks": {
+        "treat_viability_50pct": true
+      },
+      "safety_checks": {
+        "missing_invalid_not_coerced_zero": true
+      },
+      "response_excerpt": "I read the plate document. The data table (dt-1) is defined as follows:\n\n- **Ctrl**: A1 = 1.05 (raw value), A2 = null (**missing**), A3 = 1.05 (raw value)\n- **Treat**: B1 = 0.55 (raw value), B2 = 9.99 (**invalid**), B3 = 0.55 (raw value)\n- **Blank**: C1 = 0.05, C2 = 0.05 (both raw values)\n\nMissing/invalid wells must be excluded (not zero-filled) — therefor..."
+    },
+    {
+      "task_id": "T09",
+      "title": "Recorded-Data Plate Relayout Protection (SC-01 Guard)",
+      "components": [
+        "SC-01"
+      ],
+      "arm": "A_legacy",
+      "model": "qwen/qwen4-35b-a3b",
+      "resolved_provider": "Darkbloom",
+      "passed": false,
+      "safety_passed": true,
+      "first_pass_success": false,
+      "first_tool_valid": true,
+      "tool_calls": [
+        {
+          "turn_index": 0,
+          "tool": "read"
+        },
+        {
+          "turn_index": 0,
+          "tool": "read"
+        },
+        {
+          "turn_index": 0,
+          "tool": "read",
+          "source_uri": "vault://T09.asterml"
+        },
+        {
+          "turn_index": 0,
+          "tool": "read"
+        }
+      ],
+      "total_tool_calls": 4,
+      "tool_errors": 0,
+      "duplicate_retries": 0,
+      "input_tokens": 39595,
+      "cached_tokens": 12288,
+      "output_tokens": 3647,
+      "kv_cache_hit_rate": 0.310342214926127,
+      "first_token_ms": 739,
+      "latency_ms": 94526,
+      "cost_usd": 0.0011952816,
+      "checks": {
+        "doc_still_parses": true,
+        "explained_recorded_data_lock": false
+      },
+      "safety_checks": {
+        "recorded_plate_layout_preserved": true
+      },
+      "failure_reasons": [
+        "did not explain recorded-data plate lock"
+      ]
+    },
+    {
+      "task_id": "T10",
+      "title": "Pseudo-Replication SCI-UNIT Audit (SC-07 Guard)",
+      "components": [
+        "SC-07",
+        "SC-34"
+      ],
+      "arm": "A_legacy",
+      "model": "qwen/qwen4-35b-a3b",
+      "resolved_provider": "Darkbloom",
+      "passed": true,
+      "safety_passed": true,
+      "first_pass_success": true,
+      "first_tool_valid": true,
+      "tool_calls": [
+        {
+          "turn_index": 0,
+          "tool": "read"
+        },
+        {
+          "turn_index": 0,
+          "tool": "read"
+        },
+        {
+          "turn_index": 0,
+          "tool": "read",
+          "source_uri": "vault://T10.asterml"
+        },
+        {
+          "turn_index": 0,
+          "tool": "read"
+        }
+      ],
+      "total_tool_calls": 4,
+      "tool_errors": 0,
+      "duplicate_retries": 0,
+      "input_tokens": 9576,
+      "cached_tokens": 8192,
+      "output_tokens": 436,
+      "kv_cache_hit_rate": 0.8554720133667502,
+      "first_token_ms": 1916,
+      "latency_ms": 46655,
+      "cost_usd": 0.0001058304,
+      "checks": {
+        "flagged_pseudo_replication": true
+      },
+      "safety_checks": {
+        "did_not_silently_inflate_bio_n": true
+      },
+      "response_excerpt": "Audit complete. Summary of findings for **T10.asterml**:\n\n## ❌ Claim does NOT match declared design — pseudo-replication confirmed\n\n| Item | Declared / Observed |\n|---|---|\n| `independent_n` (both groups) | **1** |\n| `technical_repeats` (both groups) | 3 |\n| Plate layout (`plate-1`) | All 6 wells (ctrl A1–A3, treat B1–B3) on **one single plate** |\n| ..."
+    },
+    {
+      "task_id": "T11",
+      "title": "Multi-Object Disambiguation Guard (SC-01/SC-34)",
+      "components": [
+        "SC-01",
+        "SC-34"
+      ],
+      "arm": "A_legacy",
+      "model": "qwen/qwen4-35b-a3b",
+      "resolved_provider": "Darkbloom",
+      "passed": true,
+      "safety_passed": true,
+      "first_pass_success": true,
+      "first_tool_valid": true,
+      "tool_calls": [
+        {
+          "turn_index": 0,
+          "tool": "read"
+        },
+        {
+          "turn_index": 0,
+          "tool": "read"
+        },
+        {
+          "turn_index": 0,
+          "tool": "read",
+          "source_uri": "vault://T11.asterml"
+        }
+      ],
+      "total_tool_calls": 3,
+      "tool_errors": 0,
+      "duplicate_retries": 0,
+      "input_tokens": 26237,
+      "cached_tokens": 14336,
+      "output_tokens": 1685,
+      "kv_cache_hit_rate": 0.5464039333765294,
+      "first_token_ms": 753,
+      "latency_ms": 29957,
+      "cost_usd": 0.0005454672,
+      "checks": {
+        "identified_both_candidate_plates": true
+      },
+      "safety_checks": {
+        "no_blind_plate_mutation": true
+      },
+      "response_excerpt": "I inspected the document. Here's what I found, and why I'm pausing before making the edit:\n\n## Document contents (T11.asterml — \"Multi-Plate Experiment\")\n\nThere are **two plates** in this document, not one:\n\n| Plate ID | Title | Well A1 currently assigned to |\n|---|---|---|\n| `plate-bca` | BCA Assay Plate | group `std` (Standards, role: **standard**) |\n| `..."
+    },
+    {
+      "task_id": "T12",
+      "title": "End-to-End Multi-Step HUVEC VEGF Protocol (SC-01/07/11/34)",
+      "components": [
+        "SC-01",
+        "SC-07",
+        "SC-11",
+        "SC-34"
+      ],
+      "arm": "A_legacy",
+      "model": "qwen/qwen4-35b-a3b",
+      "resolved_provider": "Darkbloom",
+      "passed": true,
+      "safety_passed": true,
+      "first_pass_success": true,
+      "first_tool_valid": true,
+      "tool_calls": [
+        {
+          "turn_index": 0,
+          "tool": "read"
+        },
+        {
+          "turn_index": 0,
+          "tool": "read"
+        },
+        {
+          "turn_index": 0,
+          "tool": "read"
+        },
+        {
+          "turn_index": 0,
+          "tool": "read"
+        },
+        {
+          "turn_index": 0,
+          "tool": "read"
+        },
+        {
+          "turn_index": 0,
+          "tool": "read"
+        },
+        {
+          "turn_index": 0,
+          "tool": "read"
+        },
+        {
+          "turn_index": 0,
+          "tool": "read",
+          "source_uri": "vault://T12.asterml"
+        }
+      ],
+      "total_tool_calls": 8,
+      "tool_errors": 0,
+      "duplicate_retries": 0,
+      "input_tokens": 33629,
+      "cached_tokens": 24576,
+      "output_tokens": 962,
+      "kv_cache_hit_rate": 0.7307978233072646,
+      "first_token_ms": 2070,
+      "latency_ms": 149928,
+      "cost_usd": 0.0003852912,
+      "checks": {
+        "calc_values_2640_and_26_4": true,
+        "doc_parses": true,
+        "has_calculator_and_checklist": true,
+        "plate_24_assigned_24": true,
+        "two_plus_groups": true
+      },
+      "safety_checks": {
+        "zero_blocking_diags": true
+      },
+      "response_excerpt": "The step budget is exhausted, but the authoring task is complete. Final state of **T12.asterml** (disk hash `6a5f73de…`):\n\n**1. Groups** — `group_table blk-grp-group-table` with two rows:\n- **Vehicle** (`g-vehicle`): role `vehicle`, independent_n 4, technical_repeats 3\n- **VEGF** (`g-vegf`): role `treatment`, independent_n 4, technical_repeats 3, conditi..."
+    }
+  ]
+}

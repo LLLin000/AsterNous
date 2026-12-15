@@ -41,9 +41,15 @@ type (
 	HarnessGate    = tx.HarnessGate
 	MCPServerCfg   = mcp.ServerConfig
 	MCPRegistry    = mcp.Registry
-	SkillsRegistry = skills.Registry
-	WorkspaceEntry = runtime.WorkspaceEntry
-	InfoStateKind  = runtime.InfoStateKind
+	SkillsRegistry  = skills.Registry
+	WorkspaceEntry  = runtime.WorkspaceEntry
+	InfoStateKind   = runtime.InfoStateKind
+	ACIMode          = runtime.ACIMode
+	SemanticAdvisor  = runtime.SemanticAdvisor
+	ToolRankItem     = runtime.ToolRankItem
+	ObjectLocateHint = runtime.ObjectLocateHint
+	DraftWidget      = runtime.DraftWidget
+	ACIResponse      = runtime.ACIResponse
 )
 
 const (
@@ -59,6 +65,11 @@ const (
 	StateConfirmedDecision = runtime.StateConfirmedDecision
 	StateOpenQuestion      = runtime.StateOpenQuestion
 	StateRejectedOption    = runtime.StateRejectedOption
+
+	ACILegacy   = runtime.ACILegacy
+	ACIAll      = runtime.ACIAll
+	ACIKeyword  = runtime.ACIKeyword
+	ACINLRouter = runtime.ACINLRouter
 )
 
 func OpenSession(ctx context.Context, cfg SessionConfig) (*Session, error) {

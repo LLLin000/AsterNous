@@ -30,6 +30,12 @@ type ControllerConfig struct {
 	// PostFn marshals store mutations onto the UI goroutine (pass c.Post in a
 	// live MyGo window). Nil means direct synchronous execution (headless).
 	PostFn func(func())
+	// ACIMode selects Scientific ACI tool mode (defaults to ACILegacy if empty).
+	ACIMode asternous.ACIMode
+	// Advisor supplies optional non-binding semantic tool/object/example ranking (B3).
+	Advisor asternous.SemanticAdvisor
+	// ActiveSelection identifies the currently focused object ID in the Notebook UI.
+	ActiveSelection string
 }
 
 var errNoAPIKey = errors.New("no model API key configured: save one in Settings → Models (or set OPENAI_API_KEY / DEEPSEEK_API_KEY)")
@@ -71,6 +77,12 @@ func NewLiveController(store *ChatStore, cfg ControllerConfig) *LiveController {
 	}
 	store.OnUpsertLedger = func(entry asternous.WorkspaceEntry) error {
 		return ctrl.UpsertLedgerEntry(entry)
+	}
+	store.OnPatchDraftWidget = func(draftID string, patch map[string]any) (*asternous.DraftWidget, error) {
+		return ctrl.PatchDraftWidget(draftID, patch)
+	}
+	store.OnCommitDraftWidget = func(draftID string) (asternous.ACIResponse, error) {
+		return ctrl.CommitDraftWidget(ctrl.ctx, draftID)
 	}
 	store.OnTestConnection = func(st SettingsState) {
 		go func() {
@@ -175,6 +187,9 @@ func (c *LiveController) ApplySettings(ctx context.Context, st SettingsState) er
 		Router:                   asternous.NewSourceRouter(routerCfg),
 		EnableStreaming:          true,
 		MaxMessagesBeforeCompact: st.CompactAfterMsgs,
+		ACIMode:                  c.cfg.ACIMode,
+		Advisor:                  c.cfg.Advisor,
+		ActiveSelection:          c.cfg.ActiveSelection,
 	})
 	if err != nil {
 		return fmt.Errorf("open session: %w", err)
@@ -209,6 +224,9 @@ func (c *LiveController) ApplySettings(ctx context.Context, st SettingsState) er
 					c.store.HydrateScenes(raw)
 				}
 			}
+		}
+		if drafts := sess.DraftWidgetsSnapshot(); len(drafts) > 0 {
+			c.store.HydrateDrafts(drafts)
 		}
 		c.mu.Lock()
 		c.unsub = unsub
@@ -339,6 +357,29 @@ func (c *LiveController) MutateScene(sceneID, snapshotJSON string) (string, erro
 		return "", errors.New("no live session: configure a model key first")
 	}
 	return sess.MutateScene(sceneID, []byte(snapshotJSON))
+}
+
+// PatchDraftWidget recomputes a Chat trial draft widget (0 LLM calls) without
+// modifying the formal .asterml document.
+func (c *LiveController) PatchDraftWidget(draftID string, patch map[string]any) (*asternous.DraftWidget, error) {
+	sess := c.session()
+	if sess == nil {
+		return nil, errors.New("no live session: configure a model key first")
+	}
+	return sess.PatchDraftWidget(draftID, patch)
+}
+
+// CommitDraftWidget promotes a Chat trial draft widget into the formal .asterml
+// document after explicit user confirmation.
+func (c *LiveController) CommitDraftWidget(ctx context.Context, draftID string) (asternous.ACIResponse, error) {
+	sess := c.session()
+	if sess == nil {
+		return asternous.ACIResponse{}, errors.New("no live session: configure a model key first")
+	}
+	if ctx == nil {
+		ctx = c.ctx
+	}
+	return sess.CommitDraftWidget(ctx, draftID)
 }
 
 // UpsertLedgerEntry upserts a WorkspaceEntry into the active session's

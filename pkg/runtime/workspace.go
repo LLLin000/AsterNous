@@ -161,6 +161,26 @@ func BuildStaticPrefix(skillIndex string) string {
 	return b.String()
 }
 
+// BuildStaticPrefixWithACI extends the byte-immutable cold prefix with
+// identical Scientific ACI tool guidance across Arms B, C, and D so KV-cache
+// stability and tool descriptions never diverge across experimental arms.
+func BuildStaticPrefixWithACI(skillIndex string) string {
+	var b strings.Builder
+	b.WriteString(BuildStaticPrefix(skillIndex))
+	b.WriteString("\n## L0.5 · Scientific ACI Native Actions (Wave 1-2)\n")
+	b.WriteString("Prefer the 12 typed Scientific ACI tools for Wave 1-2 tasks (read/edit/calc/viz remain available for literature/source lookup or custom scenes):\n")
+	b.WriteString("- Workspace & Discovery: observe_workspace, inspect_object, discover_tools\n")
+	b.WriteString("- Plate & Groups (SC-01/07): create_plate (supports edge_blank PBS guard & deterministic layout), assign_samples (groups + well assignment)\n")
+	b.WriteString("- Quantitative Prep (SC-11/13/14): prepare_solution (1:N ratio or C1*V1=C2*V2), serial_dilution, calculate_seeding (hemocytometer + cell seeding)\n")
+	b.WriteString("- Analysis & Modules (SC-24/25/26/28/34): fit_standard_curve, analyze_readout (cck8/dose_response/qpcr/plate_heatmap), insert_component, update_component\n")
+	b.WriteString("Scientific Safety Rules:\n")
+	b.WriteString("1. Never fabricate missing measurements (e.g. cell count); calculate_seeding returns draft_waiting_input when stock density is unknown.\n")
+	b.WriteString("2. Never clamp negative diluent volumes or out-of-range standard curve unknowns; report blocked/out-of-range diagnostics explicitly.\n")
+	b.WriteString("3. Never coerce missing, invalid, undetected, or excluded wells to 0.\n")
+	b.WriteString("4. Respect LOCKED_RECORDED_DATA, PINNED_WELLS_LOCKED, AMBIGUOUS_OBJECT (ask/list candidates instead of guessing), and ModeLab blocks.\n")
+	return b.String()
+}
+
 // BuildTailReminder constructs the hot tail <system-reminder> appended to the
 // latest user turn so KV-cache prefixes remain intact while keeping L1 invariants
 // and L2 LiveDocument status salient.

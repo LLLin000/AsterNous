@@ -350,3 +350,76 @@ func TestWithToolsAndOptions(t *testing.T) {
 		t.Fatalf("request=%v", got)
 	}
 }
+
+func TestOpenAIExtraBodyReasoningAndCost(t *testing.T) {
+	var got map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewDecoder(r.Body).Decode(&got)
+		if stream, _ := got["stream"].(bool); stream {
+			w.Header().Set("Content-Type", "text/event-stream")
+			io.WriteString(w, "data: {\"provider\":\"Darkbloom\",\"model\":\"qwen/qwen4-35b-a3b\",\"choices\":[{\"delta\":{\"reasoning\":\"step\",\"content\":\"ok\"}}]}\n\n")
+			io.WriteString(w, "data: {\"provider\":\"Darkbloom\",\"model\":\"qwen/qwen4-35b-a3b\",\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":12,\"total_tokens\":112,\"cost\":0.000012,\"prompt_tokens_details\":{\"cached_tokens\":40}}}\n\n")
+			io.WriteString(w, "data: [DONE]\n\n")
+			return
+		}
+		io.WriteString(w, `{"provider":"Darkbloom","model":"qwen/qwen4-35b-a3b","choices":[{"message":{"role":"assistant","reasoning":"think","content":"done"},"finish_reason":"stop"}],"usage":{"prompt_tokens":50,"completion_tokens":8,"total_tokens":58,"cost":0.000008,"prompt_tokens_details":{"cached_tokens":20}}}`)
+	}))
+	defer srv.Close()
+
+	a, err := NewAdapter(Config{
+		Dialect:            DialectOpenAI,
+		BaseURL:            srv.URL + "/v1",
+		Model:              "qwen/qwen4-35b-a3b",
+		StreamIncludeUsage: true,
+		ExtraBody: map[string]any{
+			"provider": map[string]any{"sort": "price"},
+			"model":    "must-not-override",
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	msg, err := a.Generate(context.Background(), []*schema.Message{schema.UserMessage("hi")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got["model"] != "qwen/qwen4-35b-a3b" {
+		t.Fatalf("ExtraBody unexpectedly overrode core model field: %v", got["model"])
+	}
+	prov, _ := got["provider"].(map[string]any)
+	if prov["sort"] != "price" {
+		t.Fatalf("provider=%v", got["provider"])
+	}
+	if msg.ReasoningContent != "think" || msg.Extra["provider"] != "Darkbloom" || msg.Extra["cost_usd"] != 0.000008 {
+		t.Fatalf("msg=%+v extra=%+v", msg, msg.Extra)
+	}
+
+	sr, err := a.Stream(context.Background(), []*schema.Message{schema.UserMessage("hi")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sr.Close()
+	var chunks []*schema.Message
+	for {
+		m, e := sr.Recv()
+		if e == io.EOF {
+			break
+		}
+		if e != nil {
+			t.Fatal(e)
+		}
+		chunks = append(chunks, m)
+	}
+	so, _ := got["stream_options"].(map[string]any)
+	if so["include_usage"] != true {
+		t.Fatalf("stream_options=%v", got["stream_options"])
+	}
+	conc, err := schema.ConcatMessages(chunks)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if conc.ReasoningContent != "step" || conc.Content != "ok" || conc.Extra["cost_usd"] != 0.000012 || conc.ResponseMeta.Usage.PromptTokenDetails.CachedTokens != 40 {
+		t.Fatalf("concat=%+v extra=%+v", conc, conc.Extra)
+	}
+}

@@ -21,8 +21,9 @@ const (
 	EventTurnCompleted     EventKind = "TurnCompleted"
 	EventTurnCancelled     EventKind = "TurnCancelled"
 	EventError             EventKind = "Error"
-	EventSceneUpdated      EventKind = "SceneUpdated"
-	EventLedgerUpdated     EventKind = "LedgerUpdated"
+	EventSceneUpdated       EventKind = "SceneUpdated"
+	EventLedgerUpdated      EventKind = "LedgerUpdated"
+	EventDraftWidgetUpdated EventKind = "DraftWidgetUpdated"
 )
 
 // HarnessEvent is the single strong-typed event stream consumed by UI (§3.1).
@@ -32,6 +33,11 @@ type HarnessEvent struct {
 	TurnID        string
 	Text          string // TextDelta / ThinkingDelta payload
 	ToolName      string // ToolStarted / ToolResult
+	CallID        string // ToolStarted / ToolResult: unique tool execution ID
+	ToolArgsJSON  string // ToolResult: serialized tool input arguments (optional)
+	DurationMs    int64  // ToolResult: execution wall time in milliseconds
+	TxCommitted   bool   // ToolResult: true when atomic document tx committed
+	TxAffectedIDs []string // ToolResult: module/object IDs affected by tx
 	SourceID      string // ToolResult provenance (e.g. source://ref-xxx)
 	SourceLabel   string // ToolResult human-readable provenance label
 	SourceURI     string // ToolResult canonical provenance URI
@@ -43,9 +49,16 @@ type HarnessEvent struct {
 	Timestamp     string // RFC3339Nano; filled by Publish when empty
 	SessionID     string // Session identifier for explicit scene/turn attribution
 	SceneID       string // SceneUpdated: scene identifier
-	SceneRevision uint64 // SceneUpdated: monotonic authoritative scene revision
-	SceneJSON     string // SceneUpdated: recomposable evaluated scene snapshot JSON
-	LedgerJSON    string // LedgerUpdated: serialized WorkspaceLedger JSON
+	SceneRevision    uint64 // SceneUpdated: monotonic authoritative scene revision
+	SceneJSON        string // SceneUpdated: recomposable evaluated scene snapshot JSON
+	LedgerJSON       string // LedgerUpdated: serialized WorkspaceLedger JSON
+	DraftID          string // DraftWidgetUpdated: session-scoped trial widget ID
+	DraftComponent   string // DraftWidgetUpdated: SC component / widget kind
+	DraftStatus      string // DraftWidgetUpdated: draft | draft_waiting_input | committed | blocked
+	DraftPayloadJSON string // DraftWidgetUpdated: serialized DraftWidget JSON
+	DraftAsterML     string // DraftWidgetUpdated: preview AsterML snippet
+	DraftCommitted   bool   // DraftWidgetUpdated: true only after explicit user/document commit
+	ToolOutput       string // ToolResult: compact tool output summary (optional)
 }
 
 // EventBus is a thread-safe fan-out bus. Publish never blocks: a slow

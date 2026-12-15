@@ -11,6 +11,7 @@ import (
 	"github.com/cloudwego/eino/compose"
 	"github.com/cloudwego/eino/schema"
 
+	"github.com/LLLin000/AsterNous/pkg/aci"
 	"github.com/LLLin000/AsterNous/pkg/compaction"
 	"github.com/LLLin000/AsterNous/pkg/control"
 	"github.com/LLLin000/AsterNous/pkg/host"
@@ -34,6 +35,9 @@ type HarnessConfig struct {
 	MCP             *mcp.Registry
 	Instruction     string
 	EnableStreaming bool
+	ACIMode         ACIMode
+	Advisor         SemanticAdvisor
+	ActiveSelection string
 }
 
 type ScientificHarness struct {
@@ -50,6 +54,9 @@ type ScientificHarness struct {
 	Tree      *tx.SessionTree
 	Trace     *tx.TraceLogger
 	Comp      *compaction.Compactor
+	ACI       *aci.Service
+	Drafts    *aci.DraftStore
+	ACIHooks  *aci.TelemetryHooks
 	telemetry *toolTelemetry
 }
 
@@ -75,7 +82,11 @@ func NewScientificHarness(ctx context.Context, cfg HarnessConfig) (*ScientificHa
 	}
 	instr := cfg.Instruction
 	if instr == "" {
-		instr = BuildStaticPrefix(skillIdx)
+		if cfg.ACIMode != ACILegacy {
+			instr = BuildStaticPrefixWithACI(skillIdx)
+		} else {
+			instr = BuildStaticPrefix(skillIdx)
+		}
 	}
 
 	bus := control.NewEventBus()
@@ -108,6 +119,38 @@ func NewScientificHarness(ctx context.Context, cfg HarnessConfig) (*ScientificHa
 		&CalcTool{Compute: effectiveHost.Compute, Telemetry: tt},
 		viz,
 		&EditTool{Doc: cfg.Doc, Docs: effectiveHost.Docs, Gate: cfg.Gate, WorkspaceLedger: cfg.Workspace, Telemetry: tt},
+	}
+
+	var aciSvc *aci.Service
+	var draftStore *aci.DraftStore
+	var aciHooks *aci.TelemetryHooks
+	if cfg.ACIMode != ACILegacy {
+		draftStore, err = aci.OpenDraftStore(cfg.VaultRoot, sid)
+		if err != nil {
+			return nil, err
+		}
+		advisor := cfg.Advisor
+		if advisor == nil && (cfg.ACIMode == ACIKeyword || cfg.ACIMode == ACINLRouter) {
+			advisor = aci.KeywordAdvisor{}
+		}
+		aciHooks = &aci.TelemetryHooks{
+			Bus:        bus,
+			Doom:       doom,
+			Budget:     budget,
+			Trace:      trace,
+			ActiveTurn: tt.activeTurn,
+		}
+		aciSvc = aci.NewService(aci.Config{
+			Host:            effectiveHost,
+			Doc:             cfg.Doc,
+			Gate:            cfg.Gate,
+			Drafts:          draftStore,
+			Advisor:         advisor,
+			ActiveSelection: cfg.ActiveSelection,
+			SessionID:       sid,
+			OnDraftUpdated:  aciHooks.PublishDraftWidget,
+		})
+		tools = append(tools, aci.BuildTools(aciSvc, aciHooks)...)
 	}
 
 	agent, err := adk.NewChatModelAgent(ctx, &adk.ChatModelAgentConfig{
@@ -166,6 +209,9 @@ func NewScientificHarness(ctx context.Context, cfg HarnessConfig) (*ScientificHa
 		Tree:     tree,
 		Trace:     trace,
 		Comp:      compaction.NewCompactor(compaction.Config{}),
+		ACI:       aciSvc,
+		Drafts:    draftStore,
+		ACIHooks:  aciHooks,
 		telemetry: tt,
 	}, nil
 }

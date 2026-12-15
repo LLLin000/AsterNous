@@ -97,6 +97,7 @@ type ChatStore struct {
 	turns      map[string]*agent.TurnModel
 	turnOrd    []string
 	sceneCards map[string]*vizui.SceneCardState
+	draftCards map[string]*DraftWidgetCardState
 	nextSeq    int
 	apiKey     string
 	exaKey     string
@@ -110,6 +111,7 @@ type ChatStore struct {
 	Trace            *ui.Signal[TraceSnapshot]
 	ActiveTab        *ui.Signal[int] // 0 = Chat, 1 = Settings
 	MobilePreview    *ui.Signal[bool]
+	DebugMode        *ui.Signal[bool]
 	SettingsPage     *ui.Signal[SettingsSection]
 	MobileInDetail   *ui.Signal[bool]
 	Sessions         *ui.Signal[[]SessionMeta]
@@ -128,10 +130,12 @@ type ChatStore struct {
 	// OnPatchScene fires when a scene-card stepper patches an input locally;
 	// LiveController wires it to Session.PatchScene (persist + broadcast)
 	// and returns the updated authoritative snapshot JSON (or error).
-	OnPatchScene      func(sceneID, inputID string, value float64) (string, error)
-	OnPatchSceneState func(sceneID, stateID string, value any) (string, error)
-	OnMutateScene     func(sceneID, snapshotJSON string) error
-	OnUpsertLedger    func(asternous.WorkspaceEntry) error
+	OnPatchScene        func(sceneID, inputID string, value float64) (string, error)
+	OnPatchSceneState   func(sceneID, stateID string, value any) (string, error)
+	OnMutateScene       func(sceneID, snapshotJSON string) error
+	OnUpsertLedger      func(asternous.WorkspaceEntry) error
+	OnPatchDraftWidget  func(draftID string, patch map[string]any) (*asternous.DraftWidget, error)
+	OnCommitDraftWidget func(draftID string) (asternous.ACIResponse, error)
 }
 
 // NewChatStore creates a reactive ChatStore ready for headless tests or MyGo rendering.
@@ -140,6 +144,7 @@ func NewChatStore() *ChatStore {
 	return &ChatStore{
 		turns:           make(map[string]*agent.TurnModel),
 		sceneCards:      make(map[string]*vizui.SceneCardState),
+		draftCards:      make(map[string]*DraftWidgetCardState),
 		Turns:           ui.NewSignalFunc[[]*agent.TurnModel](nil, nil),
 		Input:           ui.NewSignal(""),
 		Streaming:       ui.NewSignal(false),
@@ -149,6 +154,7 @@ func NewChatStore() *ChatStore {
 		Trace:           ui.NewSignal(TraceSnapshot{}),
 		ActiveTab:       ui.NewSignal(0),
 		MobilePreview:   ui.NewSignal(false),
+		DebugMode:       ui.NewSignal(false),
 		SettingsPage:    ui.NewSignal(SectionModels),
 		MobileInDetail:  ui.NewSignal(false),
 		Sessions:        ui.NewSignalFunc[[]SessionMeta](nil, nil),
@@ -276,6 +282,10 @@ func (s *ChatStore) ApplyEvent(ev control.HarnessEvent) {
 
 	if ev.Kind == control.EventSceneUpdated {
 		s.applySceneUpdatedLocked(ev)
+		return
+	}
+	if ev.Kind == control.EventDraftWidgetUpdated {
+		s.applyDraftWidgetUpdatedLocked(ev)
 		return
 	}
 	if ev.Kind == control.EventLedgerUpdated {
@@ -525,6 +535,7 @@ func (s *ChatStore) NewSession(title, docID string) string {
 	s.turns = make(map[string]*agent.TurnModel)
 	s.turnOrd = nil
 	s.sceneCards = make(map[string]*vizui.SceneCardState)
+	s.draftCards = make(map[string]*DraftWidgetCardState)
 	s.syncTurnsLocked()
 	return id
 }
@@ -647,6 +658,105 @@ func (s *ChatStore) HydrateScenes(raw []byte) {
 	}
 }
 
+func (s *ChatStore) applyDraftWidgetUpdatedLocked(ev control.HarnessEvent) {
+	if ev.DraftPayloadJSON == "" {
+		return
+	}
+	var w asternous.DraftWidget
+	if err := json.Unmarshal([]byte(ev.DraftPayloadJSON), &w); err != nil || w.DraftID == "" {
+		return
+	}
+	if s.draftCards == nil {
+		s.draftCards = make(map[string]*DraftWidgetCardState)
+	}
+	if existing := s.draftCards[w.DraftID]; existing != nil {
+		existing.ApplyDraftUpdate(&w)
+		return
+	}
+	tm := s.resolveDraftTargetTurnLocked(ev.TurnID)
+	if tm == nil {
+		return
+	}
+	card := NewDraftWidgetCardState(&w)
+	card.DebugMode = s.DebugMode
+	card.OnPatch = func(draftID string, patch map[string]any) (*asternous.DraftWidget, error) {
+		if s.OnPatchDraftWidget == nil {
+			return nil, fmt.Errorf("draft patch handler not configured")
+		}
+		return s.OnPatchDraftWidget(draftID, patch)
+	}
+	card.OnCommit = func(draftID string) (asternous.ACIResponse, error) {
+		if s.OnCommitDraftWidget == nil {
+			return asternous.ACIResponse{}, fmt.Errorf("draft commit handler not configured")
+		}
+		return s.OnCommitDraftWidget(draftID)
+	}
+	s.draftCards[w.DraftID] = card
+	tm.UpsertPart(agent.TurnPart{
+		ID:   "draft:" + w.DraftID,
+		Kind: agent.PartScene,
+		Render: func() {
+			RenderDraftWidgetCard(components.Tokens(), card, s.MobilePreview.Get())
+		},
+	})
+}
+
+func (s *ChatStore) resolveDraftTargetTurnLocked(turnID string) *agent.TurnModel {
+	if turnID != "" {
+		if tm := s.turns[turnID]; tm != nil {
+			return tm
+		}
+	}
+	for i := len(s.turnOrd) - 1; i >= 0; i-- {
+		if cand := s.turns[s.turnOrd[i]]; cand != nil && !cand.Mine {
+			return cand
+		}
+	}
+	return s.ensureAssistantTurnLocked(turnID)
+}
+
+// HydrateDrafts restores session-scoped Chat draft widgets onto the active or
+// restored assistant turn without touching formal .asterml documents.
+func (s *ChatStore) HydrateDrafts(widgets []*asternous.DraftWidget) {
+	if len(widgets) == 0 {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var turnID string
+	for i := len(s.turnOrd) - 1; i >= 0; i-- {
+		if cand := s.turns[s.turnOrd[i]]; cand != nil && !cand.Mine {
+			turnID = cand.ID
+			break
+		}
+	}
+	if turnID == "" {
+		tm := s.ensureAssistantTurnLocked("restored-drafts")
+		tm.Done.Set(true)
+		tm.Status.Set(agent.StatusCompleted)
+		turnID = tm.ID
+	}
+	for _, w := range widgets {
+		if w == nil {
+			continue
+		}
+		raw, err := json.Marshal(w)
+		if err != nil {
+			continue
+		}
+		s.applyDraftWidgetUpdatedLocked(control.HarnessEvent{
+			Kind:             control.EventDraftWidgetUpdated,
+			TurnID:           turnID,
+			DraftID:          w.DraftID,
+			DraftComponent:   w.Component,
+			DraftStatus:      w.Status,
+			DraftPayloadJSON: string(raw),
+			DraftAsterML:     w.AsterMLPreview,
+			DraftCommitted:   w.Committed,
+		})
+	}
+}
+
 // ClearTurns drops all turns (used on session switch; restored scenes arrive
 // via the next turn's prompt suffix / SceneUpdated events).
 func (s *ChatStore) ClearTurns() {
@@ -655,6 +765,7 @@ func (s *ChatStore) ClearTurns() {
 	s.turns = make(map[string]*agent.TurnModel)
 	s.turnOrd = nil
 	s.sceneCards = make(map[string]*vizui.SceneCardState)
+	s.draftCards = make(map[string]*DraftWidgetCardState)
 	s.syncTurnsLocked()
 }
 

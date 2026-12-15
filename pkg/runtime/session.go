@@ -18,6 +18,7 @@ import (
 	einomodel "github.com/cloudwego/eino/components/model"
 	"github.com/cloudwego/eino/schema"
 
+	"github.com/LLLin000/AsterNous/pkg/aci"
 	"github.com/LLLin000/AsterNous/pkg/control"
 	"github.com/LLLin000/AsterNous/pkg/host"
 	astercorehost "github.com/LLLin000/AsterNous/pkg/host/astercore"
@@ -41,6 +42,9 @@ type SessionConfig struct {
 	MCP                      *mcp.Registry
 	MaxMessagesBeforeCompact int // default 12
 	EnableStreaming          bool
+	ACIMode                  ACIMode
+	Advisor                  SemanticAdvisor
+	ActiveSelection          string
 }
 
 type ApprovalRequest struct {
@@ -48,6 +52,7 @@ type ApprovalRequest struct {
 	URI          string
 	ExpectedHash string
 	DiffPreview  string
+	IsACI        bool
 }
 
 // Attachment is a multimodal input to SendContent. Kind: "image" | "text".
@@ -64,6 +69,7 @@ type pendingApprovalRecord struct {
 	URI          string `json:"uri"`
 	ExpectedHash string `json:"expected_hash"`
 	DiffPreview  string `json:"diff_preview"`
+	IsACI        bool   `json:"is_aci,omitempty"`
 }
 
 type TurnResult struct {
@@ -75,6 +81,11 @@ type TurnResult struct {
 	InputTokens     int
 	CachedTokens    int
 	OutputTokens    int
+	CostUSD         float64
+	Provider        string
+	ResolvedModel   string
+	FirstTokenMs    int64
+	TotalLatencyMs  int64
 }
 
 type Session struct {
@@ -133,6 +144,9 @@ func OpenSession(ctx context.Context, cfg SessionConfig) (*Session, error) {
 		Skills:          cfg.Skills,
 		MCP:             cfg.MCP,
 		EnableStreaming: cfg.EnableStreaming,
+		ACIMode:         cfg.ACIMode,
+		Advisor:         cfg.Advisor,
+		ActiveSelection: cfg.ActiveSelection,
 	})
 	if err != nil {
 		return nil, err
@@ -348,6 +362,7 @@ func (s *Session) persistPending(cpID string, appr *ApprovalRequest) error {
 		URI:          appr.URI,
 		ExpectedHash: appr.ExpectedHash,
 		DiffPreview:  appr.DiffPreview,
+		IsACI:        appr.IsACI,
 	}
 	s.mu.Lock()
 	s.pending = rec
@@ -392,6 +407,7 @@ func (s *Session) PendingApproval() *ApprovalRequest {
 		URI:          s.pending.URI,
 		ExpectedHash: s.pending.ExpectedHash,
 		DiffPreview:  s.pending.DiffPreview,
+		IsACI:        s.pending.IsACI,
 	}
 }
 
@@ -414,7 +430,16 @@ func (s *Session) docHash() string {
 // consume drains an ADK iterator, publishing deltas and collecting text/tokens.
 // Returns the result (with PendingApproval set when paused) and ctxErr non-nil
 // when the run failed/cancelled.
-func (s *Session) consume(turnCtx context.Context, iter *adk.AsyncIterator[*adk.AgentEvent], res *TurnResult) error {
+func (s *Session) consume(turnCtx context.Context, iter *adk.AsyncIterator[*adk.AgentEvent], res *TurnResult, turnStart time.Time) error {
+	markFirst := func() {
+		if res.FirstTokenMs == 0 && !turnStart.IsZero() {
+			ms := time.Since(turnStart).Milliseconds()
+			if ms <= 0 {
+				ms = 1
+			}
+			res.FirstTokenMs = ms
+		}
+	}
 	for {
 		ev, ok := iter.Next()
 		if !ok {
@@ -428,10 +453,13 @@ func (s *Session) consume(turnCtx context.Context, iter *adk.AsyncIterator[*adk.
 		}
 		if mv := messageVariant(ev); mv != nil {
 			if mv.IsStreaming && mv.MessageStream != nil && mv.Role == schema.Assistant {
-				if err := s.drainStream(mv, res); err != nil {
+				if err := s.drainStream(mv, res, turnStart); err != nil {
 					return err
 				}
 			} else if msg, err := mv.GetMessage(); err == nil && msg != nil && isAssistantVariant(mv, msg) {
+				if msg.Content != "" || msg.ReasoningContent != "" || len(msg.ToolCalls) > 0 {
+					markFirst()
+				}
 				if msg.Content != "" {
 					res.Text += msg.Content
 					s.publish(control.HarnessEvent{Kind: control.EventTextDelta, TurnID: res.TurnID, Text: msg.Content})
@@ -445,6 +473,7 @@ func (s *Session) consume(turnCtx context.Context, iter *adk.AsyncIterator[*adk.
 					res.CachedTokens += u.PromptTokenDetails.CachedTokens
 					res.OutputTokens += u.CompletionTokens
 				}
+				applyExtraTelemetry(msg, res, true)
 			}
 		}
 		if id := ExtractToolInterruptID(ev); id != "" {
@@ -453,6 +482,11 @@ func (s *Session) consume(turnCtx context.Context, iter *adk.AsyncIterator[*adk.
 				appr.URI = info.URI
 				appr.ExpectedHash = info.ExpectedHash
 				appr.DiffPreview = info.DiffPreview
+			} else if aciInfo := aciPromptInfo(ev); aciInfo != nil {
+				appr.URI = aciInfo.URI
+				appr.ExpectedHash = aciInfo.ExpectedHash
+				appr.DiffPreview = aciInfo.DiffPreview
+				appr.IsACI = true
 			}
 			res.PendingApproval = appr
 			s.publish(control.HarnessEvent{
@@ -468,10 +502,16 @@ func (s *Session) consume(turnCtx context.Context, iter *adk.AsyncIterator[*adk.
 }
 
 // drainStream consumes incremental chunks, publishing each delta.
-func (s *Session) drainStream(mv *adk.TypedMessageVariant[*schema.Message], res *TurnResult) error {
+func (s *Session) drainStream(mv *adk.TypedMessageVariant[*schema.Message], res *TurnResult, turnStart time.Time) error {
+	var streamIn, streamCached, streamOut int
+	var streamCost float64
 	for {
 		chunk, err := mv.MessageStream.Recv()
 		if err == io.EOF {
+			res.InputTokens += streamIn
+			res.CachedTokens += streamCached
+			res.OutputTokens += streamOut
+			res.CostUSD += streamCost
 			return nil
 		}
 		if err != nil {
@@ -479,6 +519,13 @@ func (s *Session) drainStream(mv *adk.TypedMessageVariant[*schema.Message], res 
 		}
 		if chunk == nil {
 			continue
+		}
+		if (chunk.Content != "" || chunk.ReasoningContent != "" || len(chunk.ToolCalls) > 0) && res.FirstTokenMs == 0 && !turnStart.IsZero() {
+			ms := time.Since(turnStart).Milliseconds()
+			if ms <= 0 {
+				ms = 1
+			}
+			res.FirstTokenMs = ms
 		}
 		if chunk.Content != "" {
 			res.Text += chunk.Content
@@ -489,12 +536,36 @@ func (s *Session) drainStream(mv *adk.TypedMessageVariant[*schema.Message], res 
 			s.publish(control.HarnessEvent{Kind: control.EventThinkingDelta, TurnID: res.TurnID, Text: chunk.ReasoningContent})
 		}
 		if u := tokenUsage(chunk); u != nil {
-			// Streaming usage arrives (at most) on the final chunk; last wins,
-			// summing per-chunk copies would double-count.
-			res.InputTokens = u.PromptTokens
-			res.CachedTokens = u.PromptTokenDetails.CachedTokens
-			res.OutputTokens = u.CompletionTokens
+			// Streaming usage arrives (at most) on the final chunk per LLM call;
+			// track within this stream and add once at EOF so multi-step tool turns
+			// accumulate accurately across LLM calls.
+			streamIn = u.PromptTokens
+			streamCached = u.PromptTokenDetails.CachedTokens
+			streamOut = u.CompletionTokens
 		}
+		if chunk.Extra != nil {
+			if c, ok := chunk.Extra["cost_usd"].(float64); ok && c > 0 {
+				streamCost = c
+			}
+			applyExtraTelemetry(chunk, res, false)
+		}
+	}
+}
+
+func applyExtraTelemetry(msg *schema.Message, res *TurnResult, addCost bool) {
+	if msg == nil || res == nil || msg.Extra == nil {
+		return
+	}
+	if addCost {
+		if c, ok := msg.Extra["cost_usd"].(float64); ok && c > 0 {
+			res.CostUSD += c
+		}
+	}
+	if p, ok := msg.Extra["provider"].(string); ok && p != "" {
+		res.Provider = p
+	}
+	if rm, ok := msg.Extra["resolved_model"].(string); ok && rm != "" {
+		res.ResolvedModel = rm
 	}
 }
 
@@ -517,6 +588,18 @@ func tokenUsage(msg *schema.Message) *schema.TokenUsage {
 		return nil
 	}
 	return msg.ResponseMeta.Usage
+}
+
+func aciPromptInfo(ev *adk.AgentEvent) *aci.DocApprovalPrompt {
+	if ev == nil || ev.Action == nil || ev.Action.Interrupted == nil || len(ev.Action.Interrupted.InterruptContexts) == 0 {
+		return nil
+	}
+	for c := ev.Action.Interrupted.InterruptContexts[0]; c != nil; c = c.Parent {
+		if info, ok := c.Info.(*aci.DocApprovalPrompt); ok {
+			return info
+		}
+	}
+	return nil
 }
 
 func editPromptInfo(ev *adk.AgentEvent) *EditPromptInfo {
@@ -642,6 +725,11 @@ func (s *Session) SendContent(ctx context.Context, userText string, attachments 
 			suffix.WriteString("\n" + m)
 		}
 	}
+	if s.Harness.ACI != nil && (s.Config.ACIMode == ACIKeyword || s.Config.ACIMode == ACINLRouter) {
+		if adv := buildAdvisoryReminder(ctx, s.Harness.ACI, userText); adv != "" {
+			suffix.WriteString("\n" + adv)
+		}
+	}
 	msgs = appendToLastUser(msgs, suffix.String())
 	if len(attachments) > 0 {
 		for i := len(msgs) - 1; i >= 0; i-- {
@@ -675,7 +763,8 @@ func (s *Session) SendContent(ctx context.Context, userText string, attachments 
 	s.publish(control.HarnessEvent{Kind: control.EventTurnStarted, TurnID: turnID})
 	start := time.Now()
 	iter := s.Harness.Runner.Run(turnCtx, msgs, adk.WithCheckPointID(cpID))
-	runErr := s.consume(turnCtx, iter, res)
+	runErr := s.consume(turnCtx, iter, res, start)
+	res.TotalLatencyMs = time.Since(start).Milliseconds()
 
 	if res.PendingApproval != nil {
 		s.mu.Lock()
@@ -753,8 +842,16 @@ func (s *Session) RespondApproval(ctx context.Context, interruptID string, appro
 	res := &TurnResult{TurnID: turnID}
 	start := time.Now()
 
+	isACI := false
+	if pend != nil {
+		isACI = pend.IsACI
+	}
+	var targetPayload any = &ApprovalDecision{Approved: approved}
+	if isACI {
+		targetPayload = &aci.DocApprovalDecision{Approved: approved}
+	}
 	iter, err := s.Harness.Runner.ResumeWithParams(ctx, cpID, &adk.ResumeParams{
-		Targets: map[string]any{interruptID: &ApprovalDecision{Approved: approved}},
+		Targets: map[string]any{interruptID: targetPayload},
 	})
 	if err != nil {
 		_ = s.Harness.Trace.Record(tx.TraceEvent{
@@ -765,7 +862,8 @@ func (s *Session) RespondApproval(ctx context.Context, interruptID string, appro
 		return nil, err
 	}
 	s.publish(control.HarnessEvent{Kind: control.EventTurnStarted, TurnID: turnID})
-	runErr := s.consume(ctx, iter, res)
+	runErr := s.consume(ctx, iter, res, start)
+	res.TotalLatencyMs = time.Since(start).Milliseconds()
 
 	if res.PendingApproval != nil {
 		// Paused again on a further interrupt; checkpoint stays resumable.
@@ -838,6 +936,65 @@ func (s *Session) History() ([]tx.SessionEntry, error) {
 
 func (s *Session) TraceSummary() (tx.TraceSummary, error) {
 	return s.Harness.Trace.Summarize()
+}
+
+// PatchDraftWidget recomputes a session-scoped Chat trial widget (0 LLM calls)
+// without touching the formal .asterml document.
+func (s *Session) PatchDraftWidget(draftID string, patch map[string]any) (*aci.DraftWidget, error) {
+	if s.Harness == nil || s.Harness.ACI == nil {
+		return nil, codedErr("NO_ACI_SERVICE", "ACI service is not enabled on this session", "open session with ACIMode enabled")
+	}
+	return s.Harness.ACI.RecomputeDraftWidget(draftID, patch)
+}
+
+// CommitDraftWidget promotes a Chat trial DraftWidget into the formal .asterml
+// document via HarnessGate after explicit user confirmation (B4).
+func (s *Session) CommitDraftWidget(ctx context.Context, draftID string) (aci.Response, error) {
+	if s.Harness == nil || s.Harness.ACI == nil {
+		return aci.Response{}, codedErr("NO_ACI_SERVICE", "ACI service is not enabled on this session", "open session with ACIMode enabled")
+	}
+	resp := s.Harness.ACI.CommitDraftWidget(ctx, draftID, s.docHash())
+	return resp, nil
+}
+
+// DraftWidgetsSnapshot returns all Chat trial widgets stored in this session.
+func (s *Session) DraftWidgetsSnapshot() []*aci.DraftWidget {
+	if s.Harness == nil || s.Harness.Drafts == nil {
+		return nil
+	}
+	return s.Harness.Drafts.List()
+}
+
+func buildAdvisoryReminder(ctx context.Context, svc *aci.Service, userQuery string) string {
+	adv := svc.Advisor()
+	if adv == nil || !adv.Available() {
+		adv = aci.KeywordAdvisor{}
+	}
+	cat := aci.ToolCatalog()
+	cands := make([]aci.ToolRankItem, 0, len(cat))
+	for _, c := range cat {
+		cands = append(cands, aci.ToolRankItem{
+			ToolName:  c.ToolName,
+			Component: strings.Join(c.Components, ","),
+		})
+	}
+	ranked := adv.RankTools(ctx, userQuery, cands, 3)
+	var b strings.Builder
+	b.WriteString("<semantic-assist advisor=\"" + adv.Name() + "\">\n")
+	b.WriteString("ADVISORY ONLY (non-binding): all 12 Scientific ACI tools and read/edit/calc/viz remain directly callable.\n")
+	if sel := svc.ActiveSelection(); sel != "" {
+		b.WriteString("ActiveSelection: " + sel + "\n")
+	}
+	for _, r := range ranked {
+		exs := adv.RecommendExamples(ctx, r.ToolName, userQuery, 1)
+		if len(exs) > 0 {
+			b.WriteString(fmt.Sprintf("- Suggested: %s (score=%.2f) e.g. %s\n", r.ToolName, r.Score, exs[0]))
+		} else {
+			b.WriteString(fmt.Sprintf("- Suggested: %s (score=%.2f)\n", r.ToolName, r.Score))
+		}
+	}
+	b.WriteString("</semantic-assist>")
+	return b.String()
 }
 
 func (s *Session) Close() {

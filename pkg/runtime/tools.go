@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/cloudwego/eino/components/tool"
@@ -116,28 +117,52 @@ func (tt *toolTelemetry) preCheck(toolName string) error {
 	return nil
 }
 
+var runtimeCallSeq atomic.Int64
+
 func (tt *toolTelemetry) record(toolName, argsJSON string, start time.Time, err error) error {
-	return tt.recordSource(toolName, argsJSON, start, "", "", "", err)
+	return tt.recordFull(toolName, argsJSON, start, "", "", "", "", false, nil, err)
 }
 
 func (tt *toolTelemetry) recordSource(toolName, argsJSON string, start time.Time, sourceID, sourceLabel, sourceURI string, err error) error {
+	return tt.recordFull(toolName, argsJSON, start, "", sourceID, sourceLabel, sourceURI, false, nil, err)
+}
+
+func (tt *toolTelemetry) recordOutput(toolName, argsJSON string, start time.Time, outStr string, txCommitted bool, txAffectedIDs []string, err error) error {
+	return tt.recordFull(toolName, argsJSON, start, outStr, "", "", "", txCommitted, txAffectedIDs, err)
+}
+
+func (tt *toolTelemetry) recordFull(toolName, argsJSON string, start time.Time, outStr, sourceID, sourceLabel, sourceURI string, txCommitted bool, txAffectedIDs []string, err error) error {
 	durMs := time.Since(start).Milliseconds()
 	errCode := ""
 	if err != nil {
 		errCode = err.Error()
 	}
+	if len(outStr) > 8192 {
+		outStr = outStr[:8192] + "..."
+	}
+	trimArgs := argsJSON
+	if len(trimArgs) > 4096 {
+		trimArgs = trimArgs[:4096] + "..."
+	}
+	callID := fmt.Sprintf("rt-%d", runtimeCallSeq.Add(1))
 	if tt != nil && tt.Bus != nil {
 		sessionID, turnID := tt.activeTurn()
 		tt.Bus.Publish(control.HarnessEvent{
-			Kind:        control.EventToolResult,
-			SessionID:   sessionID,
-			TurnID:      turnID,
-			ToolName:    toolName,
-			SourceID:    sourceID,
-			SourceLabel: sourceLabel,
-			SourceURI:   sourceURI,
-			IsError:     err != nil,
-			Error:       errCode,
+			Kind:          control.EventToolResult,
+			SessionID:     sessionID,
+			TurnID:        turnID,
+			ToolName:      toolName,
+			CallID:        callID,
+			ToolArgsJSON:  trimArgs,
+			DurationMs:    durMs,
+			TxCommitted:   txCommitted,
+			TxAffectedIDs: append([]string(nil), txAffectedIDs...),
+			ToolOutput:    outStr,
+			SourceID:      sourceID,
+			SourceLabel:   sourceLabel,
+			SourceURI:     sourceURI,
+			IsError:       err != nil,
+			Error:         errCode,
 		})
 	}
 	if tt != nil && tt.Trace != nil {
@@ -438,7 +463,7 @@ func (t *CalcTool) InvokableRun(_ context.Context, argsJSON string, _ ...tool.Op
 			results = append(results, final)
 		}
 		b, _ := json.Marshal(map[string]any{"steps": results, "final": final})
-		return string(b), t.Telemetry.record("calc", argsJSON, start, nil)
+		return string(b), t.Telemetry.recordOutput("calc", argsJSON, start, string(b), false, nil, nil)
 	}
 	if req.Expr == "" {
 		return "", t.Telemetry.record("calc", argsJSON, start, codedErr("INVALID_ARGS", "expr is required", `set expr, e.g. "4 * 100 uL"`))
@@ -453,7 +478,7 @@ func (t *CalcTool) InvokableRun(_ context.Context, argsJSON string, _ ...tool.Op
 			return "", t.Telemetry.record("calc", argsJSON, start, err)
 		}
 		b, _ := json.Marshal(map[string]any{"formatted": res.Formatted, "base": res.Base, "dim": res.Dim})
-		return string(b), t.Telemetry.record("calc", argsJSON, start, nil)
+		return string(b), t.Telemetry.recordOutput("calc", argsJSON, start, string(b), false, nil, nil)
 	}
 	vars := make(map[string]scimath.Quantity, len(req.Vars))
 	for k, v := range req.Vars {
@@ -476,7 +501,7 @@ func (t *CalcTool) InvokableRun(_ context.Context, argsJSON string, _ ...tool.Op
 		formatted = f
 	}
 	b, _ := json.Marshal(map[string]any{"formatted": formatted, "base": q.Base, "dim": q.Dim.String()})
-	return string(b), t.Telemetry.record("calc", argsJSON, start, nil)
+	return string(b), t.Telemetry.recordOutput("calc", argsJSON, start, string(b), false, nil, nil)
 }
 
 func validateCalcSteps(steps []struct {
@@ -1021,27 +1046,31 @@ func (t *EditTool) InvokableRun(ctx context.Context, argsJSON string, _ ...tool.
 			return "", fmt.Errorf("decode edit interrupt ops: %w", err)
 		}
 	}
+	usedArgs := argsJSON
+	if strings.TrimSpace(usedArgs) == "" && len(st.OpsJSON) > 0 {
+		usedArgs = string(st.OpsJSON)
+	}
 	isResume, hasData, ans := tool.GetResumeContext[*ApprovalDecision](ctx)
 	if !isResume || !hasData || !ans.Approved {
-		return "edit_declined_by_user", t.Telemetry.record("edit", argsJSON, start, nil)
+		return "edit_declined_by_user", t.Telemetry.recordOutput("edit", usedArgs, start, "edit_declined_by_user", false, nil, nil)
 	}
 	if t.Docs != nil {
 		res, err := t.Docs.CommitEdit(st.ExpectedHash, st.IdempotencyKey, ops)
 		if err != nil {
-			return "", t.Telemetry.record("edit", argsJSON, start, err)
+			return "", t.Telemetry.record("edit", usedArgs, start, err)
 		}
 		out, _ := json.Marshal(res)
-		return string(out), t.Telemetry.record("edit", argsJSON, start, nil)
+		return string(out), t.Telemetry.recordOutput("edit", usedArgs, start, string(out), true, res.AffectedIDs, nil)
 	}
 	prevApprove := t.Gate.ApproveFn
 	t.Gate.ApproveFn = func(string) bool { return true }
 	res, err := t.Gate.ExecuteEdit(t.Doc, st.ExpectedHash, st.IdempotencyKey, ops)
 	t.Gate.ApproveFn = prevApprove
 	if err != nil {
-		return "", t.Telemetry.record("edit", argsJSON, start, err)
+		return "", t.Telemetry.record("edit", usedArgs, start, err)
 	}
 	out, _ := json.Marshal(res)
-	return string(out), t.Telemetry.record("edit", argsJSON, start, nil)
+	return string(out), t.Telemetry.recordOutput("edit", usedArgs, start, string(out), true, res.AffectedIDs, nil)
 }
 
 func (t *EditTool) runLedgerEdit(argsJSON string, start time.Time, uri string, ops []tx.EditOp) (string, error) {

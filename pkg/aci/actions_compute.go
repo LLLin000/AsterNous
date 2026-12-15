@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"strings"
 
 	"github.com/LLLin000/AsterCore/scimath"
@@ -253,7 +254,26 @@ func (s *Service) CalculateSeeding(_ context.Context, req CalculateSeedingReq) R
 	}
 }
 
+func volumeToUL(v float64, unit string) float64 {
+	if v <= 0 {
+		return 0
+	}
+	switch strings.ToLower(strings.TrimSpace(unit)) {
+	case "", "ul", "µl", "μl":
+		return v
+	case "ml":
+		return v * 1000
+	case "l":
+		return v * 1e6
+	case "nl":
+		return v * 1e-3
+	default:
+		return v
+	}
+}
+
 func (s *Service) PrepareSolution(_ context.Context, req PrepareSolutionReq) Response {
+	explicitFinalUL := volumeToUL(req.FinalVolume, req.FinalVolumeUnit)
 	var resolvedWells []string
 	if strings.TrimSpace(req.PlateID) != "" {
 		_, doc, _, _, err := s.readSourceAndDoc()
@@ -265,6 +285,22 @@ func (s *Service) PrepareSolution(_ context.Context, req PrepareSolutionReq) Res
 			return errorResp("prepare_solution", "TARGET_RESOLVE_ERROR", err.Error(), "verify plate_id and target_scope")
 		}
 		resolvedWells = wells
+		// Rule A (generic SCOPE_CONFLICT): explicit target_count or explicit final_volume cannot silently
+		// diverge from the resolved plate well scope.
+		if len(resolvedWells) > 0 {
+			if req.TargetCount > 0 && req.TargetCount != len(resolvedWells) {
+				return blockedResp("prepare_solution", "SCOPE_CONFLICT",
+					fmt.Sprintf("explicit target_count=%d conflicts with resolved plate scope (%d wells on %s)", req.TargetCount, len(resolvedWells), req.PlateID),
+					"pass target_scope='specific_groups' with group_ids or explicit_wells, or omit plate_id for manual target_count")
+			}
+			scopeTotalUL := float64(len(resolvedWells)) * req.VolumePerTargetUL * (1 + req.OveragePct/100)
+			if explicitFinalUL > 0 && req.VolumePerTargetUL > 0 && math.Abs(scopeTotalUL-explicitFinalUL)/math.Max(scopeTotalUL, explicitFinalUL) > 0.02 {
+				return blockedResp("prepare_solution", "SCOPE_CONFLICT",
+					fmt.Sprintf("explicit final_volume=%.4g uL conflicts with resolved plate scope (%d wells x %.4g uL x (1+%.4g%%) = %.4g uL on %s)",
+						explicitFinalUL, len(resolvedWells), req.VolumePerTargetUL, req.OveragePct, scopeTotalUL, req.PlateID),
+					"specify target_scope='specific_groups' with group_ids (or explicit_wells) matching the target subset, or omit plate_id for standalone preparation")
+			}
+		}
 		if req.TargetCount <= 0 {
 			req.TargetCount = len(wells)
 		}
@@ -285,8 +321,21 @@ func (s *Service) PrepareSolution(_ context.Context, req PrepareSolutionReq) Res
 	title := firstNonEmptyStr(req.Title, "Working Solution Prep")
 
 	if mode == "ratio_dilution" || mode == "simple_dilution" {
-		if req.TargetCount <= 0 {
-			req.TargetCount = 1
+		// Rule B: never silently fall back to 1 well when per-target volume is given without target_count.
+		if len(resolvedWells) == 0 {
+			switch {
+			case req.VolumePerTargetUL > 0 && req.TargetCount <= 0:
+				return blockedResp("prepare_solution", "MISSING_TARGET_COUNT",
+					"ratio_dilution with volume_per_target_ul requires explicit target_count > 0 (or plate_id scope); refusing to silently default to 1 target",
+					"specify target_count > 0, bind a plate_id scope, or omit volume_per_target_ul and supply final_volume alone for total-volume dilution")
+			case req.VolumePerTargetUL <= 0 && explicitFinalUL > 0:
+				req.VolumePerTargetUL = explicitFinalUL
+				req.TargetCount = 1
+			case req.VolumePerTargetUL <= 0 && explicitFinalUL <= 0:
+				return blockedResp("prepare_solution", "INVALID_INPUT",
+					"ratio_dilution requires either (volume_per_target_ul + target_count) or final_volume",
+					"provide per-target volume with target_count, or a total final_volume")
+			}
 		}
 		in := scimath.RatioDilutionInput{
 			RatioDenom:        req.RatioDenom,

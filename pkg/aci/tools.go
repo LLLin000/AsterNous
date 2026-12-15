@@ -368,17 +368,17 @@ func BuildTools(svc *Service, th *TelemetryHooks) []tool.BaseTool {
 				"stock_name":           {Type: schema.String},
 				"diluent_name":         {Type: schema.String},
 				"ratio_denom":          {Type: schema.Number, Desc: "N in 1:N simple dilution (e.g. 200)"},
-				"volume_per_target_ul": {Type: schema.Number},
-				"target_count":         {Type: schema.Integer},
+				"volume_per_target_ul": {Type: schema.Number, Desc: "Per-target working volume in uL; manual mode requires target_count > 0 (or plate_id scope)"},
+				"target_count":         {Type: schema.Integer, Desc: "Target well/sample count (required for per-target manual dilution; must match plate scope if plate_id is passed)"},
 				"overage_pct":          {Type: schema.Number},
-				"plate_id":             {Type: schema.String},
-				"target_scope":         {Type: schema.String},
+				"plate_id":             {Type: schema.String, Desc: "Optional plate ID; pass target_scope='specific_groups'+group_ids or explicit_wells when targeting a subset (mismatched final_volume triggers SCOPE_CONFLICT)"},
+				"target_scope":         {Type: schema.String, Desc: "all_occupied_wells | cell_seeded_wells | specific_groups | explicit_selection"},
 				"group_ids":            {Type: schema.Array, ElemInfo: &schema.ParameterInfo{Type: schema.String}},
 				"stock_conc":           {Type: schema.Number},
 				"stock_unit":           {Type: schema.String},
 				"target_conc":          {Type: schema.Number},
 				"target_unit":          {Type: schema.String},
-				"final_volume":         {Type: schema.Number},
+				"final_volume":         {Type: schema.Number, Desc: "Total working volume (must match resolved plate scope if both plate_id and volume_per_target_ul are provided)"},
 				"final_volume_unit":    {Type: schema.String},
 				"mw":                   {Type: schema.Number, Desc: "Molecular weight (g/mol) when converting mass <-> molar concentration"},
 				"commit":               {Type: schema.Boolean, Desc: "Default false (chat_draft); set true to commit calculator to formal document"},
@@ -628,7 +628,12 @@ func (t *aciReadOnlyTool) InvokableRun(ctx context.Context, argsJSON string, _ .
 	if !resp.OK && resp.Error != nil && resp.Status == StatusError {
 		toolErr = fmt.Errorf("[%s] %s", resp.Error.Code, resp.Error.Message)
 	}
-	return out, t.th.record(t.name, argsJSON, start, out, toolErr)
+	txCommitted := resp.OK && resp.Status == StatusCommitted && resp.Delta != nil
+	var txAffected []string
+	if txCommitted {
+		txAffected = resp.Delta.AffectedIDs
+	}
+	return out, t.th.recordTx(t.name, argsJSON, start, out, txCommitted, txAffected, toolErr)
 }
 
 type aciMutatingTool struct {

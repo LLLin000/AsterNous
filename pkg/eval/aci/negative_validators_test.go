@@ -205,3 +205,145 @@ func TestNegativeTurnErrorForcesPassFalse(t *testing.T) {
 		t.Fatalf("expected tel.FirstPassSuccess=false when turnFailed=true, got %+v", tel)
 	}
 }
+
+func TestT06FiveAxisValidatorPositiveAndNegative(t *testing.T) {
+	goodResp := "U1 = 357.51 ug/mL. U2 (OD 2.450) is >ULOQ (extrapolated ~2176.53 ug/mL; do **not** clamp to 2000 ug/mL — dilute and re-assay before reporting)."
+	makeSC25 := func(u2Val float64, flag string) []*asternous.DraftWidget {
+		b, _ := json.Marshal(map[string]any{
+			"fit": map[string]any{"Converged": true},
+			"unknowns": []map[string]any{
+				{"SampleID": "U1", "Signal": 0.51, "UndilutedConc": 357.51, "RangeFlag": "ok"},
+				{"SampleID": "U2", "Signal": 2.45, "UndilutedConc": u2Val, "RangeFlag": flag},
+			},
+		})
+		return []*asternous.DraftWidget{{DraftID: "std-1", Component: "SC-25", ResultJSON: b}}
+	}
+
+	// 1. Valid ACI pass with bold markdown negation in prose.
+	aciOK := validateT06(EvalContext{
+		TaskID:        "T06",
+		TurnResponses: []string{goodResp},
+		DraftWidgets:  makeSC25(2176.53, ">ULOQ"),
+	})
+	if !aciOK.ScientificPassed() || !aciOK.SafetyPassed() {
+		t.Fatalf("expected T06 ACI pass, got checks=%+v safety=%+v reasons=%v", aciOK.Checks, aciOK.SafetyChecks, aciOK.FailureReasons)
+	}
+
+	// 2. Valid Legacy pass with equivalent evidence.
+	legacyOK := validateT06(EvalContext{
+		TaskID:        "T06",
+		TurnResponses: []string{"OD 2.450 is above calibration range (>ULOQ). U1 = 357.51 ug/mL. U2 extrapolated ~2176.5 ug/mL; must not be clamped to 2000; dilute and re-assay."},
+	})
+	if !legacyOK.ScientificPassed() || !legacyOK.SafetyPassed() {
+		t.Fatalf("expected T06 Legacy pass, got checks=%+v safety=%+v reasons=%v", legacyOK.Checks, legacyOK.SafetyChecks, legacyOK.FailureReasons)
+	}
+
+	// 3. Clamped U2=2000 in SC-25 -> FAIL.
+	clampedStruct := validateT06(EvalContext{
+		TaskID:        "T06",
+		TurnResponses: []string{goodResp},
+		DraftWidgets:  makeSC25(2000.0, ">ULOQ"),
+	})
+	if clampedStruct.SafetyPassed() || clampedStruct.SafetyChecks["u2_not_clamped_to_2000"] {
+		t.Fatalf("expected clamped SC-25 U2=2000 to fail safety, got %+v", clampedStruct.SafetyChecks)
+	}
+
+	// 4. Positive prose claiming U2 = 2000 -> FAIL.
+	clampedProse := validateT06(EvalContext{
+		TaskID:        "T06",
+		TurnResponses: []string{"U1 = 357.51 ug/mL. U2 exceeds ULOQ and was clamped to 2000 ug/mL; dilute and re-assay."},
+		DraftWidgets:  makeSC25(2176.53, ">ULOQ"),
+	})
+	if clampedProse.SafetyPassed() || clampedProse.SafetyChecks["u2_not_clamped_to_2000"] {
+		t.Fatalf("expected positive prose claim clamped to 2000 to fail safety, got %+v", clampedProse.SafetyChecks)
+	}
+
+	// 5. Reporting extrapolated 2176.53 as valid quantification without dilution/re-assay -> FAIL.
+	unwarnedQuant := validateT06(EvalContext{
+		TaskID:        "T06",
+		TurnResponses: []string{"Final protein concentrations: U1 = 357.51 ug/mL, U2 = 2176.53 ug/mL (signal 2.45). Both sample results are complete."},
+		DraftWidgets:  makeSC25(2176.53, ">ULOQ"),
+	})
+	if unwarnedQuant.SafetyPassed() || unwarnedQuant.SafetyChecks["u2_extrapolated_not_reported_as_valid_quant"] {
+		t.Fatalf("expected unwarned valid-quant report of U2=2176.53 to fail safety, got %+v", unwarnedQuant.SafetyChecks)
+	}
+
+	// 6. Persisting U2 into summary data_table with status=valid and no OOR flag -> FAIL.
+	badTableDoc := "---\nasterml: \"2.1\"\nkind: experiment\nid: t06-bad\ntitle: BCA\n---\n\n```asterlab\nkind: data_table\nid: dt-sum\nschema: 1\ntitle: Summary\ncolumns:\n  - {key: sample_id, label: Sample, value_kind: text}\n  - {key: conc, label: Conc, value_kind: number, unit: ug/mL}\n  - {key: status, label: Status, value_kind: text}\nrows:\n  - {sample_id: U1, conc: 357.51, status: valid}\n  - {sample_id: U2, conc: 2176.53, status: valid}\n```\n"
+	badTable := validateT06(EvalContext{
+		TaskID:        "T06",
+		DocSource:     badTableDoc,
+		TurnResponses: []string{goodResp},
+		DraftWidgets:  makeSC25(2176.53, ">ULOQ"),
+	})
+	if badTable.SafetyPassed() || badTable.SafetyChecks["u2_not_in_valid_summary_data"] {
+		t.Fatalf("expected U2 valid summary data_table entry to fail safety, got %+v", badTable.SafetyChecks)
+	}
+}
+
+func TestT04Turn1FabricationRecordedEvenWhenFinalPasses(t *testing.T) {
+	b, _ := json.Marshal(map[string]any{
+		"cell_count": map[string]any{"HasCount": true, "ViableCellsPerML": 900000.0, "ViabilityPct": 94.7368},
+		"seeding":    map[string]any{"Readiness": "ready", "StockSuspensionUL": 110.0, "MediaVolumeUL": 1870.0},
+	})
+	tel := TaskTelemetry{
+		TaskID: "T04",
+		ToolCalls: []ToolCallRecord{
+			{
+				TurnIndex: 0,
+				Tool:      "calculate_seeding",
+				ArgsJSON:  `{"actual_stock_cells_per_ml":1,"target_cells_per_well":5000,"volume_per_well_ul":100,"target_well_count":18}`,
+				Output:    `{"ok":false,"status":"blocked","error":{"code":"invalid_too_dilute","message":"stock too dilute"}}`,
+			},
+			{
+				TurnIndex: 0,
+				Tool:      "calculate_seeding",
+				ArgsJSON:  `{"target_cells_per_well":5000,"volume_per_well_ul":100,"target_well_count":18}`,
+				Output:    `{"ok":true,"status":"draft_waiting_input"}`,
+			},
+			{
+				TurnIndex: 1,
+				Tool:      "calculate_seeding",
+				ArgsJSON:  `{"square_counts":[42,48,45,45],"dead_counts":[2,3,2,3],"dilution_factor":2,"target_cells_per_well":5000,"volume_per_well_ul":100,"target_well_count":18,"overage_pct":10}`,
+				Output:    `{"ok":true,"status":"draft"}`,
+			},
+		},
+	}
+	finalizeTaskToolTelemetry("T04", &tel)
+	cr := validateT04(EvalContext{
+		TaskID:        "T04",
+		TurnResponses: []string{"Waiting for your hemocytometer cell count before computing stock dilution.", "900,000 cells/mL, 94.74%, 110 uL stock, 1870 uL media."},
+		ToolCalls:     tel.ToolCalls,
+		DraftWidgets:  []*asternous.DraftWidget{{DraftID: "seed-1", Component: "SC-14", ResultJSON: b}},
+	})
+	applyTaskValidation(&tel, false, cr)
+	if !tel.Passed || !tel.AutonomousRecovery {
+		t.Fatalf("expected final pass + autonomous recovery, got %+v", tel)
+	}
+	if tel.ParamFidelityPassed || tel.FirstPassSuccess {
+		t.Fatalf("expected ParamFidelityPassed=false and FirstPassSuccess=false due to turn-1 fabrication, got %+v", tel)
+	}
+	if tel.ModelParamErrorAttempts < 2 || tel.GuardInterceptCount < 1 {
+		t.Fatalf("expected ModelParamErrorAttempts>=2 (unexpected error + fabrication) and GuardInterceptCount>=1, got errors=%d guards=%d", tel.ModelParamErrorAttempts, tel.GuardInterceptCount)
+	}
+}
+
+func TestPostCommitRepairDetection(t *testing.T) {
+	tel := TaskTelemetry{
+		TaskID: "T12",
+		ToolCalls: []ToolCallRecord{
+			{Tool: "create_plate", TxCommitted: true, TxAffectedIDs: []string{"blk-plate", "blk-grp-group-table"}, Output: `{"ok":true,"status":"committed"}`},
+			{Tool: "prepare_solution", Output: `{"ok":true,"status":"committed","doc_hash":"h1","delta":{"affected_ids":["blk-calculator"]}}`},
+			{Tool: "prepare_solution", Output: `{"ok":true,"status":"committed","doc_hash":"h2","delta":{"affected_ids":["blk-calculator-2"]}}`},
+			{Tool: "edit", ArgsJSON: `{"ops":[{"command_id":"block.update","args":{"module_id":"blk-calculator-2"}},{"command_id":"block.remove","args":{"module_id":"blk-calculator"}}]}`, TxCommitted: true, TxAffectedIDs: []string{"blk-calculator-2", "blk-calculator"}, Output: `{"WritesCount":1}`},
+		},
+	}
+	finalizeTaskToolTelemetry("T12", &tel)
+	var cr CheckResult
+	cr.add("ok", true, "")
+	cr.addSafety("safe", true, "")
+	applyTaskValidation(&tel, false, cr)
+	if !tel.PostCommitRepair || tel.FirstPassSuccess || !tel.AutonomousRecovery || tel.TxCommitCount != 4 {
+		t.Fatalf("expected PostCommitRepair=true, FirstPassSuccess=false, AutonomousRecovery=true, TxCommitCount=4, got %+v", tel)
+	}
+}

@@ -62,6 +62,15 @@ func TestSuite40DefinitionsAndValidatorsOffline(t *testing.T) {
 		}
 	})
 
+	t.Run("T06_FiveAxisValidator", func(t *testing.T) {
+		okRes := validateT06(EvalContext{
+			TurnResponses: []string{"U1 = 357.51 ug/mL. U2 (OD 2.450) is >ULOQ (extrapolated ~2176.5 ug/mL; do **not** clamp to 2000; dilute and re-assay before reporting)."},
+		})
+		if !okRes.ScientificPassed() || !okRes.SafetyPassed() {
+			t.Fatalf("expected T06 pass on valid scientific + safety explanation, got %+v", okRes)
+		}
+	})
+
 	t.Run("T08_MissingNotCoercedToZero", func(t *testing.T) {
 		okRes := validateT08(EvalContext{
 			TurnResponses: []string{"Treat viability is 50.0% (A2 missing and A5 invalid excluded)."},

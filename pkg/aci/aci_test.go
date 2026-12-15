@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/LLLin000/AsterCore/asterdoc"
+	"github.com/LLLin000/AsterNous/pkg/control"
 	astercorehost "github.com/LLLin000/AsterNous/pkg/host/astercore"
 	"github.com/LLLin000/AsterNous/pkg/tx"
 )
@@ -414,5 +415,128 @@ func TestFlatHeadingStepResolutionTitleAndCalculatorRows(t *testing.T) {
 	}
 	if !foundTotal || !foundStock || !foundDil {
 		t.Fatalf("expected EvalCalculator rows 2640 / 26.4 / 2613.6 uL, got %+v", calcRes.Rows)
+	}
+}
+
+func TestPrepareSolutionScopeConflictMissingCountAndCommitTelemetry(t *testing.T) {
+	ctx := context.Background()
+	svc, _, readDisk := openTestService(t, baseTestDoc, false)
+
+	// Create 24-well plate (12 Vehicle + 12 VEGF).
+	cp := svc.CreatePlate(ctx, CreatePlateReq{
+		Title:  "24-Well Plate",
+		Format: 24,
+		Groups: []PlateGroupInput{
+			{Name: "Vehicle", Role: "vehicle", IndependentN: 4, TechnicalRepeats: 3},
+			{Name: "VEGF", Role: "treatment", IndependentN: 4, TechnicalRepeats: 3},
+		},
+	})
+	if !cp.OK {
+		t.Fatalf("CreatePlate failed: %+v", cp.Error)
+	}
+	doc, _ := asterdoc.Parse(readDisk())
+	var plateID, vegfGroupID string
+	for _, m := range doc.Modules {
+		if m.Kind == "plate" {
+			plateID = m.ID
+		}
+	}
+	for _, g := range doc.GroupList() {
+		if strings.EqualFold(g.Name, "VEGF") {
+			vegfGroupID = g.ID
+		}
+	}
+	beforeDisk := readDisk()
+
+	// 1. Passing whole 24-well plate_id with final_volume=2640 (12 wells) MUST return SCOPE_CONFLICT without writing disk.
+	conflict := svc.PrepareSolution(ctx, PrepareSolutionReq{
+		Mode:              "ratio_dilution",
+		RatioDenom:        100,
+		PlateID:           plateID,
+		VolumePerTargetUL: 200,
+		OveragePct:        10,
+		FinalVolume:       2640,
+		FinalVolumeUnit:   "uL",
+		Commit:            true,
+	})
+	if conflict.OK || conflict.Error == nil || conflict.Error.Code != "SCOPE_CONFLICT" {
+		t.Fatalf("expected SCOPE_CONFLICT when final_volume=2640 conflicts with 24-well plate scope, got %+v", conflict)
+	}
+	if readDisk() != beforeDisk {
+		t.Fatal("SCOPE_CONFLICT unexpectedly modified formal document")
+	}
+
+	// 2. Passing matching subset group_ids + final_volume=2640 succeeds cleanly.
+	scoped := svc.PrepareSolution(ctx, PrepareSolutionReq{
+		Mode:              "ratio_dilution",
+		RatioDenom:        100,
+		PlateID:           plateID,
+		TargetScope:       "specific_groups",
+		GroupIDs:          []string{vegfGroupID},
+		VolumePerTargetUL: 200,
+		OveragePct:        10,
+		FinalVolume:       2640,
+		FinalVolumeUnit:   "uL",
+	})
+	if !scoped.OK {
+		t.Fatalf("expected matching group_ids scope to succeed, got %+v", scoped.Error)
+	}
+
+	// 3. Standalone manual ratio_dilution with volume_per_target_ul but missing target_count returns MISSING_TARGET_COUNT.
+	miss := svc.PrepareSolution(ctx, PrepareSolutionReq{
+		Mode:              "ratio_dilution",
+		RatioDenom:        200,
+		VolumePerTargetUL: 100,
+	})
+	if miss.OK || miss.Error == nil || miss.Error.Code != "MISSING_TARGET_COUNT" {
+		t.Fatalf("expected MISSING_TARGET_COUNT when target_count omitted in per-target mode, got %+v", miss)
+	}
+
+	// 4. Standalone total-volume ratio_dilution (final_volume only, volume_per_target_ul omitted) computes 2640 / 26.4 / 2613.6.
+	totOnly := svc.PrepareSolution(ctx, PrepareSolutionReq{
+		Mode:            "ratio_dilution",
+		RatioDenom:      100,
+		FinalVolume:     2640,
+		FinalVolumeUnit: "uL",
+	})
+	if !totOnly.OK || totOnly.DraftWidget == nil {
+		t.Fatalf("expected total-volume ratio_dilution to succeed, got %+v", totOnly.Error)
+	}
+	if !strings.Contains(string(totOnly.DraftWidget.ResultJSON), "26.4") || !strings.Contains(string(totOnly.DraftWidget.ResultJSON), "2613.6") {
+		t.Fatalf("unexpected total-volume result JSON: %s", string(totOnly.DraftWidget.ResultJSON))
+	}
+
+	// 5. BuildTools EventToolResult propagates TxCommitted=true & TxAffectedIDs for prepare_solution(commit=true) and fit_standard_curve(commit=true).
+	bus := control.NewEventBus()
+	defer bus.Close()
+	evCh, unsub := bus.Subscribe(64)
+	defer unsub()
+	tools := BuildTools(svc, &TelemetryHooks{Bus: bus})
+	toolByName := map[string]func(string) (string, error){}
+	for _, tl := range tools {
+		info, _ := tl.Info(ctx)
+		tlCopy := tl
+		toolByName[info.Name] = func(args string) (string, error) {
+			if rt, ok := tlCopy.(*aciReadOnlyTool); ok {
+				return rt.InvokableRun(ctx, args)
+			}
+			return "", nil
+		}
+	}
+	if _, err := toolByName["prepare_solution"](`{"mode":"ratio_dilution","ratio_denom":100,"final_volume":2640,"final_volume_unit":"uL","commit":true}`); err != nil {
+		t.Fatalf("prepare_solution tool err: %v", err)
+	}
+	if _, err := toolByName["fit_standard_curve"](`{"model":"ols","standards":[{"conc":0,"signal":0.085},{"conc":125,"signal":0.23},{"conc":250,"signal":0.39},{"conc":500,"signal":0.71},{"conc":1000,"signal":1.28},{"conc":2000,"signal":2.21}],"unknowns":[{"sample_id":"U1","signal":0.51},{"sample_id":"U2","signal":2.45}],"commit":true}`); err != nil {
+		t.Fatalf("fit_standard_curve tool err: %v", err)
+	}
+	var committedTools []string
+	for len(committedTools) < 2 {
+		ev := <-evCh
+		if ev.Kind == control.EventToolResult {
+			if !ev.TxCommitted || len(ev.TxAffectedIDs) == 0 {
+				t.Fatalf("expected TxCommitted=true and non-empty TxAffectedIDs for %s, got %+v", ev.ToolName, ev)
+			}
+			committedTools = append(committedTools, ev.ToolName)
+		}
 	}
 }

@@ -371,13 +371,13 @@ type CalcTool struct {
 func (t *CalcTool) Info(context.Context) (*schema.ToolInfo, error) {
 	return &schema.ToolInfo{
 		Name: "calc",
-		Desc: "Deterministic Quantity-Aware scientific expression evaluator",
+		Desc: "Deterministic Quantity-Aware scientific expression evaluator supporting mass, volume, molarity, mass concentration, time, wells, and cell units (cells, cells/well, cells/mL, cells/uL)",
 		ParamsOneOf: schema.NewParamsOneOfByParams(map[string]*schema.ParameterInfo{
-			"expr": {Type: schema.String, Desc: "Scientific expression, e.g. \"4 * 3 * 100 uL\""},
+			"expr": {Type: schema.String, Desc: "Scientific expression, e.g. \"4 * 3 * 100 uL\" or \"(48 wells * 10000 cells/well * 1.1) / (1000000 cells/mL)\""},
 			"steps": {Type: schema.Array, Desc: "Optional sequential calculations: [{id,expr,display_unit}]", ElemInfo: &schema.ParameterInfo{Type: schema.Object, SubParams: map[string]*schema.ParameterInfo{
 				"id": {Type: schema.String, Required: true}, "expr": {Type: schema.String, Required: true}, "display_unit": {Type: schema.String},
 			}}},
-			"display_unit": {Type: schema.String, Desc: "Optional unit to format the result in, e.g. mL"},
+			"display_unit": {Type: schema.String, Desc: "Optional unit to format the result in, e.g. mL, uL, cells/mL"},
 			"vars": {
 				Type: schema.Object,
 				Desc: "Variables available in expr: each value is an object {value: number, unit: string}, e.g. {\"vol\": {\"value\": 100, \"unit\": \"uL\"}}",
@@ -385,7 +385,7 @@ func (t *CalcTool) Info(context.Context) (*schema.ToolInfo, error) {
 					Type: schema.Object,
 					SubParams: map[string]*schema.ParameterInfo{
 						"value": {Type: schema.Number, Required: true, Desc: "Numeric value"},
-						"unit":  {Type: schema.String, Desc: "Unit of value, e.g. uL, mg/mL"},
+						"unit":  {Type: schema.String, Desc: "Unit of value, e.g. uL, mg/mL, cells/mL, cells/well"},
 					},
 				},
 			},
@@ -523,20 +523,34 @@ func calcBaseUnit(dim string) (string, error) {
 	switch dim {
 	case "Dimensionless", "dimensionless", "1", "":
 		return "1", nil
-	case "Mass", "M^1":
+	case "Mass":
 		return "g", nil
-	case "Volume", "V^1", "L^3":
+	case "M^1":
+		return "ug", nil
+	case "Volume", "L^3":
 		return "L", nil
+	case "V^1":
+		return "uL", nil
 	case "Length", "L^1":
 		return "m", nil
 	case "Time", "T^1":
 		return "s", nil
-	case "Amount", "N^1":
+	case "Amount":
 		return "mol", nil
-	case "MassConcentration", "M^1 L^-3", "M^1 V^-1":
+	case "n^1":
+		return "fmol", nil
+	case "MassConcentration", "M^1 L^-3":
 		return "g/L", nil
-	case "Molarity", "N^1 L^-3", "N^1 V^-1":
+	case "M^1 V^-1", "M^1*V^-1":
+		return "ug/uL", nil
+	case "Molarity", "N^1 L^-3":
 		return "M", nil
+	case "N^1 V^-1", "V^-1*n^1", "n^1*V^-1":
+		return "nM", nil
+	case "CellConcentration":
+		return "cells/L", nil
+	case "V^-1":
+		return "cells/uL", nil
 	default:
 		return "", fmt.Errorf("cannot chain calc result with unsupported dimension %q", dim)
 	}
@@ -870,6 +884,8 @@ type EditTool struct {
 	Gate            *tx.HarnessGate
 	WorkspaceLedger *WorkspaceLedger
 	Telemetry       *toolTelemetry
+	AlwaysAskEdit   bool
+	AutoApproveEdit bool
 }
 
 func (t *EditTool) Info(context.Context) (*schema.ToolInfo, error) {
@@ -996,6 +1012,14 @@ func (t *EditTool) InvokableRun(ctx context.Context, argsJSON string, _ ...tool.
 				}
 				return "", t.Telemetry.record("edit", argsJSON, start, codedErr("EDIT_FAILED", err.Error(), "check command_id/args or anchor/target_block_id values, then re-read the document"))
 			}
+			if t.AutoApproveEdit && !t.AlwaysAskEdit {
+				res, err := t.Docs.CommitEdit(req.ExpectedHash, req.IdempotencyKey, ops)
+				if err != nil {
+					return "", t.Telemetry.record("edit", argsJSON, start, err)
+				}
+				out, _ := json.Marshal(res)
+				return string(out), t.Telemetry.recordOutput("edit", argsJSON, start, string(out), true, res.AffectedIDs, nil)
+			}
 			opsJSON, _ := json.Marshal(ops)
 			return "", tool.StatefulInterrupt(ctx,
 				&EditPromptInfo{URI: req.URI, ExpectedHash: req.ExpectedHash, DiffPreview: diff},
@@ -1031,6 +1055,17 @@ func (t *EditTool) InvokableRun(ctx context.Context, argsJSON string, _ ...tool.
 			return "", t.Telemetry.record("edit", argsJSON, start, codedErr("EDIT_FAILED", err.Error(), "check command_id/args or anchor/target_block_id values, then re-read the document"))
 		}
 		diff := tx.UnifiedDiff(t.Doc.Buffer, nextSrc, t.Doc.Path)
+		if t.AutoApproveEdit && !t.AlwaysAskEdit {
+			prevApprove := t.Gate.ApproveFn
+			t.Gate.ApproveFn = func(string) bool { return true }
+			res, err := t.Gate.ExecuteEdit(t.Doc, req.ExpectedHash, req.IdempotencyKey, ops)
+			t.Gate.ApproveFn = prevApprove
+			if err != nil {
+				return "", t.Telemetry.record("edit", argsJSON, start, err)
+			}
+			out, _ := json.Marshal(res)
+			return string(out), t.Telemetry.recordOutput("edit", argsJSON, start, string(out), true, res.AffectedIDs, nil)
+		}
 		opsJSON, _ := json.Marshal(ops)
 		return "", tool.StatefulInterrupt(ctx,
 			&EditPromptInfo{URI: req.URI, ExpectedHash: req.ExpectedHash, DiffPreview: diff},

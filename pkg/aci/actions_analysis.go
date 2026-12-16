@@ -84,7 +84,7 @@ type AnalyzeReadoutReq struct {
 	DosePoints        []DosePointInput   `json:"dose_points,omitempty"`
 }
 
-func (s *Service) FitStandardCurve(_ context.Context, req FitStandardCurveReq) Response {
+func (s *Service) FitStandardCurve(ctx context.Context, req FitStandardCurveReq) Response {
 	modelName := strings.ToLower(strings.TrimSpace(req.Model))
 	if modelName == "" {
 		modelName = string(analysis.StandardCurveOLS)
@@ -123,15 +123,26 @@ func (s *Service) FitStandardCurve(_ context.Context, req FitStandardCurveReq) R
 		"conc_unit":             firstNonEmptyStr(normUnit(req.ConcUnit), "ug/mL"),
 		"signal_label":          firstNonEmptyStr(req.SignalLabel, "Signal"),
 	}
+	revision := 1
+	if strings.TrimSpace(req.DraftID) != "" && s.cfg.Drafts != nil {
+		if prev, ok := s.cfg.Drafts.Get(strings.TrimSpace(req.DraftID)); ok && prev.Component == "SC-25" {
+			rev := prev.Revision
+			if rev <= 0 {
+				rev = 1
+			}
+			revision = rev + 1
+		}
+	}
 	draftID := firstNonEmptyStr(req.DraftID, s.cfg.Drafts.NextID("std"))
 	title := firstNonEmptyStr(req.Title, "Standard Curve Fit")
 	widget := &DraftWidget{
-		DraftID:    draftID,
-		Component:  "SC-25",
-		Title:      title,
-		Status:     "draft",
-		InputJSON:  marshalRaw(req),
-		ResultJSON: marshalRaw(resultObj),
+		DraftID:      draftID,
+		Revision:     revision,
+		Component:    "SC-25",
+		Title:        title,
+		Status:       "draft",
+		InputJSON:    marshalRaw(req),
+		ResultJSON:   marshalRaw(resultObj),
 		TargetStepID: req.StepID,
 	}
 	if !fit.Converged {
@@ -157,7 +168,7 @@ func (s *Service) FitStandardCurve(_ context.Context, req FitStandardCurveReq) R
 		for _, u := range req.Unknowns {
 			rawUnk = append(rawUnk, map[string]any{"sample_id": u.SampleID, "signal": u.Signal, "dilution_factor": u.DilutionFactor})
 		}
-		resp := s.commitCalculatorBlock("fit_standard_curve", req.StepID, title, map[string]any{
+		resp := s.commitCalculatorBlock(ctx, "fit_standard_curve", req.StepID, title, map[string]any{
 			"mode": "standard_curve",
 			"inputs": map[string]any{
 				"model":        modelName,
@@ -204,6 +215,16 @@ func (s *Service) AnalyzeReadout(_ context.Context, req AnalyzeReadoutReq) Respo
 		}
 	}
 
+	revision := 1
+	if strings.TrimSpace(req.DraftID) != "" && s.cfg.Drafts != nil {
+		if prev, ok := s.cfg.Drafts.Get(strings.TrimSpace(req.DraftID)); ok {
+			rev := prev.Revision
+			if rev <= 0 {
+				rev = 1
+			}
+			revision = rev + 1
+		}
+	}
 	draftID := firstNonEmptyStr(req.DraftID, s.cfg.Drafts.NextID("ro"))
 	title := firstNonEmptyStr(req.Title, "Readout Analysis")
 
@@ -230,6 +251,7 @@ func (s *Service) AnalyzeReadout(_ context.Context, req AnalyzeReadoutReq) Respo
 		}
 		widget := &DraftWidget{
 			DraftID:    draftID,
+			Revision:   revision,
 			Component:  "SC-26",
 			Title:      title,
 			Status:     "draft",
@@ -301,6 +323,7 @@ func (s *Service) AnalyzeReadout(_ context.Context, req AnalyzeReadoutReq) Respo
 		}
 		widget := &DraftWidget{
 			DraftID:    draftID,
+			Revision:   revision,
 			Component:  "SC-24",
 			Title:      title,
 			Status:     "draft",
@@ -330,6 +353,7 @@ func (s *Service) AnalyzeReadout(_ context.Context, req AnalyzeReadoutReq) Respo
 		}
 		widget := &DraftWidget{
 			DraftID:    draftID,
+			Revision:   revision,
 			Component:  "SC-26",
 			Title:      title,
 			Status:     "draft",
@@ -357,6 +381,7 @@ func (s *Service) AnalyzeReadout(_ context.Context, req AnalyzeReadoutReq) Respo
 		}
 		widget := &DraftWidget{
 			DraftID:    draftID,
+			Revision:   revision,
 			Component:  "SC-24",
 			Title:      title,
 			Status:     "draft",

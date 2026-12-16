@@ -30,9 +30,10 @@ type (
 	VizHost        = host.VizHost
 	QuantityInput  = host.QuantityInput
 	ComputeResult  = host.ComputeResult
-	ModelConfig    = model.Config
-	ModelDialect   = model.Dialect
-	RetryConfig    = model.RetryConfig
+	ModelConfig        = model.Config
+	ModelDialect       = model.Dialect
+	ModelProfile       = model.ModelProfile
+	RetryConfig        = model.RetryConfig
 	SourceConfig   = source.RouterConfig
 	SearchProvider = source.SearchProvider
 	SearchHit      = source.SearchHit
@@ -48,8 +49,9 @@ type (
 	SemanticAdvisor  = runtime.SemanticAdvisor
 	ToolRankItem     = runtime.ToolRankItem
 	ObjectLocateHint = runtime.ObjectLocateHint
-	DraftWidget      = runtime.DraftWidget
-	ACIResponse      = runtime.ACIResponse
+	DraftWidget        = runtime.DraftWidget
+	OperationTargetRef = runtime.OperationTargetRef
+	ACIResponse        = runtime.ACIResponse
 )
 
 const (
@@ -86,6 +88,10 @@ func NewStandaloneHost(doc *LiveDocument, gate *HarnessGate) *Host {
 
 func NewModel(cfg ModelConfig) (*model.Adapter, error) {
 	return model.NewAdapter(cfg)
+}
+
+func DefaultModelProfile(dialect ModelDialect, modelName string) ModelProfile {
+	return model.DefaultProfile(dialect, modelName)
 }
 
 func NewRetryingModel(inner einomodel.ToolCallingChatModel, cfg RetryConfig) einomodel.ToolCallingChatModel {

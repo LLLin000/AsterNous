@@ -230,6 +230,27 @@ func BuildTools(svc *Service, th *TelemetryHooks) []tool.BaseTool {
 				return svc.DiscoverTools(ctx, req), nil
 			},
 		},
+		&aciReadOnlyTool{
+			name: "discover_capabilities",
+			desc: descByName["discover_capabilities"],
+			params: map[string]*schema.ParameterInfo{
+				"query":     {Type: schema.String, Desc: "Scientific task, domain, or component query (e.g. 'western blot', 'slide rack', 'thermocycler', 'mastermix')"},
+				"wave":      {Type: schema.String, Desc: "Optional wave filter: 1-2 | 3 | 4 | 5 | 6 | all"},
+				"component": {Type: schema.String, Desc: "Optional SC component code e.g. SC-04, SC-09, SC-21, SC-30"},
+				"top_k":     {Type: schema.Integer, Desc: "Max capabilities to return (default 8)"},
+			},
+			svc: svc,
+			th:  th,
+			run: func(ctx context.Context, argsJSON string) (Response, error) {
+				var req DiscoverCapabilitiesReq
+				if strings.TrimSpace(argsJSON) != "" && strings.TrimSpace(argsJSON) != "{}" {
+					if err := json.Unmarshal([]byte(argsJSON), &req); err != nil {
+						return Response{}, err
+					}
+				}
+				return svc.DiscoverCapabilities(ctx, req), nil
+			},
+		},
 		&aciMutatingTool{
 			name: "create_plate",
 			desc: descByName["create_plate"],
@@ -327,7 +348,7 @@ func BuildTools(svc *Service, th *TelemetryHooks) []tool.BaseTool {
 				}
 			},
 		},
-		&aciReadOnlyTool{
+		&aciComputeTool{
 			name: "calculate_seeding",
 			desc: descByName["calculate_seeding"],
 			params: map[string]*schema.ParameterInfo{
@@ -337,9 +358,9 @@ func BuildTools(svc *Service, th *TelemetryHooks) []tool.BaseTool {
 				"target_scope":              {Type: schema.String, Desc: "cell_seeded_wells | all_occupied_wells | specific_groups | explicit_selection"},
 				"group_ids":                 {Type: schema.Array, ElemInfo: &schema.ParameterInfo{Type: schema.String}},
 				"explicit_wells":            {Type: schema.Array, ElemInfo: &schema.ParameterInfo{Type: schema.String}},
-				"target_well_count":         {Type: schema.Integer, Desc: "Number of target wells (optional if plate_id provided)"},
-				"target_cells_per_well":     {Type: schema.Number, Required: true},
-				"volume_per_well_ul":        {Type: schema.Number, Required: true},
+				"target_well_count":         {Type: schema.Integer, Desc: "Number of target wells (optional if plate_id or draft_id provided)"},
+				"target_cells_per_well":     {Type: schema.Number, Desc: "Target cells per well (required for new draft; optional when patching existing draft_id)"},
+				"volume_per_well_ul":        {Type: schema.Number, Desc: "Suspension volume per well in uL (required for new draft; optional when patching existing draft_id)"},
 				"overage_pct":               {Type: schema.Number},
 				"actual_stock_cells_per_ml": {Type: schema.Number, Desc: "Measured stock density (cells/mL); omit if not yet counted"},
 				"available_stock_volume_ul": {Type: schema.Number},
@@ -351,20 +372,24 @@ func BuildTools(svc *Service, th *TelemetryHooks) []tool.BaseTool {
 			},
 			svc: svc,
 			th:  th,
-			run: func(ctx context.Context, argsJSON string) (Response, error) {
+			run: func(ctx context.Context, argsJSON string, forceDraftOnly bool) (Response, error) {
 				var req CalculateSeedingReq
 				if err := json.Unmarshal([]byte(argsJSON), &req); err != nil {
 					return Response{}, err
 				}
+				if forceDraftOnly {
+					req.Commit = false
+				}
 				return svc.CalculateSeeding(ctx, req), nil
 			},
 		},
-		&aciReadOnlyTool{
+		&aciComputeTool{
 			name: "prepare_solution",
 			desc: descByName["prepare_solution"],
 			params: map[string]*schema.ParameterInfo{
+				"draft_id":             {Type: schema.String, Desc: "Optional existing draft ID to update in-place across revisions (omitted parameters are inherited)"},
 				"title":                {Type: schema.String},
-				"mode":                 {Type: schema.String, Desc: "ratio_dilution | c1v1"},
+				"mode":                 {Type: schema.String, Desc: "ratio_dilution | c1v1 | mass_conc | molarity"},
 				"stock_name":           {Type: schema.String},
 				"diluent_name":         {Type: schema.String},
 				"ratio_denom":          {Type: schema.Number, Desc: "N in 1:N simple dilution (e.g. 200)"},
@@ -386,25 +411,28 @@ func BuildTools(svc *Service, th *TelemetryHooks) []tool.BaseTool {
 			},
 			svc: svc,
 			th:  th,
-			run: func(ctx context.Context, argsJSON string) (Response, error) {
+			run: func(ctx context.Context, argsJSON string, forceDraftOnly bool) (Response, error) {
 				var req PrepareSolutionReq
 				if err := json.Unmarshal([]byte(argsJSON), &req); err != nil {
 					return Response{}, err
 				}
+				if forceDraftOnly {
+					req.Commit = false
+				}
 				return svc.PrepareSolution(ctx, req), nil
 			},
 		},
-		&aciReadOnlyTool{
+		&aciComputeTool{
 			name: "serial_dilution",
 			desc: descByName["serial_dilution"],
 			params: map[string]*schema.ParameterInfo{
-				"draft_id":                   {Type: schema.String, Desc: "Optional existing draft ID to update in-place"},
+				"draft_id":                   {Type: schema.String, Desc: "Optional existing draft ID to update in-place (omitted parameters are inherited)"},
 				"title":                      {Type: schema.String},
-				"top_concentration":          {Type: schema.Number, Required: true, Desc: "Highest serial concentration (e.g. 100)"},
+				"top_concentration":          {Type: schema.Number, Desc: "Highest serial concentration (e.g. 100; optional when patching existing draft_id)"},
 				"concentration_unit":         {Type: schema.String, Desc: "Unit for top_concentration (e.g. uM, ng/mL)"},
-				"dilution_factor":            {Type: schema.Number, Required: true, Desc: "Fold dilution between adjacent levels (e.g. 2)"},
-				"steps":                      {Type: schema.Integer, Required: true, Desc: "Number of non-zero concentration levels (e.g. 6)"},
-				"volume_per_well_ul":         {Type: schema.Number, Required: true, Desc: "Volume required for ONE single well/replicate in uL (do NOT pre-multiply by replicates or add dead volume)"},
+				"dilution_factor":            {Type: schema.Number, Desc: "Fold dilution between adjacent levels (e.g. 2; optional when patching existing draft_id)"},
+				"steps":                      {Type: schema.Integer, Desc: "Number of non-zero concentration levels (e.g. 6; optional when patching existing draft_id)"},
+				"volume_per_well_ul":         {Type: schema.Number, Desc: "Volume required for ONE single well/replicate in uL (do NOT pre-multiply by replicates or add dead volume)"},
 				"replicates_per_concentration": {Type: schema.Integer, Desc: "Number of replicate wells per concentration level (default 1)"},
 				"dead_volume_per_step_ul":    {Type: schema.Number, Desc: "Extra dead volume per concentration level in uL (added once per step after volume_per_well_ul * replicates_per_concentration)"},
 				"include_zero":               {Type: schema.Boolean, Desc: "Include an additional 0-concentration vehicle blank step"},
@@ -415,15 +443,33 @@ func BuildTools(svc *Service, th *TelemetryHooks) []tool.BaseTool {
 			},
 			svc: svc,
 			th:  th,
-			run: func(ctx context.Context, argsJSON string) (Response, error) {
+			run: func(ctx context.Context, argsJSON string, forceDraftOnly bool) (Response, error) {
 				var req SerialDilutionReq
 				if err := json.Unmarshal([]byte(argsJSON), &req); err != nil {
 					return Response{}, err
 				}
+				if strings.TrimSpace(req.DraftID) != "" && svc != nil && svc.cfg.Drafts != nil {
+					var raw map[string]json.RawMessage
+					if json.Unmarshal([]byte(argsJSON), &raw) == nil {
+						if _, hasIZ := raw["include_zero"]; !hasIZ {
+							if prev, ok := svc.cfg.Drafts.Get(strings.TrimSpace(req.DraftID)); ok && prev.Component == "SC-13" {
+								var prevRes struct {
+									IncludeZero bool `json:"include_zero"`
+								}
+								if json.Unmarshal(prev.ResultJSON, &prevRes) == nil {
+									req.IncludeZero = prevRes.IncludeZero
+								}
+							}
+						}
+					}
+				}
+				if forceDraftOnly {
+					req.Commit = false
+				}
 				return svc.SerialDilution(ctx, req), nil
 			},
 		},
-		&aciReadOnlyTool{
+		&aciComputeTool{
 			name: "fit_standard_curve",
 			desc: descByName["fit_standard_curve"],
 			params: map[string]*schema.ParameterInfo{
@@ -458,10 +504,13 @@ func BuildTools(svc *Service, th *TelemetryHooks) []tool.BaseTool {
 			},
 			svc: svc,
 			th:  th,
-			run: func(ctx context.Context, argsJSON string) (Response, error) {
+			run: func(ctx context.Context, argsJSON string, forceDraftOnly bool) (Response, error) {
 				var req FitStandardCurveReq
 				if err := json.Unmarshal([]byte(argsJSON), &req); err != nil {
 					return Response{}, err
+				}
+				if forceDraftOnly {
+					req.Commit = false
 				}
 				return svc.FitStandardCurve(ctx, req), nil
 			},
@@ -528,12 +577,68 @@ func BuildTools(svc *Service, th *TelemetryHooks) []tool.BaseTool {
 			name: "insert_component",
 			desc: descByName["insert_component"],
 			params: map[string]*schema.ParameterInfo{
-				"kind":            {Type: schema.String, Required: true, Desc: "step | param_table | checklist | timer | data_table | group_table | calculator | prose | plate"},
-				"title":           {Type: schema.String},
-				"step_id":         {Type: schema.String},
-				"preset":          {Type: schema.String},
-				"index":           {Type: schema.Integer},
-				"props":           {Type: schema.Object},
+				"kind":    {Type: schema.String, Required: true, Desc: "step | param_table | checklist | timer | data_table | group_table | calculator | prose | plate | figure | attachment | subflow"},
+				"title":   {Type: schema.String, Desc: "Human-readable component title"},
+				"step_id": {Type: schema.String, Desc: "Optional enclosing step ID"},
+				"preset":  {Type: schema.String, Desc: "Optional step preset (blank|standard|timed|capture|analysis|substep) or Wave 3-6 block preset (e.g. thermocycler, group_mastermix, wb_membrane_cut, allocation_matrix, proportional_timeline, image_compare, factorial_matrix, workflow_dag, aliquot_transfer, qc_gate, schedule_calendar, group_compare, randomization_blinding, centrifuge_calc, molarity_calc, reagent_budget, multilayer_stack, quantitative_canvas, conceptual_schematic)"},
+				"index":   {Type: schema.Integer},
+				"props": {
+					Type: schema.Object,
+					Desc: "Component fields. timer: {mode:'countdown'|'stopwatch'|'cycle', duration:{value:16,unit:'h'}, phases:[...], rounds:35}; param_table: {rows:[{key,label,value,unit}]}; checklist: {items:[{id,label,done}]}; data_table: {columns:[{key,label,value_kind}],rows:[...]}; prose: {markdown:'...'}",
+					SubParams: map[string]*schema.ParameterInfo{
+						"mode": {Type: schema.String, Desc: "For timer: countdown | stopwatch | cycle; for calculator: formula | dilution | group_mastermix | serial_dilution | standard_curve"},
+						"duration": {
+							Type: schema.Object,
+							Desc: "For countdown timer: {value: number, unit: 's'|'min'|'h'} e.g. {value: 16, unit: 'h'}",
+							SubParams: map[string]*schema.ParameterInfo{
+								"value": {Type: schema.Number, Required: true},
+								"unit":  {Type: schema.String, Required: true, Desc: "s | min | h"},
+							},
+						},
+						"rounds": {Type: schema.Integer, Desc: "For cycle timer (e.g. PCR cycles)"},
+						"phases": {
+							Type: schema.Array,
+							Desc: "For cycle timer: [{name, duration:{value,unit}, temp_c}]",
+							ElemInfo: &schema.ParameterInfo{
+								Type: schema.Object,
+								SubParams: map[string]*schema.ParameterInfo{
+									"name": {Type: schema.String, Required: true},
+									"duration": {
+										Type: schema.Object,
+										SubParams: map[string]*schema.ParameterInfo{
+											"value": {Type: schema.Number},
+											"unit":  {Type: schema.String},
+										},
+									},
+									"temp_c": {Type: schema.Number},
+								},
+							},
+						},
+						"rows": {
+							Type: schema.Array,
+							Desc: "For param_table: [{key,label,value,unit}]; for data_table: row objects",
+							ElemInfo: &schema.ParameterInfo{Type: schema.Object},
+						},
+						"items": {
+							Type: schema.Array,
+							Desc: "For checklist: [{id,label,done}]",
+							ElemInfo: &schema.ParameterInfo{
+								Type: schema.Object,
+								SubParams: map[string]*schema.ParameterInfo{
+									"id":    {Type: schema.String},
+									"label": {Type: schema.String, Required: true},
+									"done":  {Type: schema.Boolean},
+								},
+							},
+						},
+						"columns": {
+							Type: schema.Array,
+							Desc: "For data_table: [{key,label,value_kind}]",
+							ElemInfo: &schema.ParameterInfo{Type: schema.Object},
+						},
+						"markdown": {Type: schema.String, Desc: "For prose: Markdown content"},
+					},
+				},
 				"expected_hash":   {Type: schema.String},
 				"idempotency_key": {Type: schema.String},
 			},
@@ -564,10 +669,24 @@ func BuildTools(svc *Service, th *TelemetryHooks) []tool.BaseTool {
 			name: "update_component",
 			desc: descByName["update_component"],
 			params: map[string]*schema.ParameterInfo{
-				"module_id":       {Type: schema.String, Required: true},
+				"module_id":       {Type: schema.String, Required: true, Desc: "Target module ID (e.g. cl-1, pt-1, plate-1)"},
 				"step_id":         {Type: schema.String},
-				"lab_action":      {Type: schema.String, Desc: "Optional Lab Mode action: lab.check | lab.param_actual | lab.plate_exclude | doc.append_note"},
-				"props":           {Type: schema.Object, Required: true},
+				"lab_action":      {Type: schema.String, Desc: "Optional Lab Mode safe action: lab.check (checklist item) | lab.param_actual (measured param) | lab.plate_exclude (exclude/unexclude wells) | doc.append_note"},
+				"props": {
+					Type:     schema.Object,
+					Required: true,
+					Desc:     "Fields to update. For lab_action='lab.check': {item_id:'chk-1', done:true, note:'...'}; for lab.param_actual: {key:'temp', actual:37.5, note:'...'}; for lab.plate_exclude: {wells:['B2'], excluded:true}; for block.update: target module fields e.g. {rows:[...]}",
+					SubParams: map[string]*schema.ParameterInfo{
+						"item_id":  {Type: schema.String, Desc: "Checklist item ID for lab.check"},
+						"done":     {Type: schema.Boolean, Desc: "Completion flag for lab.check"},
+						"note":     {Type: schema.String, Desc: "Optional lab note"},
+						"key":      {Type: schema.String, Desc: "Parameter key for lab.param_actual"},
+						"actual":   {Type: schema.String, Desc: "Measured value for lab.param_actual"},
+						"wells":    {Type: schema.Array, Desc: "Well IDs for lab.plate_exclude", ElemInfo: &schema.ParameterInfo{Type: schema.String}},
+						"excluded": {Type: schema.Boolean, Desc: "Exclude flag for lab.plate_exclude"},
+						"rows":     {Type: schema.Array, Desc: "Updated table rows for block.update", ElemInfo: &schema.ParameterInfo{Type: schema.Object}},
+					},
+				},
 				"expected_hash":   {Type: schema.String},
 				"idempotency_key": {Type: schema.String},
 			},
@@ -620,10 +739,10 @@ func (t *aciReadOnlyTool) InvokableRun(ctx context.Context, argsJSON string, _ .
 	if err != nil {
 		return "", t.th.record(t.name, argsJSON, start, "", fmt.Errorf("[INVALID_ARGS] %w", err))
 	}
-	if resp.DraftWidget != nil {
+	if resp.DraftWidget != nil && (t.svc == nil || t.svc.cfg.OnDraftUpdated == nil) {
 		t.th.PublishDraftWidget(resp.DraftWidget)
 	}
-	out := resp.JSON()
+	out := resp.ToModelResult().CompactJSON()
 	var toolErr error
 	if !resp.OK && resp.Error != nil && resp.Status == StatusError {
 		toolErr = fmt.Errorf("[%s] %s", resp.Error.Code, resp.Error.Message)
@@ -634,6 +753,119 @@ func (t *aciReadOnlyTool) InvokableRun(ctx context.Context, argsJSON string, _ .
 		txAffected = resp.Delta.AffectedIDs
 	}
 	return out, t.th.recordTx(t.name, argsJSON, start, out, txCommitted, txAffected, toolErr)
+}
+
+type aciComputeTool struct {
+	name   string
+	desc   string
+	params map[string]*schema.ParameterInfo
+	svc    *Service
+	th     *TelemetryHooks
+	run    func(ctx context.Context, argsJSON string, forceDraftOnly bool) (Response, error)
+}
+
+func (t *aciComputeTool) Info(context.Context) (*schema.ToolInfo, error) {
+	return &schema.ToolInfo{
+		Name:        t.name,
+		Desc:        t.desc,
+		ParamsOneOf: schema.NewParamsOneOfByParams(t.params),
+	}, nil
+}
+
+func (t *aciComputeTool) InvokableRun(ctx context.Context, argsJSON string, _ ...tool.Option) (string, error) {
+	if err := t.th.preCheck(t.name); err != nil {
+		return "", err
+	}
+	start := time.Now()
+	wasInterrupted, hasState, st := tool.GetInterruptState[*DocApprovalState](ctx)
+	if !wasInterrupted {
+		var commitProbe struct {
+			Commit bool `json:"commit"`
+		}
+		_ = json.Unmarshal([]byte(argsJSON), &commitProbe)
+		if commitProbe.Commit && t.svc != nil && t.svc.modeLab() {
+			resp := blockedResp(t.name, "MODE_BLOCKED", tx.ErrModeLabShield.Error(), "switch to Edit Mode before committing calculator modules; omit commit=true for a chat draft")
+			out := resp.ToModelResult().CompactJSON()
+			return out, t.th.record(t.name, argsJSON, start, out, nil)
+		}
+		if commitProbe.Commit && t.svc != nil && t.svc.cfg.AlwaysAskEdit {
+			previewResp, err := t.run(ctx, argsJSON, true)
+			if err != nil {
+				return "", t.th.record(t.name, argsJSON, start, "", fmt.Errorf("[INVALID_ARGS] %w", err))
+			}
+			if previewResp.DraftWidget != nil && t.svc.cfg.OnDraftUpdated == nil {
+				t.th.PublishDraftWidget(previewResp.DraftWidget)
+			}
+			if !previewResp.OK || previewResp.Status == StatusDraftWaitingInput || previewResp.Status == StatusBlocked {
+				out := previewResp.ToModelResult().CompactJSON()
+				return out, t.th.record(t.name, argsJSON, start, out, nil)
+			}
+			expHash := t.svc.diskHash()
+			idemKey := newIdempotencyKey(t.name)
+			previewText := fmt.Sprintf("Commit %s calculator block to formal .asterml", t.name)
+			if previewResp.DraftWidget != nil {
+				if previewResp.DraftWidget.Title != "" {
+					previewText = fmt.Sprintf("Commit calculator %q (%s)", previewResp.DraftWidget.Title, previewResp.DraftWidget.Component)
+				}
+				if previewResp.DraftWidget.AsterMLPreview != "" {
+					previewText += "\n" + previewResp.DraftWidget.AsterMLPreview
+				}
+			}
+			return "", tool.StatefulInterrupt(ctx,
+				&DocApprovalPrompt{URI: "asterml://current", ExpectedHash: expHash, DiffPreview: previewText},
+				&DocApprovalState{Action: t.name, ExpectedHash: expHash, IdempotencyKey: idemKey, ArgsJSON: argsJSON},
+			)
+		}
+		resp, err := t.run(ctx, argsJSON, false)
+		if err != nil {
+			return "", t.th.record(t.name, argsJSON, start, "", fmt.Errorf("[INVALID_ARGS] %w", err))
+		}
+		if resp.DraftWidget != nil && (t.svc == nil || t.svc.cfg.OnDraftUpdated == nil) {
+			t.th.PublishDraftWidget(resp.DraftWidget)
+		}
+		out := resp.ToModelResult().CompactJSON()
+		var toolErr error
+		if !resp.OK && resp.Error != nil && resp.Status == StatusError {
+			toolErr = fmt.Errorf("[%s] %s", resp.Error.Code, resp.Error.Message)
+		}
+		txCommitted := resp.OK && resp.Status == StatusCommitted && resp.Delta != nil
+		var txAffected []string
+		if txCommitted {
+			txAffected = resp.Delta.AffectedIDs
+		}
+		return out, t.th.recordTx(t.name, argsJSON, start, out, txCommitted, txAffected, toolErr)
+	}
+	if !hasState {
+		return "", fmt.Errorf("missing ACI compute approval interrupt state")
+	}
+	usedArgs := st.ArgsJSON
+	if strings.TrimSpace(usedArgs) == "" {
+		usedArgs = argsJSON
+	}
+	isResume, hasData, ans := tool.GetResumeContext[*DocApprovalDecision](ctx)
+	if !isResume || !hasData || !ans.Approved {
+		resp := blockedResp(t.name, "DECLINED_BY_USER", "document write declined by user", "kept as chat_draft without mutating formal document")
+		out := resp.ToModelResult().CompactJSON()
+		return out, t.th.record(t.name, usedArgs, start, out, nil)
+	}
+	resp, err := t.run(withApprovedCommit(ctx), usedArgs, false)
+	if err != nil {
+		return "", t.th.record(t.name, usedArgs, start, "", err)
+	}
+	if resp.DraftWidget != nil && (t.svc == nil || t.svc.cfg.OnDraftUpdated == nil) {
+		t.th.PublishDraftWidget(resp.DraftWidget)
+	}
+	out := resp.ToModelResult().CompactJSON()
+	var toolErr error
+	if !resp.OK && resp.Error != nil && resp.Status == StatusError {
+		toolErr = fmt.Errorf("[%s] %s", resp.Error.Code, resp.Error.Message)
+	}
+	txCommitted := resp.OK && resp.Status == StatusCommitted && resp.Delta != nil
+	var txAffected []string
+	if txCommitted {
+		txAffected = resp.Delta.AffectedIDs
+	}
+	return out, t.th.recordTx(t.name, usedArgs, start, out, txCommitted, txAffected, toolErr)
 }
 
 type aciMutatingTool struct {
@@ -666,7 +898,7 @@ func (t *aciMutatingTool) InvokableRun(ctx context.Context, argsJSON string, _ .
 			msg := err.Error()
 			if strings.HasPrefix(msg, "LOCKED_RECORDED_DATA") || strings.HasPrefix(msg, "PINNED_WELLS_LOCKED") || strings.Contains(msg, tx.ErrModeLabShield.Error()) {
 				resp := blockedResp(t.name, "GUARDRAIL_BLOCKED", msg, "respect recorded-data locks, pinned wells, and ModeLab")
-				out := resp.JSON()
+				out := resp.ToModelResult().CompactJSON()
 				return out, t.th.record(t.name, argsJSON, start, out, nil)
 			}
 			return "", t.th.record(t.name, argsJSON, start, "", err)
@@ -680,6 +912,15 @@ func (t *aciMutatingTool) InvokableRun(ctx context.Context, argsJSON string, _ .
 		diff, err := t.svc.previewOps(expHash, ops)
 		if err != nil {
 			return "", t.th.record(t.name, argsJSON, start, "", err)
+		}
+		if t.svc != nil && t.svc.cfg.AutoApproveEdit && !t.svc.cfg.AlwaysAskEdit {
+			res, err := t.svc.commitOpsApproved(expHash, idemKey, ops)
+			if err != nil {
+				return "", t.th.record(t.name, argsJSON, start, "", err)
+			}
+			resp := t.afterCommit(ctx, argsJSON, res)
+			out := resp.ToModelResult().CompactJSON()
+			return out, t.th.recordTx(t.name, argsJSON, start, out, true, res.AffectedIDs, nil)
 		}
 		opsJSON, _ := json.Marshal(ops)
 		return "", tool.StatefulInterrupt(ctx,
@@ -697,18 +938,18 @@ func (t *aciMutatingTool) InvokableRun(ctx context.Context, argsJSON string, _ .
 	}
 	if !isResume || !hasData || !ans.Approved {
 		resp := blockedResp(t.name, "DECLINED_BY_USER", "document write declined by user", "no changes committed")
-		out := resp.JSON()
+		out := resp.ToModelResult().CompactJSON()
 		return out, t.th.record(t.name, usedArgs, start, out, nil)
 	}
 	var ops []tx.EditOp
 	if err := json.Unmarshal(st.OpsJSON, &ops); err != nil {
 		return "", t.th.record(t.name, usedArgs, start, "", err)
 	}
-	res, err := t.svc.commitOps(st.ExpectedHash, st.IdempotencyKey, ops)
+	res, err := t.svc.commitOpsApproved(st.ExpectedHash, st.IdempotencyKey, ops)
 	if err != nil {
 		return "", t.th.record(t.name, usedArgs, start, "", err)
 	}
 	resp := t.afterCommit(ctx, usedArgs, res)
-	out := resp.JSON()
+	out := resp.ToModelResult().CompactJSON()
 	return out, t.th.recordTx(t.name, usedArgs, start, out, true, res.AffectedIDs, nil)
 }

@@ -69,8 +69,8 @@ func main() {
 								s.TextColor(tok.Text),
 							)
 						})
-						components.Segmented(store.ActiveTab, "Chat", "Settings")
-						components.Switch(store.MobilePreview, "402×874 Mobile")
+						components.Segmented(store.ActiveTab, "对话", "设置")
+						components.Switch(store.MobilePreview, "402×874 移动端")
 					})
 					components.HairlineDivider()
 
@@ -94,7 +94,7 @@ func main() {
 							ui.Show(func() bool { return store.ActiveTab.Get() == 0 }, func() {
 								nousui.RenderChat(store, nousui.ChatCallbacks{
 									OnSend: func(prompt string) {
-										if controller != nil && store.APIKey() != "" {
+										if controller != nil && (store.APIKey() != "" || store.Settings.Peek().BaseURL != "" && (store.Settings.Peek().BaseURL == "http://localhost:11434/v1" || store.Settings.Peek().BaseURL == "http://127.0.0.1:11434/v1")) {
 											controller.Send(prompt, nil)
 											return
 										}
@@ -102,7 +102,7 @@ func main() {
 										store.ApplyEvent(control.HarnessEvent{
 											Kind:   control.EventTextDelta,
 											TurnID: t.ID,
-											Text:   "Preview mode: configure a live model in **Settings -> Models** or embed via `asternous.OpenSession`.",
+											Text:   "预览模式：请在 **设置 → 模型与凭据** 中配置模型密钥或本地服务地址。",
 										})
 										store.ApplyEvent(control.HarnessEvent{
 											Kind:   control.EventTurnCompleted,

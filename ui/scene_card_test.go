@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/LLLin000/AsterCore/asterviz"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -18,6 +19,10 @@ func TestInteractiveSceneCardStepperAndInsert(t *testing.T) {
 		inserted = aml
 	}
 	SeedDemoTranscript(store)
+	if sc := asterviz.NewDilutionGalleryScene(); sc != nil {
+		sc.Spec.WidgetSize = asterviz.SizeMedium
+		store.AttachInteractiveScene("demo-1", sc)
+	}
 
 	tt := ui.NewTesterWith(func() {
 		RenderChat(store, ChatCallbacks{StaticOrb: true})

@@ -215,8 +215,8 @@ func TestB3FiveMandatoryReverseGuards(t *testing.T) {
 		if _, err := sess.Send(ctx, "Run serial dilution", ""); err != nil {
 			t.Fatalf("Send with nil NL advisor failed: %v", err)
 		}
-		if len(toolSet) != 16 {
-			t.Fatalf("expected all 16 tools (4 legacy + 12 ACI) with nil NL advisor, got %d: %v", len(toolSet), toolSet)
+		if len(toolSet) != 17 {
+			t.Fatalf("expected all 17 tools (4 legacy + 13 ACI) with nil NL advisor, got %d: %v", len(toolSet), toolSet)
 		}
 		sawSerial := false
 		for len(evCh) > 0 {
@@ -269,8 +269,8 @@ func TestB3FiveMandatoryReverseGuards(t *testing.T) {
 		strong := collectToolMap(runtime.ACINLRouter, "claude-opus-4-1")
 		small := collectToolMap(runtime.ACINLRouter, "qwen3:1.7b")
 
-		if len(armB) != 16 {
-			t.Fatalf("expected 16 tools in Arm B, got %d", len(armB))
+		if len(armB) != 17 {
+			t.Fatalf("expected 17 tools in Arm B, got %d", len(armB))
 		}
 		if !reflect.DeepEqual(armB, armC) || !reflect.DeepEqual(armB, armD) {
 			t.Fatal("tool set or descriptions diverged across Arms B/C/D")

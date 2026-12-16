@@ -4,6 +4,7 @@ import (
 	"github.com/LLLin000/AsterUI/agent"
 	"github.com/LLLin000/AsterUI/components"
 	"github.com/LLLin000/AsterUI/icons/lucide"
+	"github.com/LLLin000/AsterUI/motion"
 	"github.com/LLLin000/AsterUI/tokens"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
@@ -20,7 +21,7 @@ type FloatingOptions struct {
 }
 
 // RenderFloatingAssistant renders a bottom-right floating 3D AsterOrb launcher.
-// When Open is true, an elevated floating glass panel (436x620) appears above
+// When Open is true, an elevated floating panel (436x620) appears above
 // the orb with Chat / compact Settings views.
 func RenderFloatingAssistant(store *ChatStore, opts FloatingOptions) ui.Element {
 	tok := components.Tokens()
@@ -79,18 +80,18 @@ func renderFloatingPanel(
 	opts FloatingOptions,
 ) {
 	ui.Column().Style(
+		motion.DialogSurfaceTransition(),
 		s.Width(436),
 		s.Height(620),
 		s.Background(tok.Canvas),
-		s.BorderWidth(1),
-		s.BorderColor(tok.BorderSubtle),
-		s.Radius(20),
+		tokens.TopLitBorder(tok, 1),
+		s.Radius(float32(tok.DialogRadius)),
+		s.Overflow(s.Clip),
 		s.Shadow(
-			s.BoxShadow{Y: 4, Blur: 16, Color: s.RGBA(15, 23, 42, 0.08)},
-			s.BoxShadow{Y: 16, Blur: 40, Color: s.RGBA(18, 16, 36, 0.14)},
+			s.BoxShadow{Y: 4, Blur: float32(tok.Spacing16), Color: tok.ShadowAmbient},
+			s.BoxShadow{Y: float32(tok.Spacing16), Blur: float32(tok.Spacing32), Color: tok.ShadowColor},
 		),
 	).Children(func() {
-		// Sleek glass header bar
 		ui.Row().Style(
 			s.Width(s.Fill),
 			s.Align(s.Center),
@@ -111,10 +112,10 @@ func renderFloatingPanel(
 			})
 
 			ui.Row().Style(s.Align(s.Center), s.Gap(float32(tok.Spacing4))).Children(func() {
-				components.IconButton(lucide.Settings(), "Assistant Settings", components.ButtonGhost).OnClick(func() {
+				components.IconButton(lucide.Settings(), "助手设置", components.ButtonGhost).OnClick(func() {
 					inSettings.Set(!inSettings.Peek())
 				})
-				components.IconButton(lucide.X(), "Minimize Assistant", components.ButtonGhost).OnClick(func() {
+				components.IconButton(lucide.X(), "收起助手", components.ButtonGhost).OnClick(func() {
 					open.Set(false)
 				})
 			})

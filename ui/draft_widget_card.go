@@ -4,18 +4,26 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"regexp"
 	"strings"
 
 	"github.com/LLLin000/AsterCore/analysis"
 	"github.com/LLLin000/AsterCore/scimath"
 	"github.com/LLLin000/AsterCore/vizui"
 	"github.com/LLLin000/AsterUI/components"
+	"github.com/LLLin000/AsterUI/icons/lucide"
+	"github.com/LLLin000/AsterUI/motion"
 	"github.com/LLLin000/AsterUI/tokens"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
 	asternous "github.com/LLLin000/AsterNous"
 	"github.com/LLLin000/AsterNous/pkg/aci"
+)
+
+var (
+	reDraftTagSC  = regexp.MustCompile(`(?i)\s*[\(\[]?\bSC-\d+[a-z]*\b[\)\]]?\s*`)
+	reDraftTagBlk = regexp.MustCompile(`(?i)\s*[\(\[]?\bblk-[a-z0-9_-]+\b[\)\]]?\s*`)
 )
 
 // DraftWidgetCardState wraps a session-scoped Chat DraftWidget and mounts the
@@ -26,9 +34,12 @@ type DraftWidgetCardState struct {
 	Widget    *ui.Signal[*asternous.DraftWidget]
 	ErrMsg    *ui.Signal[string]
 	Rev       *ui.Signal[uint64]
+	Expanded  *ui.Signal[bool]
+	Copied    *ui.Signal[bool]
 	DebugMode *ui.Signal[bool]
 	OnPatch   func(draftID string, patch map[string]any) (*asternous.DraftWidget, error)
 	OnCommit  func(draftID string) (asternous.ACIResponse, error)
+	OnCopy    func(summary string)
 
 	syncing     bool
 	cellSeeding *vizui.CellSeedingBlockState
@@ -46,23 +57,30 @@ func NewDraftWidgetCardState(w *asternous.DraftWidget) *DraftWidgetCardState {
 	}
 	cp := *w
 	st := &DraftWidgetCardState{
-		DraftID: cp.DraftID,
-		Widget:  ui.NewSignal(&cp),
-		ErrMsg:  ui.NewSignal(""),
-		Rev:     ui.NewSignal(uint64(1)),
+		DraftID:  cp.DraftID,
+		Widget:   ui.NewSignal(&cp),
+		ErrMsg:   ui.NewSignal(""),
+		Rev:      ui.NewSignal(uint64(1)),
+		Expanded: ui.NewSignal(false),
+		Copied:   ui.NewSignal(false),
 	}
 	st.hydrateFromWidget(&cp)
 	return st
 }
 
 // ApplyDraftUpdate refreshes the widget signal and re-syncs the embedded
-// AsterCore/vizui component without re-emitting OnPatch.
+// AsterCore/vizui component in-place without re-emitting OnPatch.
 func (st *DraftWidgetCardState) ApplyDraftUpdate(w *asternous.DraftWidget) {
 	if st == nil || w == nil {
 		return
 	}
 	cp := *w
 	st.DraftID = cp.DraftID
+	st.ensureSignals()
+	if cp.Committed {
+		st.Expanded.Set(false)
+	}
+	st.Copied.Set(false)
 	st.syncing = true
 	st.hydrateFromWidget(&cp)
 	st.syncing = false
@@ -71,10 +89,26 @@ func (st *DraftWidgetCardState) ApplyDraftUpdate(w *asternous.DraftWidget) {
 	st.Rev.Set(st.Rev.Peek() + 1)
 }
 
+func (st *DraftWidgetCardState) ensureSignals() {
+	if st.ErrMsg == nil {
+		st.ErrMsg = ui.NewSignal("")
+	}
+	if st.Rev == nil {
+		st.Rev = ui.NewSignal(uint64(1))
+	}
+	if st.Expanded == nil {
+		st.Expanded = ui.NewSignal(false)
+	}
+	if st.Copied == nil {
+		st.Copied = ui.NewSignal(false)
+	}
+}
+
 func (st *DraftWidgetCardState) hydrateFromWidget(w *asternous.DraftWidget) {
 	if w == nil {
 		return
 	}
+	st.ensureSignals()
 	switch w.Component {
 	case "SC-14":
 		var stored struct {
@@ -86,6 +120,8 @@ func (st *DraftWidgetCardState) hydrateFromWidget(w *asternous.DraftWidget) {
 			cs := vizui.NewCellSeedingBlockState(w.Title, stored.Count, stored.Seeding)
 			cs.ID = w.DraftID
 			cs.SourceMode = "manual"
+			cs.Compact = true
+			cs.Expanded = st.Expanded
 			cs.ReadOnly = w.Committed
 			cs.OnChange = func() {
 				if st.syncing || st.OnPatch == nil {
@@ -109,11 +145,15 @@ func (st *DraftWidgetCardState) hydrateFromWidget(w *asternous.DraftWidget) {
 				}
 				if updated, err := st.OnPatch(w.DraftID, patch); err == nil && updated != nil {
 					st.Widget.Set(updated)
+					st.Copied.Set(false)
+					st.Rev.Set(st.Rev.Peek() + 1)
 				}
 			}
 			st.cellSeeding = cs
 		} else {
 			st.cellSeeding.Title = w.Title
+			st.cellSeeding.Compact = true
+			st.cellSeeding.Expanded = st.Expanded
 			st.cellSeeding.ReadOnly = w.Committed
 			st.cellSeeding.SyncFromExternal(stored.Count, stored.Seeding)
 		}
@@ -129,6 +169,8 @@ func (st *DraftWidgetCardState) hydrateFromWidget(w *asternous.DraftWidget) {
 			rp := vizui.NewRatioPrepBlockState(w.Title, stored.StockLabel, stored.DiluentLabel, stored.Input)
 			rp.ID = w.DraftID
 			rp.SourceMode = "manual"
+			rp.Compact = true
+			rp.Expanded = st.Expanded
 			rp.ReadOnly = w.Committed
 			rp.OnChange = func() {
 				if st.syncing || st.OnPatch == nil {
@@ -142,11 +184,15 @@ func (st *DraftWidgetCardState) hydrateFromWidget(w *asternous.DraftWidget) {
 				}
 				if updated, err := st.OnPatch(w.DraftID, patch); err == nil && updated != nil {
 					st.Widget.Set(updated)
+					st.Copied.Set(false)
+					st.Rev.Set(st.Rev.Peek() + 1)
 				}
 			}
 			st.ratioPrep = rp
 		} else {
 			st.ratioPrep.Title = w.Title
+			st.ratioPrep.Compact = true
+			st.ratioPrep.Expanded = st.Expanded
 			st.ratioPrep.ReadOnly = w.Committed
 			st.ratioPrep.SyncFromExternal(stored.Input)
 		}
@@ -161,6 +207,8 @@ func (st *DraftWidgetCardState) hydrateFromWidget(w *asternous.DraftWidget) {
 			}
 			sd.DeadVolumeUL = in.DeadVolumeUL
 			sd.IncludeZero = in.IncludeZero
+			sd.Compact = true
+			sd.Expanded = st.Expanded
 			sd.ReadOnly = w.Committed
 			sd.Recompute()
 			sd.OnChange = func() {
@@ -173,9 +221,12 @@ func (st *DraftWidgetCardState) hydrateFromWidget(w *asternous.DraftWidget) {
 					"steps":                 sd.StepCount,
 					"target_step_volume_ul": sd.StepVolumeUL,
 					"dead_volume_ul":        sd.DeadVolumeUL,
+					"include_zero":          sd.IncludeZero,
 				}
 				if updated, err := st.OnPatch(w.DraftID, patch); err == nil && updated != nil {
 					st.Widget.Set(updated)
+					st.Copied.Set(false)
+					st.Rev.Set(st.Rev.Peek() + 1)
 				}
 			}
 			st.serialDil = sd
@@ -190,6 +241,8 @@ func (st *DraftWidgetCardState) hydrateFromWidget(w *asternous.DraftWidget) {
 			st.serialDil.StepVolumeUL = in.TargetStepVolumeUL
 			st.serialDil.DeadVolumeUL = in.DeadVolumeUL
 			st.serialDil.IncludeZero = in.IncludeZero
+			st.serialDil.Compact = true
+			st.serialDil.Expanded = st.Expanded
 			st.serialDil.ReadOnly = w.Committed
 			st.serialDil.Recompute()
 			st.serialDil.Rev.Set(st.serialDil.Rev.Peek() + 1)
@@ -244,6 +297,8 @@ func (st *DraftWidgetCardState) hydrateFromWidget(w *asternous.DraftWidget) {
 				EquationText:     eq,
 				Points:           pts,
 				Unknowns:         unks,
+				Compact:          true,
+				Expanded:         st.Expanded,
 				ReadOnly:         w.Committed,
 				Rev:              ui.NewSignal(uint64(1)),
 			}
@@ -274,6 +329,8 @@ func (st *DraftWidgetCardState) hydrateFromWidget(w *asternous.DraftWidget) {
 			sc.EquationText = eq
 			sc.Points = pts
 			sc.Unknowns = unks
+			sc.Compact = true
+			sc.Expanded = st.Expanded
 			sc.ReadOnly = w.Committed
 			sc.Rev.Set(sc.Rev.Peek() + 1)
 		}
@@ -300,13 +357,13 @@ func (st *DraftWidgetCardState) hydrateFromWidget(w *asternous.DraftWidget) {
 					FittedY: sp.FittedResponse,
 				})
 			}
-			ic50Text := "N/A"
+			ic50Text := "—"
 			if res.DoseResponse.IC50 != nil && !math.IsNaN(*res.DoseResponse.IC50) {
 				ic50Text = fmt.Sprintf("%.4g %s", *res.DoseResponse.IC50, res.DoseUnit)
 			}
 			grp := res.DoseResponse.Group
 			if grp == "" {
-				grp = "Treatment"
+				grp = "给药组"
 			}
 			arms := []vizui.DoseResponseArm{{
 				GroupName:      grp,
@@ -319,16 +376,22 @@ func (st *DraftWidgetCardState) hydrateFromWidget(w *asternous.DraftWidget) {
 			}}
 			if st.doseResp == nil {
 				st.doseResp = &vizui.DoseResponseBlockState{
-					Title:  w.Title,
-					Mode:   "dose_response",
-					XLabel: "Dose (" + res.DoseUnit + ")",
-					YLabel: "Response",
-					Arms:   arms,
-					Rev:    ui.NewSignal(uint64(1)),
+					Title:    w.Title,
+					Mode:     "dose_response",
+					XLabel:   "浓度 (" + res.DoseUnit + ")",
+					YLabel:   "响应",
+					Arms:     arms,
+					Compact:  true,
+					Expanded: st.Expanded,
+					ReadOnly: w.Committed,
+					Rev:      ui.NewSignal(uint64(1)),
 				}
 			} else {
 				st.doseResp.Title = w.Title
 				st.doseResp.Arms = arms
+				st.doseResp.Compact = true
+				st.doseResp.Expanded = st.Expanded
+				st.doseResp.ReadOnly = w.Committed
 				st.doseResp.Rev.Set(st.doseResp.Rev.Peek() + 1)
 			}
 		}
@@ -374,24 +437,44 @@ func formatCurveEquation(fit analysis.StandardCurveFitResult) string {
 	return fmt.Sprintf("y = %.4gx + %.4g", fit.Slope, fit.Intercept)
 }
 
-// RenderDraftWidgetCard renders a session-scoped Chat DraftWidget wrapped with a
-// crisp scope indicator and explicit confirm-commit CTA over shared AsterCore/vizui.
+func stripDraftDebugTags(raw string, debugMode bool) string {
+	if debugMode || raw == "" {
+		return raw
+	}
+	cleaned := reDraftTagSC.ReplaceAllString(raw, " ")
+	cleaned = reDraftTagBlk.ReplaceAllString(cleaned, " ")
+	cleaned = strings.Join(strings.Fields(cleaned), " ")
+	return strings.TrimSpace(cleaned)
+}
+
+// RenderDraftWidgetCard renders a session-scoped Chat DraftWidget as ONE unified
+// Leica Monochrome surface (tok.Surface, PanelRadius, top-lit hairline border,
+// concentric inner well) with compact-by-default semantic zoom and in-card footer.
 func RenderDraftWidgetCard(tok tokens.Tokens, st *DraftWidgetCardState, mobile bool) ui.Element {
 	if st == nil {
 		return ui.Column()
 	}
+	st.ensureSignals()
+
 	return ui.Column().Key("draft-widget-card:"+st.DraftID).Style(
 		s.Width(s.Fill),
+		s.Radius(float32(tok.PanelRadius)),
+		s.Background(tok.Surface),
+		tokens.TopLitBorder(tok, 1),
+		s.Padding(float32(tok.Spacing12), float32(tok.Spacing16)),
 		s.Gap(float32(tok.Spacing8)),
+		s.Shadow(s.BoxShadow{Y: 1, Blur: 3, Color: tok.ShadowAmbient}),
 	).Children(func() {
+		_ = st.Rev.Get()
 		w := st.Widget.Get()
 		if w == nil {
 			return
 		}
 		debugOn := st.DebugMode != nil && st.DebugMode.Get()
 		canCommit := !w.Committed && w.Status != aci.StatusDraftWaitingInput && w.Status != "invalid" && st.OnCommit != nil && supportsExplicitCommit(w.Component)
-		// Single slim scope bar above the authoritative vizui card (keyed on state so toggles never corrupt MyGo's stack).
-		ui.Row().Key(fmt.Sprintf("scope-%v-%s-%v-%v", w.Committed, w.Status, debugOn, canCommit)).Style(
+
+		// In-card calm status & revision strip (never detached outside the card).
+		ui.Row().Key(fmt.Sprintf("status-%v-%d-%s-%v", w.Committed, w.Revision, w.Status, debugOn)).Style(
 			s.Width(s.Fill),
 			s.Wrap(true),
 			s.Align(s.Center),
@@ -403,30 +486,25 @@ func RenderDraftWidgetCard(tok tokens.Tokens, st *DraftWidgetCardState, mobile b
 				s.Gap(float32(tok.Spacing8)),
 				s.Wrap(true),
 			).Children(func() {
-				badgeText := "试算草案 · 未写入文档"
-				badgeBg := tok.WarningBg
-				badgeFg := tok.WarningText
-				if w.Committed {
-					badgeText = "已写入正式文档"
-					badgeBg = tok.SuccessBg
-					badgeFg = tok.SuccessText
-				} else if w.Status == aci.StatusDraftWaitingInput {
-					badgeText = "试算草案 · 待补实测值"
+				renderDraftStatusPill(tok, w)
+				if w.Revision > 1 {
+					ui.Row().Style(
+						s.Align(s.Center),
+						s.Padding(0, float32(tok.Spacing8)),
+						s.MinHeight(float32(tok.Spacing20)),
+						s.Radius(float32(tok.PillRadius)),
+						s.Background(tok.Elevated),
+						s.BorderWidth(1),
+						s.BorderColor(tok.BorderSubtle),
+					).Children(func() {
+						ui.Text(fmt.Sprintf("Rev %d", w.Revision)).Style(
+							s.FontSize(float32(tok.TextMeta)),
+							s.FontFeatures("tnum"),
+							s.TextColor(tok.TextMuted),
+							s.SingleLine(true),
+						)
+					})
 				}
-				ui.Row().Style(
-					s.Padding(float32(tok.Spacing4), float32(tok.Spacing8)),
-					s.Radius(float32(tok.PillRadius)),
-					s.Background(badgeBg),
-					s.BorderWidth(1),
-					s.BorderColor(tok.BorderSubtle),
-				).Children(func() {
-					ui.Text(badgeText).Style(
-						s.FontSize(float32(tok.TextMeta)),
-						s.FontWeight(s.Semibold),
-						s.TextColor(badgeFg),
-						s.SingleLine(true),
-					)
-				})
 				if debugOn {
 					meta := w.Component
 					if w.CommitModuleID != "" {
@@ -439,48 +517,13 @@ func RenderDraftWidgetCard(tok tokens.Tokens, st *DraftWidgetCardState, mobile b
 					)
 				}
 			})
-
-			if canCommit {
-				components.ButtonWith("确认写入文档", components.ButtonOptions{
-					Variant: components.ButtonPrimary,
-				}).OnClick(func() {
-					cur := st.Widget.Peek()
-					if cur == nil || st.OnCommit == nil {
-						return
-					}
-					resp, err := st.OnCommit(cur.DraftID)
-					if err != nil {
-						st.ErrMsg.Set(err.Error())
-						return
-					}
-					if !resp.OK {
-						if resp.Error != nil && resp.Error.Message != "" {
-							st.ErrMsg.Set(resp.Error.Message)
-						} else {
-							st.ErrMsg.Set("commit blocked")
-						}
-						return
-					}
-					if resp.DraftWidget != nil {
-						st.ApplyDraftUpdate(resp.DraftWidget)
-					} else {
-						cp := *cur
-						cp.Committed = true
-						cp.Status = aci.StatusCommitted
-						if len(resp.ObjectRefs) > 0 {
-							cp.CommitModuleID = resp.ObjectRefs[0]
-						}
-						st.ApplyDraftUpdate(&cp)
-					}
-				})
-			}
 		})
 
 		ui.Show(func() bool { return st.ErrMsg.Get() != "" }, func() {
 			ui.Row().Style(
 				s.Width(s.Fill),
-				s.Padding(float32(tok.Spacing8)),
-				s.Radius(float32(tok.ControlRadius)),
+				s.Padding(float32(tok.Spacing8), float32(tok.Spacing12)),
+				s.Radius(tok.InnerPanelRadius(tok.Spacing4)),
 				s.Background(tok.DangerBg),
 				s.BorderWidth(1),
 				s.BorderColor(tok.Danger),
@@ -492,36 +535,279 @@ func RenderDraftWidgetCard(tok tokens.Tokens, st *DraftWidgetCardState, mobile b
 			})
 		})
 
+		footerFn := func() {
+			renderDraftCardFooter(tok, st, w, canCommit, mobile)
+		}
+
+		stripInnerCardChrome := func(el ui.Element) {
+			el.Style(
+				s.BorderWidth(0),
+				s.Background(s.Transparent),
+				s.Padding(0),
+				s.Radius(0),
+			)
+		}
+
 		switch {
 		case st.cellSeeding != nil:
-			if st.cellSeeding.SeedingInput.ActualStockCellsPerML != nil && len(st.cellSeeding.CountInput.SquareCounts) == 0 {
-				ui.Row().Style(
-					s.Width(s.Fill),
-					s.Padding(float32(tok.Spacing4), float32(tok.Spacing8)),
-					s.Radius(float32(tok.ControlRadius)),
-					s.Background(tok.InfoBg),
-					s.BorderWidth(1),
-					s.BorderColor(tok.BorderSubtle),
-				).Children(func() {
-					ui.Text(fmt.Sprintf("已直接录入活细胞浓度 · %.3g cells/mL（非血球计数板测算）", *st.cellSeeding.SeedingInput.ActualStockCellsPerML)).Style(
-						s.FontSize(float32(tok.TextMeta)),
-						s.TextColor(tok.InfoText),
-					)
-				})
-			}
-			vizui.RenderCellSeedingBlock(tok, st.cellSeeding, mobile)
+			st.cellSeeding.Compact = true
+			st.cellSeeding.HideHeaderToggle = true
+			st.cellSeeding.Expanded = st.Expanded
+			st.cellSeeding.DebugMode = debugOn
+			st.cellSeeding.CompactFooter = footerFn
+			stripInnerCardChrome(vizui.RenderCellSeedingBlock(tok, st.cellSeeding, mobile))
 		case st.ratioPrep != nil:
-			vizui.RenderRatioPrepBlock(tok, st.ratioPrep, mobile)
+			st.ratioPrep.Compact = true
+			st.ratioPrep.HideHeaderToggle = true
+			st.ratioPrep.Expanded = st.Expanded
+			st.ratioPrep.DebugMode = debugOn
+			st.ratioPrep.CompactFooter = footerFn
+			stripInnerCardChrome(vizui.RenderRatioPrepBlock(tok, st.ratioPrep, mobile))
 		case st.serialDil != nil:
-			vizui.RenderSerialDilutionBlock(tok, st.serialDil, mobile)
+			st.serialDil.Compact = true
+			st.serialDil.HideHeaderToggle = true
+			st.serialDil.Expanded = st.Expanded
+			st.serialDil.DebugMode = debugOn
+			st.serialDil.CompactFooter = footerFn
+			stripInnerCardChrome(vizui.RenderSerialDilutionBlock(tok, st.serialDil, mobile))
 		case st.stdCurve != nil:
-			vizui.RenderStandardCurveBlock(tok, st.stdCurve, mobile)
+			st.stdCurve.Compact = true
+			st.stdCurve.HideHeaderToggle = true
+			st.stdCurve.Expanded = st.Expanded
+			st.stdCurve.DebugMode = debugOn
+			st.stdCurve.CompactFooter = footerFn
+			stripInnerCardChrome(vizui.RenderStandardCurveBlock(tok, st.stdCurve, mobile))
 		case st.doseResp != nil:
-			vizui.RenderDoseResponseBlock(tok, st.doseResp, mobile)
+			st.doseResp.Compact = true
+			st.doseResp.HideHeaderToggle = true
+			st.doseResp.Expanded = st.Expanded
+			st.doseResp.DebugMode = debugOn
+			st.doseResp.CompactFooter = footerFn
+			stripInnerCardChrome(vizui.RenderDoseResponseBlock(tok, st.doseResp, mobile))
 		case st.heatmap != nil:
-			vizui.RenderPlateHeatmap(tok, st.heatmap, mobile)
+			stripInnerCardChrome(vizui.RenderPlateHeatmap(tok, st.heatmap, mobile))
+			ui.Box().Style(s.Width(s.Fill), s.Height(1), s.Background(tok.HairlineDivider))
+			ui.Row().Style(s.Width(s.Fill), s.Wrap(true), s.Align(s.Center), s.Gap(float32(tok.Spacing8))).Children(footerFn)
 		default:
-			renderDraftFallbackSummary(tok, w)
+			renderDraftFallbackSummary(tok, w, debugOn)
+			ui.Box().Style(s.Width(s.Fill), s.Height(1), s.Background(tok.HairlineDivider))
+			ui.Row().Style(s.Width(s.Fill), s.Wrap(true), s.Align(s.Center), s.Gap(float32(tok.Spacing8))).Children(footerFn)
+		}
+	})
+}
+
+func renderDraftStatusPill(tok tokens.Tokens, w *asternous.DraftWidget) {
+	badgeText := "试算草案"
+	badgeBg := tok.Elevated
+	badgeFg := tok.TextMuted
+	var icon *ui.SVG
+	if w.Committed {
+		badgeText = "已写入文档"
+		badgeBg = tok.SuccessBg
+		badgeFg = tok.SuccessText
+		icon = lucide.Check()
+	} else if w.Status == aci.StatusDraftWaitingInput {
+		badgeText = "待补实测"
+		badgeBg = tok.WarningBg
+		badgeFg = tok.WarningText
+	}
+	ui.Row().Style(
+		s.Align(s.Center),
+		s.AlignSelf(s.Center),
+		s.Gap(float32(tok.Spacing4)),
+		s.Padding(0, float32(tok.Spacing8)),
+		s.MinHeight(float32(tok.Spacing24)),
+		s.Radius(float32(tok.PillRadius)),
+		s.Background(badgeBg),
+		s.BorderWidth(1),
+		s.BorderColor(tok.BorderSubtle),
+	).Children(func() {
+		if icon != nil {
+			ui.Icon(icon).Style(
+				s.Width(float32(tok.IconSm)),
+				s.Height(float32(tok.IconSm)),
+				s.TextColor(badgeFg),
+				s.NoShrink(true),
+			)
+		}
+		ui.Text(badgeText).Style(
+			s.FontSize(float32(tok.TextMeta)),
+			s.FontWeight(s.Semibold),
+			s.TextColor(badgeFg),
+			s.SingleLine(true),
+		)
+	})
+}
+
+func renderDraftCardFooter(tok tokens.Tokens, st *DraftWidgetCardState, w *asternous.DraftWidget, canCommit, mobile bool) {
+	if st == nil || w == nil {
+		return
+	}
+	touchH := float32(tok.ButtonHeight)
+	if mobile && float32(tok.Spacing48) > touchH {
+		touchH = float32(tok.Spacing48) - float32(tok.Spacing4) // 44dp mobile hit target
+	}
+
+	ui.Row().Style(
+		s.Width(s.Fill),
+		s.Wrap(true),
+		s.Align(s.Center),
+		s.Justify(s.SpaceBetween),
+		s.Gap(float32(tok.Spacing8)),
+	).Children(func() {
+		ui.Row().Style(
+			s.Align(s.Center),
+			s.Gap(float32(tok.Spacing8)),
+			s.Wrap(true),
+		).Children(func() {
+			if !w.Committed && supportsParamExpand(w.Component) {
+				isExp := st.Expanded.Get()
+				lbl := "调整参数 ▾"
+				bg := tok.ElementBg
+				fg := tok.Text
+				bd := tok.BorderSubtle
+				if isExp {
+					lbl = "收起参数 ▴"
+					bg = tok.SelectedRow
+					bd = tok.BorderStrong
+				}
+				ui.ButtonBase().
+					Label("调整参数").
+					Style(
+						motion.TactilePress(),
+						s.Direction(s.Horizontal),
+						s.Align(s.Center),
+						s.Justify(s.Center),
+						s.MinHeight(touchH),
+						s.Padding(0, float32(tok.Spacing12)),
+						s.Radius(float32(tok.ControlRadius)),
+						s.Background(bg),
+						s.BorderWidth(1),
+						s.BorderColor(bd),
+						s.Hover(s.Background(tok.ElementHover)),
+						s.Cursor(s.CursorPointer),
+						s.NoShrink(true),
+					).
+					Children(func() {
+						ui.Text(lbl).Style(
+							s.FontSize(float32(tok.TextMeta)),
+							s.FontWeight(s.Medium),
+							s.TextColor(fg),
+							s.SingleLine(true),
+						)
+					}).
+					OnClick(func() {
+						st.Expanded.Set(!st.Expanded.Peek())
+					})
+			}
+
+			copied := st.Copied.Get()
+			copyLbl := "复制结果"
+			copyFg := tok.TextMuted
+			if copied {
+				copyLbl = "已复制"
+				copyFg = tok.SuccessText
+			}
+			ui.ButtonBase().
+				Label("复制结果").
+				Style(
+					motion.TactilePress(),
+					s.Direction(s.Horizontal),
+					s.Align(s.Center),
+					s.Justify(s.Center),
+					s.Gap(float32(tok.Spacing4)),
+					s.MinHeight(touchH),
+					s.Padding(0, float32(tok.Spacing12)),
+					s.Radius(float32(tok.ControlRadius)),
+					s.Background(s.Transparent),
+					s.Hover(s.Background(tok.GhostHover)),
+					s.Pressed(s.Background(tok.GhostActive)),
+					s.Cursor(s.CursorPointer),
+					s.NoShrink(true),
+				).
+				Children(func() {
+					ic := lucide.Copy()
+					if copied {
+						ic = lucide.Check()
+					}
+					ui.Icon(ic).Style(
+						s.Width(float32(tok.IconSm)),
+						s.Height(float32(tok.IconSm)),
+						s.TextColor(copyFg),
+						s.NoShrink(true),
+					)
+					ui.Text(copyLbl).Style(
+						s.FontSize(float32(tok.TextMeta)),
+						s.FontWeight(s.Medium),
+						s.TextColor(copyFg),
+						s.SingleLine(true),
+					)
+				}).
+				OnClick(func() {
+					summary := FormatDraftSummary(st, w)
+					if c := ui.Current(); c != nil {
+						c.WriteClipboard(summary)
+					}
+					if st.OnCopy != nil {
+						st.OnCopy(summary)
+					}
+					st.Copied.Set(true)
+				})
+		})
+
+		if canCommit {
+			components.ButtonWith("确认写入文档", components.ButtonOptions{
+				Variant: components.ButtonPrimary,
+			}).Style(s.MinHeight(touchH)).OnClick(func() {
+				cur := st.Widget.Peek()
+				if cur == nil || st.OnCommit == nil {
+					return
+				}
+				resp, err := st.OnCommit(cur.DraftID)
+				if err != nil {
+					st.ErrMsg.Set(err.Error())
+					return
+				}
+				if !resp.OK {
+					if resp.Error != nil && resp.Error.Message != "" {
+						st.ErrMsg.Set(resp.Error.Message)
+					} else {
+						st.ErrMsg.Set("写入文档被拦截，请检查实验状态与参数")
+					}
+					return
+				}
+				if resp.DraftWidget != nil {
+					st.ApplyDraftUpdate(resp.DraftWidget)
+				} else {
+					cp := *cur
+					cp.Committed = true
+					cp.Status = aci.StatusCommitted
+					if len(resp.ObjectRefs) > 0 {
+						cp.CommitModuleID = resp.ObjectRefs[0]
+					}
+					st.ApplyDraftUpdate(&cp)
+				}
+			})
+		} else if w.Committed {
+			ui.Row().Style(
+				s.Align(s.Center),
+				s.Gap(float32(tok.Spacing4)),
+				s.MinHeight(touchH),
+				s.Padding(0, float32(tok.Spacing8)),
+			).Children(func() {
+				ui.Icon(lucide.Check()).Style(
+					s.Width(float32(tok.IconSm)),
+					s.Height(float32(tok.IconSm)),
+					s.TextColor(tok.SuccessText),
+					s.NoShrink(true),
+				)
+				ui.Text("已写入").Style(
+					s.FontSize(float32(tok.TextMeta)),
+					s.FontWeight(s.Medium),
+					s.TextColor(tok.SuccessText),
+					s.SingleLine(true),
+				)
+			})
 		}
 	})
 }
@@ -535,33 +821,145 @@ func supportsExplicitCommit(component string) bool {
 	}
 }
 
-func renderDraftFallbackSummary(tok tokens.Tokens, w *asternous.DraftWidget) {
+func supportsParamExpand(component string) bool {
+	switch component {
+	case "SC-14", "SC-11", "SC-13", "SC-25", "SC-26":
+		return true
+	default:
+		return false
+	}
+}
+
+// FormatDraftSummary builds a clean plain-text scientific summary suitable for
+// clipboard export without exposing internal SC-*/blk-* IDs.
+func FormatDraftSummary(st *DraftWidgetCardState, w *asternous.DraftWidget) string {
+	if w == nil {
+		return ""
+	}
+	title := stripDraftDebugTags(strings.TrimSpace(w.Title), false)
+	if title == "" {
+		title = "科学试算结果"
+	}
+	var lines []string
+	lines = append(lines, title)
+
+	switch {
+	case st != nil && st.cellSeeding != nil:
+		cRes, sRes, wells, errMsg := st.cellSeeding.Evaluate()
+		if errMsg != "" {
+			lines = append(lines, "状态: 参数异常 — "+errMsg)
+		} else if sRes.StockSuspensionUL != nil && sRes.MediaVolumeUL != nil {
+			conc := 0.0
+			src := "血球计数测算"
+			if st.cellSeeding.SeedingInput.ActualStockCellsPerML != nil && *st.cellSeeding.SeedingInput.ActualStockCellsPerML > 0 {
+				conc = *st.cellSeeding.SeedingInput.ActualStockCellsPerML
+				src = "直接录入"
+			} else if cRes.HasCount {
+				conc = cRes.ViableCellsPerML
+			}
+			lines = append(lines,
+				fmt.Sprintf("规模: %d 孔 · %.0f cells/孔 · %.1f µL/孔 · %.0f%% 余量",
+					wells, st.cellSeeding.SeedingInput.TargetCellsPerWell, st.cellSeeding.SeedingInput.VolumePerWellUL, st.cellSeeding.SeedingInput.OveragePct),
+				fmt.Sprintf("活细胞浓度 (%s): %.3e cells/mL", src, conc),
+				fmt.Sprintf("原细胞悬液: %.1f µL | 培养基: %.1f µL | 总混悬液: %.1f µL",
+					*sRes.StockSuspensionUL, *sRes.MediaVolumeUL, sRes.TotalSuspensionUL),
+			)
+		} else {
+			lines = append(lines,
+				fmt.Sprintf("规模: %d 孔 · %.0f cells/孔 · %.1f µL/孔 · %.0f%% 余量",
+					wells, st.cellSeeding.SeedingInput.TargetCellsPerWell, st.cellSeeding.SeedingInput.VolumePerWellUL, st.cellSeeding.SeedingInput.OveragePct),
+				"原细胞悬液: 待计算（等待活细胞浓度或血球计数结果）",
+			)
+		}
+
+	case st != nil && st.ratioPrep != nil:
+		res, cnt, _ := st.ratioPrep.Evaluate()
+		if res.Valid {
+			lines = append(lines,
+				fmt.Sprintf("配比 1:%.4g · %d 孔 · %.1f µL/孔 · %.0f%% 余量",
+					st.ratioPrep.Input.RatioDenom, cnt, st.ratioPrep.Input.VolumePerTargetUL, st.ratioPrep.Input.OveragePct),
+				fmt.Sprintf("%s: %.1f µL | %s: %.1f µL | 总工作液: %.1f µL",
+					st.ratioPrep.StockLabel, res.StockVolumeUL, st.ratioPrep.DiluentLabel, res.DiluentVolumeUL, res.TotalVolumeUL),
+			)
+		} else {
+			lines = append(lines, "配比参数无效: "+res.ErrorMsg)
+		}
+
+	case st != nil && st.serialDil != nil:
+		sd := st.serialDil
+		unit := sd.ConcUnit
+		if unit == "" {
+			unit = "ng/mL"
+		}
+		lines = append(lines,
+			fmt.Sprintf("起始浓度 %.4g %s · 1:%.4g · %d 级 · 每步 %.1f µL",
+				sd.TopConc, unit, sd.DilutionFactor, sd.StepCount, sd.StepVolumeUL),
+		)
+		if len(sd.Steps) > 1 {
+			lines = append(lines, fmt.Sprintf("单级移液: %.1f µL + 稀释液 %.1f µL", sd.Steps[1].TransferUL, sd.Steps[1].DiluentUL))
+		}
+
+	case st != nil && st.stdCurve != nil:
+		sc := st.stdCurve
+		lines = append(lines, fmt.Sprintf("模型: %s · R² = %.4f · RMSE = %.4g", strings.ToUpper(sc.Model), sc.R2, sc.RMSE))
+		if sc.EquationText != "" {
+			lines = append(lines, "方程: "+sc.EquationText)
+		}
+		for _, u := range sc.Unknowns {
+			if u.Conc != nil {
+				lines = append(lines, fmt.Sprintf("未知样 %s: %.4g %s", u.Label, *u.Conc, sc.Unit))
+			}
+		}
+
+	case st != nil && st.doseResp != nil:
+		for _, arm := range st.doseResp.Arms {
+			lines = append(lines, fmt.Sprintf("%s: IC50 = %s · R² = %.3f", arm.GroupName, arm.IC50Text, arm.R2))
+		}
+
+	default:
+		if p := strings.TrimSpace(w.AsterMLPreview); p != "" {
+			lines = append(lines, p)
+		}
+	}
+
+	return strings.Join(lines, "\n")
+}
+
+func renderDraftFallbackSummary(tok tokens.Tokens, w *asternous.DraftWidget, debugOn bool) {
+	title := stripDraftDebugTags(strings.TrimSpace(w.Title), debugOn)
+	if title == "" {
+		title = "试算对象"
+	}
 	ui.Column().Style(
 		s.Width(s.Fill),
-		s.Padding(float32(tok.Spacing12)),
-		s.Radius(float32(tok.PanelRadius)),
-		s.Background(tok.Surface),
-		s.BorderWidth(1),
-		s.BorderColor(tok.BorderSubtle),
 		s.Gap(float32(tok.Spacing8)),
 	).Children(func() {
-		ui.Text(w.Title).Style(
-			s.FontSize(float32(tok.TextData)),
-			s.FontWeight(s.Semibold),
+		ui.Text(title).Style(
+			s.FontSize(float32(tok.TextSection)),
+			s.FontWeight(s.Bold),
 			s.TextColor(tok.Text),
 		)
 		preview := strings.TrimSpace(w.AsterMLPreview)
 		if preview == "" {
 			preview = strings.TrimSpace(string(w.ResultJSON))
 			if len(preview) > 220 {
-				preview = preview[:220] + "..."
+				preview = preview[:220] + "…"
 			}
 		}
 		if preview != "" {
-			ui.Text(preview).Style(
-				s.FontSize(float32(tok.TextMeta)),
-				s.TextColor(tok.TextMuted),
-			)
+			ui.Box().Style(
+				s.Width(s.Fill),
+				s.Padding(float32(tok.Spacing12)),
+				s.Radius(tok.InnerPanelRadius(tok.Spacing4)),
+				s.Background(tok.Canvas),
+				s.BorderWidth(1),
+				s.BorderColor(tok.BorderSubtle),
+			).Children(func() {
+				ui.Text(preview).Style(
+					s.FontSize(float32(tok.TextMeta)),
+					s.TextColor(tok.TextMuted),
+				)
+			})
 		}
 	})
 }

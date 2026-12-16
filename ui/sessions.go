@@ -38,6 +38,7 @@ func DefaultModelCatalog() []agent.ModelOption {
 		{ID: "gpt-4o-mini", Label: "GPT-4o mini", Provider: "OpenAI", SupportsVision: true},
 		{ID: "claude-sonnet-4-5", Label: "Claude 4.5 Sonnet", Provider: "Anthropic", SupportsVision: true, SupportsThinking: true},
 		{ID: "gemini-2.5-pro", Label: "Gemini 2.5 Pro", Provider: "Google", SupportsVision: true, SupportsThinking: true},
+		{ID: "qwen2.5:14b", Label: "Ollama 本地模型", Provider: "Local", SupportsThinking: false},
 	}
 }
 
@@ -56,6 +57,7 @@ func ProviderPresets() []ProviderPreset {
 		{Name: "OpenAI", Dialect: asternous.DialectOpenAI, BaseURL: "https://api.openai.com/v1", ModelID: "gpt-4o"},
 		{Name: "Anthropic", Dialect: asternous.DialectAnthropic, BaseURL: "https://api.anthropic.com", ModelID: "claude-sonnet-4-5"},
 		{Name: "Gemini", Dialect: asternous.DialectGemini, BaseURL: "https://generativelanguage.googleapis.com/v1beta", ModelID: "gemini-2.5-pro"},
+		{Name: "本地 Ollama", Dialect: asternous.DialectOpenAI, BaseURL: "http://localhost:11434/v1", ModelID: "qwen2.5:14b"},
 	}
 }
 
@@ -65,12 +67,12 @@ func ApplyModelPreset(st SettingsState, modelID string) SettingsState {
 	switch {
 	case strings.HasPrefix(modelID, "deepseek-"):
 		st.Dialect = asternous.DialectOpenAI
-		if st.BaseURL == "" || strings.Contains(st.BaseURL, "openai.com") || strings.Contains(st.BaseURL, "anthropic.com") || strings.Contains(st.BaseURL, "googleapis.com") {
+		if st.BaseURL == "" || strings.Contains(st.BaseURL, "openai.com") || strings.Contains(st.BaseURL, "anthropic.com") || strings.Contains(st.BaseURL, "googleapis.com") || isLocalModelEndpoint(st.BaseURL) {
 			st.BaseURL = "https://api.deepseek.com/v1"
 		}
 	case strings.HasPrefix(modelID, "gpt-"):
 		st.Dialect = asternous.DialectOpenAI
-		if st.BaseURL == "" || strings.Contains(st.BaseURL, "deepseek.com") || strings.Contains(st.BaseURL, "anthropic.com") || strings.Contains(st.BaseURL, "googleapis.com") {
+		if st.BaseURL == "" || strings.Contains(st.BaseURL, "deepseek.com") || strings.Contains(st.BaseURL, "anthropic.com") || strings.Contains(st.BaseURL, "googleapis.com") || isLocalModelEndpoint(st.BaseURL) {
 			st.BaseURL = "https://api.openai.com/v1"
 		}
 	case strings.HasPrefix(modelID, "claude-"):
@@ -79,6 +81,11 @@ func ApplyModelPreset(st SettingsState, modelID string) SettingsState {
 	case strings.HasPrefix(modelID, "gemini-"):
 		st.Dialect = asternous.DialectGemini
 		st.BaseURL = "https://generativelanguage.googleapis.com/v1beta"
+	case strings.Contains(modelID, ":"):
+		st.Dialect = asternous.DialectOpenAI
+		if st.BaseURL == "" || !isLocalModelEndpoint(st.BaseURL) {
+			st.BaseURL = "http://localhost:11434/v1"
+		}
 	}
 	return st
 }

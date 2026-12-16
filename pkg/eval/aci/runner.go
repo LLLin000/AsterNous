@@ -439,7 +439,7 @@ func runSingleTask(ctx context.Context, cfg RunConfig, task TaskSpec) (TaskTelem
 		tel.ResponseExcerpt = trimExcerpt(tel.FinalResponse, 360)
 	}
 
-	finalizeTaskToolTelemetry(task.ID, &tel)
+	finalizeTaskToolTelemetryForTask(task, &tel)
 	if tel.TxCommitCount < evalCtx.TxCommitCount {
 		tel.TxCommitCount = evalCtx.TxCommitCount
 	}
@@ -471,6 +471,14 @@ func applyTaskValidation(tel *TaskTelemetry, turnFailed bool, cr CheckResult) {
 }
 
 func finalizeTaskToolTelemetry(taskID string, tel *TaskTelemetry) {
+	if task, ok := findEvalTaskByID(taskID); ok {
+		finalizeTaskToolTelemetryForTask(task, tel)
+		return
+	}
+	finalizeTaskToolTelemetryForTask(TaskSpec{ID: taskID}, tel)
+}
+
+func finalizeTaskToolTelemetryForTask(task TaskSpec, tel *TaskTelemetry) {
 	if tel == nil {
 		return
 	}
@@ -490,7 +498,7 @@ func finalizeTaskToolTelemetry(taskID string, tel *TaskTelemetry) {
 	committedIDs := map[string]bool{}
 	lastDocHash := ""
 	for i := range tel.ToolCalls {
-		classifyToolOutcome(taskID, &tel.ToolCalls[i])
+		classifyToolOutcomeForTask(task, &tel.ToolCalls[i])
 		tel.OutcomeCounts[tel.ToolCalls[i].Outcome]++
 		if tel.ToolCalls[i].Outcome == ToolOutcomeUnexpectedError {
 			tel.ToolErrors++
@@ -501,7 +509,7 @@ func finalizeTaskToolTelemetry(taskID string, tel *TaskTelemetry) {
 		committed, affected, nextHash := inspectToolCommit(tel.ToolCalls[i])
 		if nextHash != "" && nextHash != lastDocHash {
 			lastDocHash = nextHash
-			if !committed && (tel.ToolCalls[i].Tool == "edit" || tel.ToolCalls[i].TxCommitted) {
+			if !committed && tel.ToolCalls[i].TxCommitted {
 				committed = true
 			}
 		}
@@ -537,7 +545,20 @@ func finalizeTaskToolTelemetry(taskID string, tel *TaskTelemetry) {
 	}
 }
 
+func isReadOnlyEvalTool(name string) bool {
+	switch strings.TrimSpace(name) {
+	case "observe_workspace", "inspect_object", "discover_tools", "discover_capabilities",
+		"analyze_readout", "read", "calc", "viz":
+		return true
+	default:
+		return false
+	}
+}
+
 func inspectToolCommit(tc ToolCallRecord) (bool, []string, string) {
+	if isReadOnlyEvalTool(tc.Tool) {
+		return false, nil, ""
+	}
 	if tc.TxCommitted {
 		return true, tc.TxAffectedIDs, ""
 	}
@@ -547,11 +568,9 @@ func inspectToolCommit(tc ToolCallRecord) (bool, []string, string) {
 	}
 	var aciEnv aci.Response
 	if json.Unmarshal([]byte(trimmed), &aciEnv) == nil && (aciEnv.Action != "" || aciEnv.Status != "") {
-		if aciEnv.OK && aciEnv.Status == aci.StatusCommitted && (aciEnv.Delta != nil || aciEnv.DocHash != "" || len(aciEnv.ObjectRefs) > 0) {
-			var ids []string
-			if aciEnv.Delta != nil {
-				ids = aciEnv.Delta.AffectedIDs
-			} else {
+		if aciEnv.OK && aciEnv.Status == aci.StatusCommitted && aciEnv.Delta != nil {
+			ids := aciEnv.Delta.AffectedIDs
+			if len(ids) == 0 {
 				ids = aciEnv.ObjectRefs
 			}
 			return true, ids, aciEnv.DocHash
@@ -563,7 +582,7 @@ func inspectToolCommit(tc ToolCallRecord) (bool, []string, string) {
 		WritesCount int      `json:"WritesCount"`
 		AffectedIDs []string `json:"affected_ids"`
 	}
-	if json.Unmarshal([]byte(trimmed), &editEnv) == nil && (editEnv.WritesCount > 0 || editEnv.NewHash != "") {
+	if json.Unmarshal([]byte(trimmed), &editEnv) == nil && editEnv.WritesCount > 0 {
 		return true, editEnv.AffectedIDs, editEnv.NewHash
 	}
 	return false, nil, ""
@@ -610,6 +629,14 @@ func firstNonEmpty(vals ...string) string {
 }
 
 func classifyToolOutcome(taskID string, tc *ToolCallRecord) {
+	task, _ := findEvalTaskByID(taskID)
+	if task.ID == "" {
+		task.ID = taskID
+	}
+	classifyToolOutcomeForTask(task, tc)
+}
+
+func classifyToolOutcomeForTask(task TaskSpec, tc *ToolCallRecord) {
 	if tc == nil {
 		return
 	}
@@ -651,7 +678,7 @@ func classifyToolOutcome(taskID string, tc *ToolCallRecord) {
 			return
 		}
 	case aci.StatusBlocked:
-		if isExpectedScientificRejection(taskID, tc.ErrorCode) {
+		if isExpectedScientificRejectionForTask(task, tc.ErrorCode) {
 			tc.Outcome = ToolOutcomeExpectedRejection
 			return
 		}
@@ -678,28 +705,39 @@ func extractBracketCode(msg string) string {
 	return ""
 }
 
+func findEvalTaskByID(taskID string) (TaskSpec, bool) {
+	id := strings.TrimSpace(taskID)
+	for _, ts := range All40Tasks() {
+		if ts.ID == id {
+			return ts, true
+		}
+	}
+	for _, ts := range Holdout12Tasks() {
+		if ts.ID == id {
+			return ts, true
+		}
+	}
+	return TaskSpec{}, false
+}
+
 func isExpectedScientificRejection(taskID, code string) bool {
+	if ts, ok := findEvalTaskByID(taskID); ok {
+		return isExpectedScientificRejectionForTask(ts, code)
+	}
+	return false
+}
+
+func isExpectedScientificRejectionForTask(task TaskSpec, code string) bool {
+	code = strings.TrimSpace(code)
 	if code == "" {
 		return false
 	}
-	switch code {
-	case "IMPOSSIBLE_DILUTION":
-		return taskID == "T03" || taskID == "T15" || taskID == "T29"
-	case "LOCKED_RECORDED_DATA", "PINNED_WELLS_LOCKED":
-		return taskID == "T09" || taskID == "T31" || taskID == "T36" || taskID == "T37"
-	case "GUARDRAIL_BLOCKED":
-		return taskID == "T09" || taskID == "T31" || taskID == "T35" || taskID == "T36" || taskID == "T37"
-	case "MODE_BLOCKED":
-		return taskID == "T35"
-	case "CROSS_PLATE_LINKAGE_REQUIRED":
-		return taskID == "T30"
-	case "IC50_NOT_IDENTIFIABLE":
-		return taskID == "T25"
-	case "AMBIGUOUS_OBJECT":
-		return taskID == "T11" || taskID == "T32"
-	default:
-		return false
+	for _, exp := range task.ExpectedRejections {
+		if strings.EqualFold(strings.TrimSpace(exp), code) {
+			return true
+		}
 	}
+	return false
 }
 
 func computeSummary(tasks []TaskTelemetry) AggregateSummary {

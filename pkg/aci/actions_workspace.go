@@ -25,6 +25,14 @@ type DiscoverToolsReq struct {
 	TopK  int    `json:"top_k,omitempty"`
 }
 
+// DiscoverCapabilitiesReq queries Wave 1-6 capabilities, AsterML schema_refs, and presets on demand.
+type DiscoverCapabilitiesReq struct {
+	Query     string `json:"query,omitempty"`
+	Wave      string `json:"wave,omitempty"`      // "" | "1-2" | "3" | "4" | "5" | "6" | "all"
+	Component string `json:"component,omitempty"` // optional e.g. "SC-04", "SC-30"
+	TopK      int    `json:"top_k,omitempty"`
+}
+
 type workspaceObjectSummary struct {
 	ID         string `json:"id"`
 	Kind       string `json:"kind"`
@@ -350,7 +358,89 @@ func (s *Service) DiscoverTools(ctx context.Context, req DiscoverToolsReq) Respo
 			"query":        q,
 			"top_k":        ranked,
 			"capabilities": Wave12Capabilities(),
-			"note":         "All 12 Scientific ACI tools and 4 legacy primitives (read/edit/calc/viz) are always callable regardless of ranking.",
+			"note":         "All Scientific ACI tools and 4 legacy primitives (read/edit/calc/viz) are always callable regardless of ranking.",
+		},
+	}
+}
+
+// DiscoverCapabilities searches Wave 1-6 scientific capabilities (SC-01..SC-34),
+// returning matching AsterML schema_refs, presets, and call examples on demand.
+func (s *Service) DiscoverCapabilities(_ context.Context, req DiscoverCapabilitiesReq) Response {
+	q := strings.ToLower(strings.TrimSpace(req.Query))
+	waveFilter := strings.ToLower(strings.TrimSpace(req.Wave))
+	compFilter := strings.ToUpper(strings.TrimSpace(req.Component))
+	topK := req.TopK
+	if topK <= 0 {
+		topK = 8
+	}
+
+	all := AllCapabilities()
+	type scoredCap struct {
+		Capability CapabilityEntry `json:"capability"`
+		Score      int             `json:"score"`
+		Example    string          `json:"example,omitempty"`
+	}
+	var matches []scoredCap
+	for _, cap := range all {
+		if waveFilter != "" && waveFilter != "all" && !strings.EqualFold(cap.Wave, waveFilter) {
+			continue
+		}
+		if compFilter != "" && !strings.EqualFold(cap.Component, compFilter) {
+			continue
+		}
+		score := 1
+		if q != "" {
+			hay := strings.ToLower(cap.ID + " " + cap.Component + " " + cap.SchemaRef + " " + cap.Preset + " " + cap.Description + " " + strings.Join(cap.SearchTerms, " "))
+			score = 0
+			if strings.Contains(hay, q) {
+				score += 10
+			}
+			for _, tok := range splitSearchTokens(q) {
+				if len(tok) >= 2 && strings.Contains(hay, tok) {
+					score += 2
+				}
+			}
+			if score == 0 {
+				continue
+			}
+		}
+		ex := ""
+		if cap.Preset != "" {
+			kind := strings.Split(cap.SchemaRef, "@")[0]
+			if kind == "plate" {
+				ex = fmt.Sprintf(`insert_component({"kind":"plate","preset":%q,"title":%q})`, cap.Preset, cap.ID)
+			} else {
+				ex = fmt.Sprintf(`insert_component({"kind":%q,"preset":%q,"title":%q})`, kind, cap.Preset, cap.ID)
+			}
+		} else if len(cap.ToolNames) > 0 {
+			if exs := toolExamplesByName(cap.ToolNames[0]); len(exs) > 0 {
+				ex = exs[0]
+			}
+		}
+		matches = append(matches, scoredCap{Capability: cap, Score: score, Example: ex})
+	}
+	// Deterministic descending score sort preserving registry order on ties.
+	for i := 1; i < len(matches); i++ {
+		for j := i; j > 0 && matches[j].Score > matches[j-1].Score; j-- {
+			matches[j], matches[j-1] = matches[j-1], matches[j]
+		}
+	}
+	if topK < len(matches) {
+		matches = matches[:topK]
+	}
+
+	return Response{
+		OK:     true,
+		Status: StatusCommitted,
+		Action: "discover_capabilities",
+		Scope:  ScopeDocument,
+		Result: map[string]any{
+			"query":        req.Query,
+			"wave":         req.Wave,
+			"component":    req.Component,
+			"total_catalog": len(all),
+			"matches":      matches,
+			"note":         "Advisory only: core Wave 1-2 ACI tools and all 4 legacy primitives (read, edit, calc, viz) are always directly callable; use insert_component with kind+preset for Wave 3-6 blocks.",
 		},
 	}
 }

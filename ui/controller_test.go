@@ -131,7 +131,7 @@ func TestLiveControllerApprovalAndCancel(t *testing.T) {
 		c2.Send("hi", nil)
 		waitFor(t, "no-key error turn", func() bool {
 			for _, tm := range s2.Turns.Peek() {
-				if !tm.Mine && strings.Contains(tm.Error.Peek(), "API key") {
+				if !tm.Mine && strings.Contains(tm.Error.Peek(), "API 密钥") {
 					return true
 				}
 			}
@@ -268,5 +268,97 @@ func TestLiveControllerWave3A_LedgerSceneMutateRestoreAndEnvFallback(t *testing.
 	}
 	if store2.sceneCards["sc-w3a"].Scene.Inputs["n"].Value != 4 {
 		t.Fatalf("expected restored scene value n=4, got %v", store2.sceneCards["sc-w3a"].Scene.Inputs["n"].Value)
+	}
+}
+
+func TestLiveControllerLocalhostKeylessAndStreamIncludeUsage(t *testing.T) {
+	for _, k := range []string{"ASTERNOUS_API_KEY", "DEEPSEEK_API_KEY", "OPENAI_API_KEY", "OPENROUTER_API_KEY"} {
+		t.Setenv(k, "")
+	}
+
+	var sawIncludeUsage bool
+	var sawAuthHeader string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		sawAuthHeader = r.Header.Get("Authorization")
+		if r.URL.Path == "/v1/models" {
+			_, _ = w.Write([]byte(`{"data":[]}`))
+			return
+		}
+		var body struct {
+			Stream        bool `json:"stream"`
+			StreamOptions struct {
+				IncludeUsage bool `json:"include_usage"`
+			} `json:"stream_options"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		sawIncludeUsage = body.StreamOptions.IncludeUsage
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":\"local ok\"}}]}\n\n"))
+		_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]," + mockUsage + "}\n\n"))
+		_, _ = w.Write([]byte("data: [DONE]\n\n"))
+	}))
+	defer srv.Close()
+
+	for _, host := range []string{"http://localhost:11434/v1", "http://127.0.0.1:1234/v1", "http://[::1]:8000/v1"} {
+		if !isLocalModelEndpoint(host) {
+			t.Fatalf("expected %s to be detected as local endpoint", host)
+		}
+	}
+	if isLocalModelEndpoint("https://api.openai.com/v1") {
+		t.Fatal("remote endpoint must not bypass API key check")
+	}
+
+	// Replace 127.0.0.1 with localhost form to exercise keyless localhost connection + streaming usage.
+	localURL := strings.Replace(srv.URL, "127.0.0.1", "localhost", 1) + "/v1"
+	store := NewChatStore()
+	ctrl := NewLiveController(store, ControllerConfig{
+		VaultRoot: t.TempDir(), SessionID: "local-keyless", DocID: "exp-local", Goal: "local llm",
+	})
+	defer func() { _ = ctrl.Close() }()
+
+	st := DefaultSettings()
+	st.BaseURL = localURL
+	st.ModelID = "qwen2.5:14b"
+	if err := ctrl.ApplySettings(context.Background(), st); err != nil {
+		t.Fatalf("ApplySettings keyless localhost failed: %v", err)
+	}
+	if _, err := ctrl.TestConnection(context.Background(), st); err != nil {
+		t.Fatalf("TestConnection keyless localhost failed: %v", err)
+	}
+	if sawAuthHeader != "" {
+		t.Fatalf("expected empty Authorization header for keyless localhost, got %q", sawAuthHeader)
+	}
+
+	ctrl.Send("hello local", nil)
+	waitFor(t, "local streamed response", func() bool { return anyTurnText(store, "local ok") })
+	ctrl.Wait()
+	if !sawIncludeUsage {
+		t.Fatal("expected stream_options.include_usage=true on OpenAI streaming request")
+	}
+
+	sess := ctrl.session()
+	if sess == nil {
+		t.Fatal("expected live session")
+	}
+	if !sess.Config.AlwaysAskEdit || sess.Config.AutoApproveEdit {
+		t.Fatalf("expected AlwaysAskEdit=true AutoApproveEdit=false, got always=%v auto=%v", sess.Config.AlwaysAskEdit, sess.Config.AutoApproveEdit)
+	}
+	if sess.Config.ModelProfile == nil || sess.Config.ModelProfile.ContextWindow <= 0 {
+		t.Fatalf("expected ModelProfile plumbed onto SessionConfig, got %+v", sess.Config.ModelProfile)
+	}
+
+	// Verify AlwaysAskEdit=false toggles AutoApproveEdit=true on re-apply.
+	st.AlwaysAskEdit = false
+	st.ModelID = "claude-sonnet-4-5"
+	st.Dialect = asternous.DialectAnthropic
+	if err := ctrl.ApplySettings(context.Background(), st); err != nil {
+		t.Fatalf("ApplySettings AlwaysAskEdit=false failed: %v", err)
+	}
+	sess2 := ctrl.session()
+	if sess2.Config.AlwaysAskEdit || !sess2.Config.AutoApproveEdit {
+		t.Fatalf("expected AlwaysAskEdit=false AutoApproveEdit=true, got always=%v auto=%v", sess2.Config.AlwaysAskEdit, sess2.Config.AutoApproveEdit)
+	}
+	if sess2.Config.ModelProfile == nil || sess2.Config.ModelProfile.ContextWindow != 200000 {
+		t.Fatalf("expected claude-sonnet-4-5 200k profile, got %+v", sess2.Config.ModelProfile)
 	}
 }

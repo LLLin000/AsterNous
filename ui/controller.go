@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"os"
 	"strings"
 	"sync"
@@ -38,7 +39,25 @@ type ControllerConfig struct {
 	ActiveSelection string
 }
 
-var errNoAPIKey = errors.New("no model API key configured: save one in Settings → Models (or set OPENAI_API_KEY / DEEPSEEK_API_KEY)")
+var errNoAPIKey = errors.New("未配置模型 API 密钥：请在 设置 → 模型与凭据 中填写（或设置 OPENAI_API_KEY / DEEPSEEK_API_KEY）；本地 Ollama/vLLM 地址可留空")
+
+// isLocalModelEndpoint reports whether rawURL targets localhost, 127.0.0.1, or [::1],
+// allowing zero-friction keyless connections to Ollama, LM Studio, or local vLLM.
+func isLocalModelEndpoint(rawURL string) bool {
+	trimmed := strings.TrimSpace(rawURL)
+	if trimmed == "" {
+		return false
+	}
+	if !strings.Contains(trimmed, "://") {
+		trimmed = "http://" + trimmed
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil {
+		return false
+	}
+	host := strings.ToLower(strings.TrimSpace(u.Hostname()))
+	return host == "localhost" || host == "127.0.0.1" || host == "::1"
+}
 
 // LiveController owns an asternous.Session and projects it onto a ChatStore.
 type LiveController struct {
@@ -124,19 +143,20 @@ func (c *LiveController) ApplySettings(ctx context.Context, st SettingsState) er
 		ctx = c.ctx
 	}
 	apiKey := c.effectiveAPIKey()
-	if apiKey == "" {
+	if apiKey == "" && !isLocalModelEndpoint(st.BaseURL) {
 		// Still persist settings so the UI reflects the save; opening is
 		// deferred until a key exists (Send reports an informative error).
 		c.store.Settings.Set(st)
 		return errNoAPIKey
 	}
 	primary, err := asternous.NewModel(asternous.ModelConfig{
-		Dialect:           st.Dialect,
-		BaseURL:           st.BaseURL,
-		APIKey:            apiKey,
-		Model:             st.ModelID,
-		EnablePromptCache: true,
-		PromptCacheKey:    c.cfg.SessionID,
+		Dialect:            st.Dialect,
+		BaseURL:            st.BaseURL,
+		APIKey:             apiKey,
+		Model:              st.ModelID,
+		EnablePromptCache:  true,
+		PromptCacheKey:     c.cfg.SessionID,
+		StreamIncludeUsage: true,
 	})
 	if err != nil {
 		return fmt.Errorf("model: %w", err)
@@ -144,12 +164,13 @@ func (c *LiveController) ApplySettings(ctx context.Context, st SettingsState) er
 	model := asternous.NewRetryingModel(primary, asternous.RetryConfig{})
 	if st.FailoverModel != "" {
 		fb, err := asternous.NewModel(asternous.ModelConfig{
-			Dialect:           st.Dialect,
-			BaseURL:           st.BaseURL,
-			APIKey:            apiKey,
-			Model:             st.FailoverModel,
-			EnablePromptCache: true,
-			PromptCacheKey:    c.cfg.SessionID,
+			Dialect:            st.Dialect,
+			BaseURL:            st.BaseURL,
+			APIKey:             apiKey,
+			Model:              st.FailoverModel,
+			EnablePromptCache:  true,
+			PromptCacheKey:     c.cfg.SessionID,
+			StreamIncludeUsage: true,
 		})
 		if err != nil {
 			return fmt.Errorf("failover model: %w", err)
@@ -175,6 +196,7 @@ func (c *LiveController) ApplySettings(ctx context.Context, st SettingsState) er
 		host = asternous.NewAsterCoreHost(doc, gate)
 	}
 
+	prof := asternous.DefaultModelProfile(st.Dialect, st.ModelID)
 	sess, err := asternous.OpenSession(ctx, asternous.SessionConfig{
 		VaultRoot:                c.cfg.VaultRoot,
 		SessionID:                c.cfg.SessionID,
@@ -187,9 +209,14 @@ func (c *LiveController) ApplySettings(ctx context.Context, st SettingsState) er
 		Router:                   asternous.NewSourceRouter(routerCfg),
 		EnableStreaming:          true,
 		MaxMessagesBeforeCompact: st.CompactAfterMsgs,
+		MaxToolSteps:             st.MaxToolSteps,
+		MaxSessionTokens:         st.MaxSessionTokens,
 		ACIMode:                  c.cfg.ACIMode,
 		Advisor:                  c.cfg.Advisor,
 		ActiveSelection:          c.cfg.ActiveSelection,
+		AlwaysAskEdit:            st.AlwaysAskEdit,
+		AutoApproveEdit:          !st.AlwaysAskEdit,
+		ModelProfile:             &prof,
 	})
 	if err != nil {
 		return fmt.Errorf("open session: %w", err)
@@ -252,7 +279,7 @@ func (c *LiveController) TestConnection(ctx context.Context, st SettingsState) (
 		ctx = c.ctx
 	}
 	key := c.effectiveAPIKey()
-	if key == "" {
+	if key == "" && !isLocalModelEndpoint(st.BaseURL) {
 		err := errNoAPIKey
 		c.store.ConnStatus.Set("error")
 		c.store.ConnError.Set(err.Error())
@@ -274,14 +301,16 @@ func (c *LiveController) TestConnection(ctx context.Context, st SettingsState) (
 		c.store.ConnError.Set(err.Error())
 		return 0, err
 	}
-	switch st.Dialect {
-	case asternous.DialectAnthropic:
-		req.Header.Set("x-api-key", key)
-		req.Header.Set("anthropic-version", "2023-06-01")
-	case asternous.DialectGemini:
-		req.Header.Set("x-goog-api-key", key)
-	default:
-		req.Header.Set("Authorization", "Bearer "+key)
+	if key != "" {
+		switch st.Dialect {
+		case asternous.DialectAnthropic:
+			req.Header.Set("x-api-key", key)
+			req.Header.Set("anthropic-version", "2023-06-01")
+		case asternous.DialectGemini:
+			req.Header.Set("x-goog-api-key", key)
+		default:
+			req.Header.Set("Authorization", "Bearer "+key)
+		}
 	}
 	start := time.Now()
 	resp, err := (&http.Client{Timeout: 10 * time.Second}).Do(req)

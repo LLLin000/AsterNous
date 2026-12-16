@@ -52,6 +52,8 @@ func (d Dim) String() string {
 		return "MassConcentration"
 	case Dim{Amount: 1, Volume: -1}:
 		return "Molarity"
+	case Dim{Volume: -1}:
+		return "CellConcentration"
 	default:
 		return fmt.Sprintf("Dim{M:%d,V:%d,T:%d,N:%d}", d.Mass, d.Volume, d.Time, d.Amount)
 	}
@@ -66,10 +68,33 @@ var unitTable = map[string]unitDef{
 	"":       {1, Dim{}},
 	"1":      {1, Dim{}},
 	"%":      {0.01, Dim{}},
-	"well":   {1, Dim{}},
-	"wells":  {1, Dim{}},
-	"group":  {1, Dim{}},
-	"groups": {1, Dim{}},
+	"well":       {1, Dim{}},
+	"wells":      {1, Dim{}},
+	"group":      {1, Dim{}},
+	"groups":     {1, Dim{}},
+	"cell":       {1, Dim{}},
+	"cells":      {1, Dim{}},
+	"cell/well":  {1, Dim{}},
+	"cells/well": {1, Dim{}},
+	"cell/wells": {1, Dim{}},
+	"cells/wells": {1, Dim{}},
+	// Cell Concentration (base: cells/L)
+	"cells/L":  {1, Dim{Volume: -1}},
+	"cells/l":  {1, Dim{Volume: -1}},
+	"cell/L":   {1, Dim{Volume: -1}},
+	"cell/l":   {1, Dim{Volume: -1}},
+	"cells/mL": {1e3, Dim{Volume: -1}},
+	"cells/ml": {1e3, Dim{Volume: -1}},
+	"cell/mL":  {1e3, Dim{Volume: -1}},
+	"cell/ml":  {1e3, Dim{Volume: -1}},
+	"cells/uL": {1e6, Dim{Volume: -1}},
+	"cells/ul": {1e6, Dim{Volume: -1}},
+	"cells/µL": {1e6, Dim{Volume: -1}},
+	"cells/μL": {1e6, Dim{Volume: -1}},
+	"cell/uL":  {1e6, Dim{Volume: -1}},
+	"cell/ul":  {1e6, Dim{Volume: -1}},
+	"cell/µL":  {1e6, Dim{Volume: -1}},
+	"cell/μL":  {1e6, Dim{Volume: -1}},
 	// Mass (base: g)
 	"kg": {1000, Dim{Mass: 1}},
 	"g":  {1, Dim{Mass: 1}},

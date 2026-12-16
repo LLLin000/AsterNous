@@ -161,7 +161,7 @@ func TestAll12ScientificACIActionsAndDraftCommit(t *testing.T) {
 	// Explicit commit of draft widget -> writes calculator@1 to formal doc!
 	cResp := svc.CommitDraftWidget(ctx, seed.DraftWidget.DraftID, "")
 	if !cResp.OK || cResp.Status != StatusCommitted || !cResp.DraftWidget.Committed {
-		t.Fatalf("CommitDraftWidget failed: %+v", cResp)
+		t.Fatalf("CommitDraftWidget failed: %+v (err=%+v)", cResp, cResp.Error)
 	}
 	if readDisk() == beforeDisk {
 		t.Fatal("CommitDraftWidget did not persist to formal .asterml")
@@ -313,10 +313,10 @@ func TestAll12ScientificACIActionsAndDraftCommit(t *testing.T) {
 		t.Fatalf("update_component lost prose or missed update:\n%s", diskNow)
 	}
 
-	// Verify BuildTools returns all 12 tools with valid JSON schemas.
+	// Verify BuildTools returns all 13 tools with valid JSON schemas.
 	tools := BuildTools(svc, nil)
-	if len(tools) != 12 {
-		t.Fatalf("expected 12 ACI tools, got %d", len(tools))
+	if len(tools) != 13 {
+		t.Fatalf("expected 13 ACI tools, got %d", len(tools))
 	}
 	for _, tl := range tools {
 		info, ierr := tl.Info(ctx)
@@ -517,10 +517,14 @@ func TestPrepareSolutionScopeConflictMissingCountAndCommitTelemetry(t *testing.T
 		info, _ := tl.Info(ctx)
 		tlCopy := tl
 		toolByName[info.Name] = func(args string) (string, error) {
-			if rt, ok := tlCopy.(*aciReadOnlyTool); ok {
+			switch rt := tlCopy.(type) {
+			case *aciReadOnlyTool:
 				return rt.InvokableRun(ctx, args)
+			case *aciComputeTool:
+				return rt.InvokableRun(ctx, args)
+			default:
+				return "", nil
 			}
-			return "", nil
 		}
 	}
 	if _, err := toolByName["prepare_solution"](`{"mode":"ratio_dilution","ratio_denom":100,"final_volume":2640,"final_volume_unit":"uL","commit":true}`); err != nil {

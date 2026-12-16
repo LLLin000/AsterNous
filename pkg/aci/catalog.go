@@ -1,6 +1,10 @@
 package aci
 
-import "strings"
+import (
+	"strings"
+
+	"github.com/LLLin000/AsterCore/asterviz"
+)
 
 // CapabilityEntry follows the minimal capability registration contract
 // in docs/engineering/parallel-tracks-guide.md §3.
@@ -8,6 +12,8 @@ type CapabilityEntry struct {
 	ID          string   `json:"id"`
 	Component   string   `json:"component"`
 	Version     int      `json:"version"`
+	Wave        string   `json:"wave,omitempty"`
+	Preset      string   `json:"preset,omitempty"`
 	Description string   `json:"description"`
 	Operations  []string `json:"operations"`
 	SchemaRef   string   `json:"schema_ref"`
@@ -146,6 +152,80 @@ func Wave12Capabilities() []CapabilityEntry {
 	}
 }
 
+// Wave36Capabilities returns the authoritative Wave 3-6 capability registrations
+// wired directly from AsterCore/asterviz (total 24 additional capabilities, 34/34 overall).
+func Wave36Capabilities() []CapabilityEntry {
+	var out []CapabilityEntry
+	appendRegs := func(wave string, regs []asterviz.ComponentCapabilityRegistration) {
+		for _, r := range regs {
+			preset := presetFromSchemaRef(r.SchemaRef)
+			tools := toolNamesForCapability(r.SchemaRef, preset)
+			terms := append([]string(nil), r.SearchTerms...)
+			if preset != "" {
+				terms = append(terms, preset)
+			}
+			out = append(out, CapabilityEntry{
+				ID:          r.ID,
+				Component:   r.Component,
+				Version:     r.Version,
+				Wave:        wave,
+				Preset:      preset,
+				Description: r.Description,
+				Operations:  append([]string(nil), r.Operations...),
+				SchemaRef:   r.SchemaRef,
+				Supports:    append([]string(nil), r.Supports...),
+				SearchTerms: terms,
+				ToolNames:   tools,
+			})
+		}
+	}
+	appendRegs("3", asterviz.Wave3CapabilityRegistrations())
+	appendRegs("4", asterviz.Wave4CapabilityRegistrations())
+	appendRegs("5", asterviz.Wave5CapabilityRegistrations())
+	appendRegs("6", asterviz.Wave6CapabilityRegistrations())
+	return out
+}
+
+// AllCapabilities returns all 34 Wave 1-6 capabilities (10 Wave 1-2 + 24 Wave 3-6).
+func AllCapabilities() []CapabilityEntry {
+	w12 := Wave12Capabilities()
+	for i := range w12 {
+		w12[i].Wave = "1-2"
+	}
+	return append(w12, Wave36Capabilities()...)
+}
+
+func presetFromSchemaRef(schemaRef string) string {
+	if idx := strings.IndexByte(schemaRef, '/'); idx >= 0 && idx+1 < len(schemaRef) {
+		p := strings.TrimSpace(schemaRef[idx+1:])
+		switch p {
+		case "rack_1d":
+			return "slide_rack"
+		case "centrifuge":
+			return "centrifuge_calc"
+		case "molarity":
+			return "molarity_calc"
+		default:
+			return p
+		}
+	}
+	return ""
+}
+
+func toolNamesForCapability(schemaRef, preset string) []string {
+	switch {
+	case strings.HasPrefix(schemaRef, "plate@1/"):
+		return []string{"create_plate", "insert_component", "update_component", "inspect_object"}
+	case schemaRef == "data_table@1/group_compare":
+		return []string{"insert_component", "update_component", "analyze_readout", "inspect_object"}
+	case strings.HasPrefix(schemaRef, "calculator@1/"):
+		return []string{"insert_component", "update_component", "calc", "inspect_object"}
+	default:
+		_ = preset
+		return []string{"insert_component", "update_component", "inspect_object"}
+	}
+}
+
 // ToolCatalog returns the 12 canonical Scientific ACI tools with arm-invariant
 // descriptions, search terms, and short real JSON call examples.
 func ToolCatalog() []ToolCatalogEntry {
@@ -170,6 +250,13 @@ func ToolCatalog() []ToolCatalogEntry {
 			Description: "Search Wave 1-2 scientific capabilities, schemas, and real call examples. Advisory only: all scientific tools remain directly callable.",
 			SearchTerms: []string{"discover", "search", "tools", "schema", "help", "catalog", "发现", "检索工具"},
 			Examples:    []string{`discover_tools({"query":"standard curve BCA"})`},
+		},
+		{
+			ToolName:    "discover_capabilities",
+			Components:  []string{"SC-01", "SC-02", "SC-03", "SC-04", "SC-05", "SC-06", "SC-07", "SC-08", "SC-09", "SC-10", "SC-11", "SC-12", "SC-13", "SC-14", "SC-15", "SC-16", "SC-17", "SC-18", "SC-19", "SC-20", "SC-21", "SC-22", "SC-23", "SC-24", "SC-25", "SC-26", "SC-27", "SC-28", "SC-29", "SC-30", "SC-31", "SC-32", "SC-33", "SC-34"},
+			Description: "Look up Wave 1-6 scientific capabilities (SC-01..SC-34), AsterML schema_ref, preset names, and insert/create JSON call examples on demand without bloating prompt context. Advisory only: core Wave 1-2 and all 4 legacy tools remain directly callable.",
+			SearchTerms: []string{"wave 3", "wave 4", "wave 5", "wave 6", "capabilities", "preset", "histology", "slide rack", "gel lanes", "western blot", "thermocycler", "mastermix", "factorial", "dag", "aliquot", "qc gate", "cryo", "centrifuge", "molarity", "randomization", "能力发现", "预设"},
+			Examples:    []string{`discover_capabilities({"query":"western blot membrane cut"})`, `discover_capabilities({"wave":"3"})`},
 		},
 		{
 			ToolName:    "create_plate",
@@ -225,18 +312,26 @@ func ToolCatalog() []ToolCatalogEntry {
 		{
 			ToolName:    "insert_component",
 			Components:  []string{"SC-28", "SC-34"},
-			Description: "Insert a structured AsterML v2 component (step, param_table, checklist, timer, data_table, group_table, calculator, prose) into the document via astercmd and HarnessGate.",
+			Description: "Insert a structured AsterML v2 component (step, param_table, checklist, timer, data_table, group_table, calculator, prose, figure, attachment, subflow, plate) or Wave 3-6 preset into the document via astercmd and HarnessGate.",
 			MutatesDoc:  true,
-			SearchTerms: []string{"insert component", "step", "checklist", "timer", "param_table", "data_table", "插入模块", "步骤", "清单"},
-			Examples:    []string{`insert_component({"kind":"checklist","title":"Prep Checklist","props":{"items":[{"id":"c1","label":"Equilibrate buffer","done":false}]}})`},
+			SearchTerms: []string{"insert component", "step", "checklist", "timer", "param_table", "data_table", "preset", "插入模块", "步骤", "清单", "计时器"},
+			Examples: []string{
+				`insert_component({"kind":"timer","title":"Primary Ab 4C Incubation","props":{"mode":"countdown","duration":{"value":16,"unit":"h"}}})`,
+				`insert_component({"kind":"param_table","title":"Incubation Params","props":{"rows":[{"key":"dilution","label":"Dilution","value":"1:200"},{"key":"temp","label":"Temperature","value":4,"unit":"°C"}]}})`,
+				`insert_component({"kind":"checklist","title":"Prep Checklist","props":{"items":[{"id":"c1","label":"Equilibrate buffer","done":false}]}})`,
+				`insert_component({"kind":"calculator","preset":"group_mastermix","title":"qPCR Master Mix"})`,
+			},
 		},
 		{
 			ToolName:    "update_component",
 			Components:  []string{"SC-28", "SC-34"},
-			Description: "Update fields on an existing module by module_id (or mark checklist/param_actual/plate_exclude in Lab Mode) via astercmd and HarnessGate, preserving sibling Markdown prose and enforcing locks.",
+			Description: "Update fields on an existing module by module_id (or mark checklist/param_actual/plate_exclude in Lab Mode via lab_action) via astercmd and HarnessGate, preserving sibling Markdown prose and enforcing locks.",
 			MutatesDoc:  true,
 			SearchTerms: []string{"update component", "patch", "lab check", "param_actual", "exclude well", "更新模块", "修改参数", "打卡"},
-			Examples:    []string{`update_component({"module_id":"pt-1","props":{"rows":[{"key":"temp","label":"Temperature","value":37.5,"unit":"°C"}]}})`},
+			Examples: []string{
+				`update_component({"module_id":"cl-1","lab_action":"lab.check","props":{"item_id":"chk-1","done":true}})`,
+				`update_component({"module_id":"pt-1","props":{"rows":[{"key":"temp","label":"Temperature","value":37.5,"unit":"°C"}]}})`,
+			},
 		},
 	}
 }

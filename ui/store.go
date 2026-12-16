@@ -521,7 +521,7 @@ func (s *ChatStore) NewSession(title, docID string) string {
 	s.nextSeq++
 	id := fmt.Sprintf("sess-%d", s.nextSeq)
 	if strings.TrimSpace(title) == "" {
-		title = fmt.Sprintf("Session %d", s.nextSeq)
+		title = fmt.Sprintf("会话 %d", s.nextSeq)
 	}
 	list := append([]SessionMeta(nil), s.Sessions.Peek()...)
 	list = append(list, SessionMeta{

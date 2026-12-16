@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strconv"
 	"strings"
 
 	"github.com/LLLin000/AsterCore/asterdoc"
@@ -67,6 +68,9 @@ func (s *Service) buildInsertComponentOps(req InsertComponentReq) ([]tx.EditOp, 
 	if strings.TrimSpace(req.Title) != "" {
 		args["title"] = strings.TrimSpace(req.Title)
 	}
+	if strings.TrimSpace(req.Preset) != "" {
+		args["preset"] = strings.TrimSpace(req.Preset)
+	}
 	if strings.TrimSpace(req.StepID) != "" {
 		_, doc, graph, _, _ := s.readSourceAndDoc()
 		if resolvedStep := resolveStepContainerID(doc, graph, req.StepID); resolvedStep != "" {
@@ -80,6 +84,20 @@ func (s *Service) buildInsertComponentOps(req InsertComponentReq) ([]tx.EditOp, 
 		props := make(map[string]any, len(req.Props))
 		for k, v := range req.Props {
 			props[k] = v
+		}
+		if kind == "timer" {
+			if m, _ := props["mode"].(string); strings.TrimSpace(m) == "" {
+				if _, hasPhases := props["phases"]; hasPhases {
+					props["mode"] = "cycle"
+				} else if _, hasDur := props["duration"]; hasDur {
+					props["mode"] = "countdown"
+				}
+			}
+			if rawDur, ok := props["duration"].(string); ok {
+				if parsed := parseTimerDurationString(rawDur); parsed != nil {
+					props["duration"] = parsed
+				}
+			}
 		}
 		if kind == "checklist" {
 			if rawItems, ok := props["items"].([]any); ok {
@@ -244,6 +262,9 @@ func (s *Service) UpdateComponent(_ context.Context, req UpdateComponentReq) Res
 // CommitDraftWidget promotes a session-scoped Chat DraftWidget into the formal
 // .asterml document via HarnessGate ONLY after explicit user confirmation (B4).
 func (s *Service) CommitDraftWidget(ctx context.Context, draftID string, expectedHash string) Response {
+	if s.modeLab() {
+		return blockedResp("commit_draft_widget", "MODE_BLOCKED", tx.ErrModeLabShield.Error(), "switch to Edit Mode before committing draft widgets to the formal document")
+	}
 	if s.cfg.Drafts == nil {
 		return errorResp("commit_draft_widget", "DRAFT_STORE_UNAVAILABLE", "draft store not configured", "")
 	}
@@ -274,7 +295,7 @@ func (s *Service) CommitDraftWidget(ctx context.Context, draftID string, expecte
 			Seeding scimath.CellSeedingInput `json:"seeding"`
 		}
 		_ = json.Unmarshal(w.InputJSON, &stored)
-		resp = s.CalculateSeeding(ctx, CalculateSeedingReq{
+		req := CalculateSeedingReq{
 			DraftID:                w.DraftID,
 			Title:                  w.Title,
 			TargetCellsPerWell:     stored.Seeding.TargetCellsPerWell,
@@ -290,33 +311,65 @@ func (s *Service) CommitDraftWidget(ctx context.Context, draftID string, expecte
 			Commit:                 true,
 			StepID:                 w.TargetStepID,
 			ExpectedHash:           expectedHash,
-		})
+		}
+		if w.TargetRef != nil {
+			req.PlateID = w.TargetRef.ContainerID
+			req.TargetScope = string(w.TargetRef.Scope)
+			req.GroupIDs = append([]string(nil), w.TargetRef.GroupIDs...)
+			req.ExplicitWells = append([]string(nil), w.TargetRef.ExplicitWells...)
+		}
+		resp = s.CalculateSeeding(ctx, req)
 	case "SC-11":
 		var stored struct {
-			StockLabel   string `json:"stock_label"`
-			DiluentLabel string `json:"diluent_label"`
-			Input        struct {
-				RatioDenom        float64 `json:"RatioDenom"`
-				VolumePerTargetUL float64 `json:"VolumePerTargetUL"`
-				TargetCount       int     `json:"TargetCount"`
-				OveragePct        float64 `json:"OveragePct"`
-			} `json:"input"`
+			Mode         string                     `json:"mode"`
+			StockLabel   string                     `json:"stock_label"`
+			DiluentLabel string                     `json:"diluent_label"`
+			Input        scimath.RatioDilutionInput `json:"input"`
+			C1V1         *PrepareSolutionReq        `json:"c1v1"`
+			Req          *PrepareSolutionReq        `json:"req"`
 		}
 		_ = json.Unmarshal(w.InputJSON, &stored)
-		resp = s.PrepareSolution(ctx, PrepareSolutionReq{
-			DraftID:           w.DraftID,
-			Title:             w.Title,
-			Mode:              "ratio_dilution",
-			StockName:         stored.StockLabel,
-			DiluentName:       stored.DiluentLabel,
-			RatioDenom:        stored.Input.RatioDenom,
-			VolumePerTargetUL: stored.Input.VolumePerTargetUL,
-			TargetCount:       stored.Input.TargetCount,
-			OveragePct:        stored.Input.OveragePct,
-			Commit:            true,
-			StepID:            w.TargetStepID,
-			ExpectedHash:      expectedHash,
-		})
+		var req PrepareSolutionReq
+		switch {
+		case stored.Req != nil:
+			req = *stored.Req
+		case stored.C1V1 != nil:
+			req = *stored.C1V1
+			if req.Mode == "" {
+				req.Mode = firstNonEmptyStr(stored.Mode, "c1v1")
+			}
+		default:
+			req = PrepareSolutionReq{
+				Mode:              firstNonEmptyStr(stored.Mode, "ratio_dilution"),
+				StockName:         stored.StockLabel,
+				DiluentName:       stored.DiluentLabel,
+				RatioDenom:        stored.Input.RatioDenom,
+				VolumePerTargetUL: stored.Input.VolumePerTargetUL,
+				TargetCount:       stored.Input.TargetCount,
+				OveragePct:        stored.Input.OveragePct,
+				MinPipetteWarnUL:  stored.Input.MinPipetteWarnUL,
+			}
+		}
+		if w.TargetRef != nil {
+			if req.PlateID == "" {
+				req.PlateID = w.TargetRef.ContainerID
+			}
+			if req.TargetScope == "" {
+				req.TargetScope = string(w.TargetRef.Scope)
+			}
+			if len(req.GroupIDs) == 0 {
+				req.GroupIDs = append([]string(nil), w.TargetRef.GroupIDs...)
+			}
+			if len(req.ExplicitWells) == 0 {
+				req.ExplicitWells = append([]string(nil), w.TargetRef.ExplicitWells...)
+			}
+		}
+		req.DraftID = w.DraftID
+		req.Title = firstNonEmptyStr(w.Title, req.Title)
+		req.Commit = true
+		req.StepID = firstNonEmptyStr(w.TargetStepID, req.StepID)
+		req.ExpectedHash = expectedHash
+		resp = s.PrepareSolution(ctx, req)
 	case "SC-13":
 		var in scimath.SerialDilutionInput
 		_ = json.Unmarshal(w.InputJSON, &in)
@@ -350,4 +403,32 @@ func (s *Service) CommitDraftWidget(ctx context.Context, draftID string, expecte
 		return errorResp("commit_draft_widget", "UNSUPPORTED_DRAFT_COMMIT", fmt.Sprintf("component %s commit not supported", w.Component), "")
 	}
 	return resp
+}
+
+func parseTimerDurationString(raw string) map[string]any {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return nil
+	}
+	fields := strings.Fields(s)
+	if len(fields) == 2 {
+		if v, err := strconv.ParseFloat(fields[0], 64); err == nil && v > 0 {
+			return map[string]any{"value": v, "unit": fields[1]}
+		}
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if (c < '0' || c > '9') && c != '.' {
+			if i == 0 {
+				return nil
+			}
+			v, err := strconv.ParseFloat(s[:i], 64)
+			u := strings.TrimSpace(s[i:])
+			if err == nil && v > 0 && u != "" {
+				return map[string]any{"value": v, "unit": u}
+			}
+			return nil
+		}
+	}
+	return nil
 }

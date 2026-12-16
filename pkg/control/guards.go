@@ -165,6 +165,25 @@ func (g *BudgetGuard) RecordStep(tokens int) (warn bool, exceeded bool) {
 	return warn, false
 }
 
+// RecordTokens records non-step LLM token consumption against MaxSessionTokens.
+func (g *BudgetGuard) RecordTokens(tokens int) (warn bool, exceeded bool) {
+	if tokens <= 0 {
+		return false, false
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.applyDefaultsLocked()
+	g.stats.SessionTokens += tokens
+	if g.cfg.MaxSessionTokens > 0 && g.stats.SessionTokens >= g.cfg.MaxSessionTokens {
+		return false, true
+	}
+	if g.cfg.MaxSessionTokens > 0 &&
+		float64(g.stats.SessionTokens) >= g.cfg.WarnRatio*float64(g.cfg.MaxSessionTokens) {
+		return true, false
+	}
+	return false, false
+}
+
 func (g *BudgetGuard) Stats() BudgetStats {
 	g.mu.Lock()
 	defer g.mu.Unlock()

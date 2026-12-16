@@ -1,6 +1,7 @@
 package aci
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -23,6 +24,8 @@ type Config struct {
 	Advisor         SemanticAdvisor
 	ActiveSelection string
 	SessionID       string
+	AlwaysAskEdit   bool
+	AutoApproveEdit bool
 	OnDraftUpdated  func(*DraftWidget)
 }
 
@@ -154,7 +157,30 @@ func (s *Service) previewOps(expectedHash string, ops []tx.EditOp) (string, erro
 	return tx.UnifiedDiff(s.cfg.Doc.Buffer, next, s.cfg.Doc.Path), nil
 }
 
+type ctxKeyApprovedCommit struct{}
+
+func withApprovedCommit(ctx context.Context) context.Context {
+	return context.WithValue(ctx, ctxKeyApprovedCommit{}, true)
+}
+
+func isApprovedCommit(ctx context.Context) bool {
+	v, _ := ctx.Value(ctxKeyApprovedCommit{}).(bool)
+	return v
+}
+
 func (s *Service) commitOps(expectedHash, idempotencyKey string, ops []tx.EditOp) (tx.CommitResult, error) {
+	return s.commitOpsInternal(expectedHash, idempotencyKey, ops, false)
+}
+
+func (s *Service) commitOpsCtx(ctx context.Context, expectedHash, idempotencyKey string, ops []tx.EditOp) (tx.CommitResult, error) {
+	return s.commitOpsInternal(expectedHash, idempotencyKey, ops, isApprovedCommit(ctx))
+}
+
+func (s *Service) commitOpsApproved(expectedHash, idempotencyKey string, ops []tx.EditOp) (tx.CommitResult, error) {
+	return s.commitOpsInternal(expectedHash, idempotencyKey, ops, true)
+}
+
+func (s *Service) commitOpsInternal(expectedHash, idempotencyKey string, ops []tx.EditOp, preApproved bool) (tx.CommitResult, error) {
 	if expectedHash == "" {
 		expectedHash = s.diskHash()
 	}
@@ -167,9 +193,11 @@ func (s *Service) commitOps(expectedHash, idempotencyKey string, ops []tx.EditOp
 	if s.cfg.Doc == nil || s.cfg.Gate == nil {
 		return tx.CommitResult{}, fmt.Errorf("no active document/gate")
 	}
-	prev := s.cfg.Gate.ApproveFn
-	s.cfg.Gate.ApproveFn = func(string) bool { return true }
-	defer func() { s.cfg.Gate.ApproveFn = prev }()
+	if preApproved || !s.cfg.AlwaysAskEdit || s.cfg.Gate.ApproveFn == nil {
+		prev := s.cfg.Gate.ApproveFn
+		s.cfg.Gate.ApproveFn = func(string) bool { return true }
+		defer func() { s.cfg.Gate.ApproveFn = prev }()
+	}
 	return s.cfg.Gate.ExecuteEdit(s.cfg.Doc, expectedHash, idempotencyKey, ops)
 }
 

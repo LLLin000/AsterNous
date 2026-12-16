@@ -23,6 +23,7 @@ import (
 	"github.com/LLLin000/AsterNous/pkg/host"
 	astercorehost "github.com/LLLin000/AsterNous/pkg/host/astercore"
 	"github.com/LLLin000/AsterNous/pkg/mcp"
+	"github.com/LLLin000/AsterNous/pkg/model"
 	"github.com/LLLin000/AsterNous/pkg/skills"
 	"github.com/LLLin000/AsterNous/pkg/source"
 	"github.com/LLLin000/AsterNous/pkg/tx"
@@ -40,11 +41,17 @@ type SessionConfig struct {
 	Router                   *source.Router
 	Skills                   *skills.Registry
 	MCP                      *mcp.Registry
-	MaxMessagesBeforeCompact int // default 12
+	MaxMessagesBeforeCompact int // default 12 (or scaled by ModelProfile)
 	EnableStreaming          bool
 	ACIMode                  ACIMode
 	Advisor                  SemanticAdvisor
 	ActiveSelection          string
+	AlwaysAskEdit            bool
+	AutoApproveEdit          bool
+	ModelProfile             *model.ModelProfile
+	MaxToolSteps             int
+	MaxIterations            int
+	MaxSessionTokens         int
 }
 
 type ApprovalRequest struct {
@@ -110,7 +117,20 @@ func newTurnID() string {
 
 func OpenSession(ctx context.Context, cfg SessionConfig) (*Session, error) {
 	if cfg.MaxMessagesBeforeCompact == 0 {
-		cfg.MaxMessagesBeforeCompact = 12
+		if cfg.ModelProfile != nil && cfg.ModelProfile.ContextWindow > 0 {
+			switch {
+			case cfg.ModelProfile.ContextWindow >= 400000:
+				cfg.MaxMessagesBeforeCompact = 20
+			case cfg.ModelProfile.ContextWindow >= 200000:
+				cfg.MaxMessagesBeforeCompact = 16
+			case cfg.ModelProfile.ThinkingEffort == "low":
+				cfg.MaxMessagesBeforeCompact = 8
+			default:
+				cfg.MaxMessagesBeforeCompact = 12
+			}
+		} else {
+			cfg.MaxMessagesBeforeCompact = 12
+		}
 	}
 	if cfg.SessionID == "" {
 		cfg.SessionID = "default"
@@ -133,20 +153,27 @@ func OpenSession(ctx context.Context, cfg SessionConfig) (*Session, error) {
 		return nil, err
 	}
 	h, err := NewScientificHarness(ctx, HarnessConfig{
-		VaultRoot:       cfg.VaultRoot,
-		SessionID:       cfg.SessionID,
-		Model:           cfg.Model,
-		Host:            effectiveHost,
-		Doc:             cfg.Doc,
-		Gate:            cfg.Gate,
-		Workspace:       wl,
-		Router:          cfg.Router,
-		Skills:          cfg.Skills,
-		MCP:             cfg.MCP,
-		EnableStreaming: cfg.EnableStreaming,
-		ACIMode:         cfg.ACIMode,
-		Advisor:         cfg.Advisor,
-		ActiveSelection: cfg.ActiveSelection,
+		VaultRoot:                cfg.VaultRoot,
+		SessionID:                cfg.SessionID,
+		Model:                    cfg.Model,
+		Host:                     effectiveHost,
+		Doc:                      cfg.Doc,
+		Gate:                     cfg.Gate,
+		Workspace:                wl,
+		Router:                   cfg.Router,
+		Skills:                   cfg.Skills,
+		MCP:                      cfg.MCP,
+		EnableStreaming:          cfg.EnableStreaming,
+		ACIMode:                  cfg.ACIMode,
+		Advisor:                  cfg.Advisor,
+		ActiveSelection:          cfg.ActiveSelection,
+		AlwaysAskEdit:            cfg.AlwaysAskEdit,
+		AutoApproveEdit:          cfg.AutoApproveEdit,
+		ModelProfile:             cfg.ModelProfile,
+		MaxToolSteps:             cfg.MaxToolSteps,
+		MaxIterations:            cfg.MaxIterations,
+		MaxSessionTokens:         cfg.MaxSessionTokens,
+		MaxMessagesBeforeCompact: cfg.MaxMessagesBeforeCompact,
 	})
 	if err != nil {
 		return nil, err
@@ -689,7 +716,21 @@ func (s *Session) SendContent(ctx context.Context, userText string, attachments 
 	}
 	msgs := reconstructMessages(lineage)
 
-	if s.Config.MaxMessagesBeforeCompact > 0 && len(msgs) > s.Config.MaxMessagesBeforeCompact {
+	needCompact := s.Config.MaxMessagesBeforeCompact > 0 && len(msgs) > s.Config.MaxMessagesBeforeCompact
+	if !needCompact && s.Config.ModelProfile != nil && s.Config.ModelProfile.ContextWindow > 0 && s.Config.ModelProfile.CompactThresholdRatio > 0 && len(msgs) > 4 {
+		charSum := 0
+		for _, m := range msgs {
+			if m != nil {
+				charSum += len(m.Content)
+			}
+		}
+		approxTokens := charSum / 4
+		limit := int(float64(s.Config.ModelProfile.ContextWindow) * s.Config.ModelProfile.CompactThresholdRatio)
+		if approxTokens > limit {
+			needCompact = true
+		}
+	}
+	if needCompact {
 		out, err := s.Harness.CompactHistory(ctx, msgs, s.Workspace, nil)
 		if err != nil {
 			return nil, err
@@ -726,7 +767,7 @@ func (s *Session) SendContent(ctx context.Context, userText string, attachments 
 		}
 	}
 	if s.Harness.ACI != nil && (s.Config.ACIMode == ACIKeyword || s.Config.ACIMode == ACINLRouter) {
-		if adv := buildAdvisoryReminder(ctx, s.Harness.ACI, userText); adv != "" {
+		if adv := buildAdvisoryReminder(ctx, s.Harness.ACI, userText, s.Config.ACIMode); adv != "" {
 			suffix.WriteString("\n" + adv)
 		}
 	}
@@ -797,6 +838,11 @@ func (s *Session) SendContent(ctx context.Context, userText string, attachments 
 		Kind: "llm", TurnID: turnID, DurationMs: time.Since(start).Milliseconds(),
 		InputTokens: res.InputTokens, CachedTokens: res.CachedTokens, OutputTokens: res.OutputTokens,
 	})
+	if s.Harness != nil && s.Harness.Budget != nil {
+		if warn, _ := s.Harness.Budget.RecordTokens(res.InputTokens + res.OutputTokens); warn {
+			s.publish(control.HarnessEvent{Kind: control.EventBudgetWarning, TurnID: turnID})
+		}
+	}
 	s.publish(control.HarnessEvent{Kind: control.EventTurnCompleted, TurnID: turnID})
 	if _, err := s.Harness.Tree.Append(tx.SessionEntry{
 		Kind: "assistant", Role: "assistant", Content: res.Text, DocHash: s.docHash(),
@@ -965,9 +1011,12 @@ func (s *Session) DraftWidgetsSnapshot() []*aci.DraftWidget {
 	return s.Harness.Drafts.List()
 }
 
-func buildAdvisoryReminder(ctx context.Context, svc *aci.Service, userQuery string) string {
+func buildAdvisoryReminder(ctx context.Context, svc *aci.Service, userQuery string, mode ACIMode) string {
 	adv := svc.Advisor()
 	if adv == nil || !adv.Available() {
+		if mode != ACIKeyword {
+			return ""
+		}
 		adv = aci.KeywordAdvisor{}
 	}
 	cat := aci.ToolCatalog()
@@ -981,7 +1030,7 @@ func buildAdvisoryReminder(ctx context.Context, svc *aci.Service, userQuery stri
 	ranked := adv.RankTools(ctx, userQuery, cands, 3)
 	var b strings.Builder
 	b.WriteString("<semantic-assist advisor=\"" + adv.Name() + "\">\n")
-	b.WriteString("ADVISORY ONLY (non-binding): all 12 Scientific ACI tools and read/edit/calc/viz remain directly callable.\n")
+	b.WriteString("ADVISORY ONLY (non-binding): all 13 Scientific ACI tools and read/edit/calc/viz remain directly callable.\n")
 	if sel := svc.ActiveSelection(); sel != "" {
 		b.WriteString("ActiveSelection: " + sel + "\n")
 	}

@@ -229,11 +229,32 @@ func TestDraftWidgetCardRenderPatchAndCommit(t *testing.T) {
 	}, 1200, 1800, ui.TesterOptions{})
 	tt.Frame()
 
-	if !tt.HasText("试算草案 · 未写入文档") {
+	if !tt.HasText("试算草案") {
 		t.Fatalf("expected draft scope badge in Chat render, texts=%v", tt.Texts())
+	}
+	if !tt.HasText("调整参数 ▾") {
+		t.Fatalf("expected compact footer adjust toggle in Chat render, texts=%v", tt.Texts())
+	}
+	if !tt.HasText("复制结果") {
+		t.Fatalf("expected compact footer copy button in Chat render, texts=%v", tt.Texts())
 	}
 	if !tt.HasText("确认写入文档") {
 		t.Fatalf("expected commit CTA in Chat render, texts=%v", tt.Texts())
+	}
+
+	// Verify Copy button produces clean plain-text scientific summary without raw SC-*/blk-* tags.
+	var copiedSummary string
+	store.mu.Lock()
+	if card := store.draftCards[rSeed.DraftWidget.DraftID]; card != nil {
+		card.OnCopy = func(sum string) { copiedSummary = sum }
+	}
+	store.mu.Unlock()
+	if err := tt.Click("复制结果"); err != nil {
+		t.Fatalf("click 复制结果 failed: %v", err)
+	}
+	tt.Frame()
+	if !strings.Contains(copiedSummary, "HeLa 96-well Seeding") || strings.Contains(copiedSummary, "SC-14") {
+		t.Fatalf("unexpected copied summary: %q", copiedSummary)
 	}
 
 	// Patch SC-11 and SC-25 with 0 LLM calls and verify formal .asterml stays untouched!
@@ -256,6 +277,39 @@ func TestDraftWidgetCardRenderPatchAndCommit(t *testing.T) {
 	}
 	if err := json.Unmarshal(patchedCurve.ResultJSON, &curveRes); err != nil || curveRes.Fit.Model != "wls_1_x" {
 		t.Fatalf("expected patched SC-25 model=wls_1_x, got %s (err=%v)", string(patchedCurve.ResultJSON), err)
+	}
+
+	// Verify in-place DraftWidget update by DraftID mutates existing card (zero duplicate cards)
+	// and renders Rev N pill when Revision > 1.
+	rev2 := *patchedRatio
+	rev2.Revision = 2
+	rawRev2, _ := json.Marshal(&rev2)
+	store.ApplyEvent(control.HarnessEvent{
+		Kind:             control.EventDraftWidgetUpdated,
+		TurnID:           "turn-b4-1",
+		DraftID:          rev2.DraftID,
+		DraftComponent:   rev2.Component,
+		DraftStatus:      rev2.Status,
+		DraftPayloadJSON: string(rawRev2),
+	})
+	store.mu.Lock()
+	cardCountAfter := len(store.draftCards)
+	store.mu.Unlock()
+	if cardCountAfter != 6 {
+		t.Fatalf("expected in-place update without duplicate cards (want 6, got %d)", cardCountAfter)
+	}
+	tt.Frame()
+	if !tt.HasText("Rev 2") {
+		t.Fatalf("expected Rev 2 pill after revision bump, texts=%v", tt.Texts())
+	}
+
+	// Verify compact accordion toggle expands authoritative inputs on demand.
+	if err := tt.Click("调整参数 ▾"); err != nil {
+		t.Fatalf("click 调整参数 ▾ failed: %v", err)
+	}
+	tt.Frame()
+	if !tt.HasText("收起参数 ▴") {
+		t.Fatalf("expected expanded footer label 收起参数 ▴, texts=%v", tt.Texts())
 	}
 
 	// Verify formal .asterml is still byte-for-byte identical before commit!
@@ -297,7 +351,7 @@ func TestDraftWidgetCardRenderPatchAndCommit(t *testing.T) {
 	if !strings.Contains(string(docBytes), "kind: calculator") {
 		t.Fatalf("expected committed calculator block in formal .asterml:\n%s", string(docBytes))
 	}
-	if !ttSingle.HasText("已写入正式文档") {
+	if !ttSingle.HasText("已写入文档") || !ttSingle.HasText("已写入") {
 		t.Fatalf("expected committed scope badge after confirmation, texts=%v", ttSingle.Texts())
 	}
 	if ttSingle.HasText("SC-11") || ttSingle.HasText("blk-calculator") {
@@ -307,6 +361,58 @@ func TestDraftWidgetCardRenderPatchAndCommit(t *testing.T) {
 	ttSingle.Frame()
 	if !ttSingle.HasText("SC-11") {
 		t.Fatalf("expected debug mode to surface component metadata, texts=%v", ttSingle.Texts())
+	}
+}
+
+func TestChatSurfaceDisclosureApprovalAndMobile402(t *testing.T) {
+	store := NewChatStore()
+	SeedDemoTranscript(store)
+	store.MobilePreview.Set(true)
+
+	var approvedID string
+	var approvedVal bool
+	tt := ui.NewTesterWith(func() {
+		RenderChat(store, ChatCallbacks{
+			StaticOrb: true,
+			OnApprove: func(id string, ok bool) {
+				approvedID = id
+				approvedVal = ok
+			},
+		})
+	}, 402, 874, ui.TesterOptions{})
+	tt.Frame()
+
+	// Human-readable Chinese tool disclosure + approval CTA + mobile composer controls.
+	for _, want := range []string{"已完成", "读取文档与检索", "工作液配制试算", "免疫荧光一抗工作液配制", "文档修改确认", "批准写入", "拒绝", "实验指令输入", "发送"} {
+		if !tt.HasText(want) {
+			t.Fatalf("missing %q on 402x874 mobile chat surface, texts=%v", want, tt.Texts())
+		}
+	}
+	// Test interactive approval CTA on a focused mobile approval turn inside viewport.
+	apprStore := NewChatStore()
+	apprStore.MobilePreview.Set(true)
+	apprStore.HydratePending(&asternous.ApprovalReq{
+		InterruptID:  "demo-int-1",
+		URI:          "exp-if.asterml",
+		ExpectedHash: "a8f3c210e4b1",
+		DiffPreview:  "--- exp-if.asterml\n+++ exp-if.asterml\n-replicates: 3\n+replicates: 4\n",
+	})
+	ttAppr := ui.NewTesterWith(func() {
+		RenderChat(apprStore, ChatCallbacks{
+			StaticOrb: true,
+			OnApprove: func(id string, ok bool) {
+				approvedID = id
+				approvedVal = ok
+			},
+		})
+	}, 402, 874, ui.TesterOptions{})
+	ttAppr.Frame()
+	if err := ttAppr.Click("批准写入"); err != nil {
+		t.Fatalf("click 批准写入 failed: %v", err)
+	}
+	ttAppr.Frame()
+	if approvedID != "demo-int-1" || !approvedVal {
+		t.Fatalf("expected approval callback demo-int-1=true, got %q=%v", approvedID, approvedVal)
 	}
 }
 
@@ -397,4 +503,116 @@ func TestExportB4DraftWidgetScreenshots(t *testing.T) {
 	renderShot("b4_chat_drafts_desktop_1200x820.png", 1200, 820, false, false)
 	renderShot("b4_chat_drafts_desktop_dark_1200x820.png", 1200, 820, true, false)
 	renderShot("b4_chat_drafts_mobile_402x874.png", 402, 874, false, true)
+
+	// 1. SC-14 State A Waiting (待补实测)
+	t.Run("b4_sc14_waiting_state_a", func(t *testing.T) {
+		ctx := context.Background()
+		_, _, svc, store, drainBus := setupB4DraftFixture(t)
+		res := svc.CalculateSeeding(ctx, aci.CalculateSeedingReq{
+			Title:              "HeLa 24孔板接种方案",
+			TargetCellsPerWell: 50000,
+			VolumePerWellUL:    500,
+			TargetWellCount:    24,
+			OveragePct:         10,
+		})
+		if !res.OK || res.DraftWidget == nil {
+			t.Fatalf("CalculateSeeding State A failed: %+v", res)
+		}
+		drainBus(1)
+		tt := ui.NewTesterWith(func() {
+			RenderChat(store, ChatCallbacks{StaticOrb: true})
+		}, 1200, 620, ui.TesterOptions{})
+		tt.Advance(250 * time.Millisecond)
+		img := tt.Image()
+		if img == nil {
+			t.Fatal("nil image for SC-14 State A")
+		}
+		dest := filepath.Join(outDir, "b4_sc14_waiting_state_a_1200x620.png")
+		f, err := os.Create(dest)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := png.Encode(f, img); err != nil {
+			_ = f.Close()
+			t.Fatal(err)
+		}
+		_ = f.Close()
+		t.Logf("exported %s", dest)
+	})
+
+	// 2. SC-11 Expanded (调整参数 drawer open)
+	t.Run("b4_sc11_expanded", func(t *testing.T) {
+		ctx := context.Background()
+		_, _, svc, store, drainBus := setupB4DraftFixture(t)
+		res := svc.PrepareSolution(ctx, aci.PrepareSolutionReq{
+			Title:             "Ki67 一抗工作液 (1:200)",
+			Mode:              "ratio_dilution",
+			StockName:         "一抗母液",
+			DiluentName:       "1% BSA/PBS",
+			RatioDenom:        200,
+			VolumePerTargetUL: 100,
+			TargetCount:       24,
+			OveragePct:        10,
+		})
+		if !res.OK || res.DraftWidget == nil {
+			t.Fatalf("PrepareSolution failed: %+v", res)
+		}
+		drainBus(1)
+		tt := ui.NewTesterWith(func() {
+			RenderChat(store, ChatCallbacks{StaticOrb: true})
+		}, 1200, 680, ui.TesterOptions{})
+		tt.Frame()
+		if err := tt.Click("调整参数 ▾"); err != nil {
+			t.Fatalf("click 调整参数 ▾ failed: %v", err)
+		}
+		tt.Advance(250 * time.Millisecond)
+		img := tt.Image()
+		if img == nil {
+			t.Fatal("nil image for SC-11 expanded")
+		}
+		dest := filepath.Join(outDir, "b4_sc11_expanded_1200x680.png")
+		f, err := os.Create(dest)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := png.Encode(f, img); err != nil {
+			_ = f.Close()
+			t.Fatal(err)
+		}
+		_ = f.Close()
+		t.Logf("exported %s", dest)
+	})
+
+	// 3. Approval card (文档修改确认)
+	t.Run("b4_approval_card", func(t *testing.T) {
+		store := NewChatStore()
+		turn := store.BeginUserTurn("请将免疫荧光方案中各组复孔数从 3 修改为 4。", "turn-appr")
+		turn.Text.Set("已生成修改预览，请确认是否将以下变更写入正式实验方案文档：")
+		turn.Done.Set(true)
+		store.HydratePending(&asternous.ApprovalReq{
+			InterruptID:  "demo-int-1",
+			URI:          "exp-if.asterml",
+			ExpectedHash: "a8f3c210e4b1",
+			DiffPreview:  "--- exp-if.asterml\n+++ exp-if.asterml\n@@ -12,1 +12,1 @@\n-replicates: 3\n+replicates: 4\n",
+		})
+		tt := ui.NewTesterWith(func() {
+			RenderChat(store, ChatCallbacks{StaticOrb: true})
+		}, 1200, 680, ui.TesterOptions{})
+		tt.Advance(250 * time.Millisecond)
+		img := tt.Image()
+		if img == nil {
+			t.Fatal("nil image for Approval card")
+		}
+		dest := filepath.Join(outDir, "b4_approval_card_1200x680.png")
+		f, err := os.Create(dest)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := png.Encode(f, img); err != nil {
+			_ = f.Close()
+			t.Fatal(err)
+		}
+		_ = f.Close()
+		t.Logf("exported %s", dest)
+	})
 }

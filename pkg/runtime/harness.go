@@ -17,27 +17,35 @@ import (
 	"github.com/LLLin000/AsterNous/pkg/host"
 	astercorehost "github.com/LLLin000/AsterNous/pkg/host/astercore"
 	"github.com/LLLin000/AsterNous/pkg/mcp"
+	modelpkg "github.com/LLLin000/AsterNous/pkg/model"
 	"github.com/LLLin000/AsterNous/pkg/skills"
 	"github.com/LLLin000/AsterNous/pkg/source"
 	"github.com/LLLin000/AsterNous/pkg/tx"
 )
 
 type HarnessConfig struct {
-	VaultRoot       string
-	SessionID       string
-	Model           model.ToolCallingChatModel
-	Host            *host.Host
-	Doc             *tx.LiveDocument
-	Gate            *tx.HarnessGate
-	Workspace       *WorkspaceLedger
-	Router          *source.Router
-	Skills          *skills.Registry
-	MCP             *mcp.Registry
-	Instruction     string
-	EnableStreaming bool
-	ACIMode         ACIMode
-	Advisor         SemanticAdvisor
-	ActiveSelection string
+	VaultRoot                string
+	SessionID                string
+	Model                    model.ToolCallingChatModel
+	Host                     *host.Host
+	Doc                      *tx.LiveDocument
+	Gate                     *tx.HarnessGate
+	Workspace                *WorkspaceLedger
+	Router                   *source.Router
+	Skills                   *skills.Registry
+	MCP                      *mcp.Registry
+	Instruction              string
+	EnableStreaming          bool
+	ACIMode                  ACIMode
+	Advisor                  SemanticAdvisor
+	ActiveSelection          string
+	AlwaysAskEdit            bool
+	AutoApproveEdit          bool
+	ModelProfile             *modelpkg.ModelProfile
+	MaxToolSteps             int
+	MaxIterations            int
+	MaxSessionTokens         int
+	MaxMessagesBeforeCompact int
 }
 
 type ScientificHarness struct {
@@ -91,7 +99,8 @@ func NewScientificHarness(ctx context.Context, cfg HarnessConfig) (*ScientificHa
 
 	bus := control.NewEventBus()
 	doom := control.NewDoomLoopGuard(3)
-	budget := control.NewBudgetGuard(control.BudgetConfig{})
+	budgetCfg, maxIterations, compactMsgs := resolveModelProfileBudgets(cfg)
+	budget := control.NewBudgetGuard(budgetCfg)
 	sid := cfg.SessionID
 	if sid == "" {
 		sid = "default"
@@ -118,7 +127,7 @@ func NewScientificHarness(ctx context.Context, cfg HarnessConfig) (*ScientificHa
 		&ReadTool{Router: cfg.Router, Doc: cfg.Doc, Docs: effectiveHost.Docs, Workspace: effectiveHost.Workspace, WorkspaceLedger: cfg.Workspace, Skills: reg, MCP: mcpReg, SpillMaxByte: 16384, Telemetry: tt},
 		&CalcTool{Compute: effectiveHost.Compute, Telemetry: tt},
 		viz,
-		&EditTool{Doc: cfg.Doc, Docs: effectiveHost.Docs, Gate: cfg.Gate, WorkspaceLedger: cfg.Workspace, Telemetry: tt},
+		&EditTool{Doc: cfg.Doc, Docs: effectiveHost.Docs, Gate: cfg.Gate, WorkspaceLedger: cfg.Workspace, Telemetry: tt, AlwaysAskEdit: cfg.AlwaysAskEdit, AutoApproveEdit: cfg.AutoApproveEdit},
 	}
 
 	var aciSvc *aci.Service
@@ -130,8 +139,17 @@ func NewScientificHarness(ctx context.Context, cfg HarnessConfig) (*ScientificHa
 			return nil, err
 		}
 		advisor := cfg.Advisor
-		if advisor == nil && (cfg.ACIMode == ACIKeyword || cfg.ACIMode == ACINLRouter) {
-			advisor = aci.KeywordAdvisor{}
+		switch cfg.ACIMode {
+		case ACIKeyword:
+			if advisor == nil {
+				advisor = aci.KeywordAdvisor{}
+			}
+		case ACINLRouter:
+			// Reserve KeywordAdvisor strictly for ACIKeyword; if ONNX advisor is
+			// nil or unavailable, degrade cleanly to no advisor (ACIAll / ACIFull).
+			if advisor != nil && !advisor.Available() {
+				advisor = nil
+			}
 		}
 		aciHooks = &aci.TelemetryHooks{
 			Bus:        bus,
@@ -148,16 +166,19 @@ func NewScientificHarness(ctx context.Context, cfg HarnessConfig) (*ScientificHa
 			Advisor:         advisor,
 			ActiveSelection: cfg.ActiveSelection,
 			SessionID:       sid,
+			AlwaysAskEdit:   cfg.AlwaysAskEdit,
+			AutoApproveEdit: cfg.AutoApproveEdit,
 			OnDraftUpdated:  aciHooks.PublishDraftWidget,
 		})
 		tools = append(tools, aci.BuildTools(aciSvc, aciHooks)...)
 	}
 
 	agent, err := adk.NewChatModelAgent(ctx, &adk.ChatModelAgentConfig{
-		Name:        "asternous",
-		Description: "AsterLab Scientific Design Harness",
-		Instruction: instr,
-		Model:       cfg.Model,
+		Name:          "asternous",
+		Description:   "AsterLab Scientific Design Harness",
+		Instruction:   instr,
+		Model:         cfg.Model,
+		MaxIterations: maxIterations,
 		ToolsConfig: adk.ToolsConfig{
 			ToolsNodeConfig: compose.ToolsNodeConfig{
 				Tools: tools,
@@ -208,7 +229,7 @@ func NewScientificHarness(ctx context.Context, cfg HarnessConfig) (*ScientificHa
 		Budget:   budget,
 		Tree:     tree,
 		Trace:     trace,
-		Comp:      compaction.NewCompactor(compaction.Config{}),
+		Comp:      compaction.NewCompactor(compaction.Config{MaxMessages: compactMsgs, KeepRecent: 4, Summarizer: compaction.DefaultScientificSummarizer}),
 		ACI:       aciSvc,
 		Drafts:    draftStore,
 		ACIHooks:  aciHooks,
@@ -300,6 +321,64 @@ func RunResearchSubContext(ctx context.Context, m model.ToolCallingChatModel, ro
 		return "", fmt.Errorf("research sub-context produced empty output")
 	}
 	return last, nil
+}
+
+func resolveModelProfileBudgets(cfg HarnessConfig) (budgetCfg control.BudgetConfig, maxIterations int, compactMsgs int) {
+	maxToolSteps := cfg.MaxToolSteps
+	maxSessionTokens := cfg.MaxSessionTokens
+	warnRatio := 0.8
+	compactMsgs = cfg.MaxMessagesBeforeCompact
+
+	if p := cfg.ModelProfile; p != nil {
+		if maxToolSteps <= 0 {
+			switch {
+			case p.ContextWindow >= 200000:
+				maxToolSteps = 32
+			case p.ThinkingEffort == "low":
+				maxToolSteps = 16
+			default:
+				maxToolSteps = 24
+			}
+		}
+		if maxSessionTokens <= 0 && p.ContextWindow > 0 {
+			maxSessionTokens = p.ContextWindow
+		}
+		if p.CompactThresholdRatio > 0 && p.CompactThresholdRatio <= 1 {
+			warnRatio = p.CompactThresholdRatio
+		}
+		if compactMsgs <= 0 {
+			switch {
+			case p.ContextWindow >= 400000:
+				compactMsgs = 20
+			case p.ContextWindow >= 200000:
+				compactMsgs = 16
+			case p.ThinkingEffort == "low":
+				compactMsgs = 8
+			default:
+				compactMsgs = 12
+			}
+		}
+	}
+	if maxToolSteps <= 0 {
+		maxToolSteps = 24
+	}
+	if compactMsgs <= 0 {
+		compactMsgs = 12
+	}
+	maxIterations = cfg.MaxIterations
+	if maxIterations <= 0 {
+		if cfg.ModelProfile != nil {
+			maxIterations = maxToolSteps + 4
+		} else {
+			maxIterations = 20
+		}
+	}
+	budgetCfg = control.BudgetConfig{
+		MaxToolSteps:     maxToolSteps,
+		MaxSessionTokens: maxSessionTokens,
+		WarnRatio:        warnRatio,
+	}
+	return budgetCfg, maxIterations, compactMsgs
 }
 
 func ExtractToolInterruptID(ev *adk.AgentEvent) string {

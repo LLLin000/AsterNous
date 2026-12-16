@@ -6,6 +6,7 @@ import (
 
 	"github.com/LLLin000/AsterUI/agent"
 	"github.com/LLLin000/AsterUI/components"
+	"github.com/LLLin000/AsterUI/craft"
 	"github.com/LLLin000/AsterUI/icons/lucide"
 	"github.com/LLLin000/AsterUI/motion"
 	"github.com/LLLin000/AsterUI/tokens"
@@ -16,7 +17,7 @@ import (
 )
 
 func renderComposer(tok tokens.Tokens, store *ChatStore, cb ChatCallbacks, mobile bool) ui.Element {
-	ph := "输入实验设计、配液计算、文献检索或修改指令…"
+	ph := "输入实验设计、配液或文献指令…"
 	if mobile {
 		ph = "输入实验设计、配液或分析问题…"
 	}
@@ -53,18 +54,13 @@ func renderComposer(tok tokens.Tokens, store *ChatStore, cb ChatCallbacks, mobil
 	}
 
 	return ui.Column().Style(
+		craft.ElevationStyle(tok, craft.LevelFloating),
 		s.Width(s.Fill),
 		s.NoShrink(true),
-		s.Background(tok.Surface),
-		tokens.TopLitBorder(tok, 1),
-		s.FocusWithin(s.BorderColor(tok.BorderFocused)),
-		s.Radius(float32(tok.DialogRadius)),
+		s.FocusWithin(s.BorderColor(tok.InfoText)),
+		ui.Animate(&ui.Transition{Animation: motion.Effective(motion.Micro), Colors: true}),
 		s.Padding(float32(tok.Spacing8), float32(tok.Spacing12)),
-		s.Gap(float32(tok.Spacing8)),
-		s.Shadow(
-			s.BoxShadow{Y: 2, Blur: 8, Color: tok.ShadowAmbient},
-			s.BoxShadow{Y: 8, Blur: 24, Color: tok.ShadowColor},
-		),
+		s.Gap(float32(tok.Spacing4)),
 	).Children(func() {
 		models := DefaultModelCatalog()
 		ui.Show(store.ModelPickerOpen, func() {
@@ -106,7 +102,11 @@ func renderComposer(tok tokens.Tokens, store *ChatStore, cb ChatCallbacks, mobil
 			).Children(func() {
 				if cb.OnAttach != nil {
 					components.IconButton(lucide.Paperclip(), "添加附件或图片", components.ButtonGhost).
-						Style(s.MinWidth(hitMin), s.MinHeight(hitMin)).
+						Style(
+							s.MinWidth(hitMin),
+							s.MinHeight(hitMin),
+							s.FocusVisible(s.BorderWidth(1), s.BorderColor(tok.InfoText)),
+						).
 						OnClick(cb.OnAttach)
 				}
 				renderEffortPillZH(tok, store.Effort, hitMin)
@@ -132,11 +132,14 @@ func renderComposer(tok tokens.Tokens, store *ChatStore, cb ChatCallbacks, mobil
 						if cb.OnSteer != nil {
 							components.ButtonWith("插入引导", components.ButtonOptions{
 								Variant: components.ButtonOutline,
-							}).Style(s.MinHeight(hitMin)).OnClick(send).Disabled(func() bool {
+							}).Style(
+								s.MinHeight(hitMin),
+								s.FocusVisible(s.BorderColor(tok.InfoText)),
+							).OnClick(send).Disabled(func() bool {
 								return strings.TrimSpace(store.Input.Get()) == ""
 							})
 						}
-						composerCircleAction(tok, lucide.Square(), "停止生成", tok.Danger, tok.AccentText, hitMin, func() bool { return false }, func() {
+						composerCircleAction(tok, lucide.Square(), "停止生成", tok.Accent, tok.AccentText, hitMin, func() bool { return false }, func() {
 							if cb.OnStop != nil {
 								cb.OnStop()
 							}
@@ -176,20 +179,24 @@ func renderEffortPillZH(tok tokens.Tokens, effort *ui.Signal[agent.EffortLevel],
 		Label("切换推理深度").
 		Style(
 			motion.TactilePress(),
+			ui.Animate(&ui.Transition{Animation: motion.Effective(motion.Micro), Colors: true}),
 			s.Direction(s.Horizontal),
 			s.Align(s.Center),
 			s.Justify(s.Center),
 			s.MinHeight(minH),
 			s.Gap(float32(tok.Spacing4)),
-			s.Padding(0, float32(tok.Spacing12)),
+			s.Padding(0, float32(tok.Spacing8)),
 			s.Radius(float32(tok.PillRadius)),
-			s.Background(tok.ElementBg),
-			s.Hover(s.Background(tok.ElementHover)),
+			s.Background(s.Transparent),
+			s.BorderWidth(0),
+			s.Hover(s.Background(tok.GhostHover)),
+			s.Pressed(s.Background(tok.GhostActive)),
+			s.FocusVisible(s.BorderWidth(1), s.BorderColor(tok.InfoText)),
 			s.Cursor(s.CursorPointer),
 			s.NoShrink(true),
 		).
 		Children(func() {
-			col := tok.Accent
+			col := tok.InfoText
 			if effort.Get() == agent.EffortOff {
 				col = tok.TextMuted
 			}
@@ -250,7 +257,22 @@ func renderComposerUsage(tok tokens.Tokens, usage *ui.Signal[agent.UsageSnapshot
 		)
 		warn := ui.NewMemo(func() bool { return usage.Get().BudgetWarning })
 		ui.Show(warn, func() {
-			components.Badge("额度 ≥80%", components.BadgeWarning)
+			ui.Row().Style(
+				s.Align(s.Center),
+				s.Padding(0, float32(tok.Spacing8)),
+				s.MinHeight(float32(tok.Spacing24)),
+				s.Radius(float32(tok.PillRadius)),
+				s.Background(tok.InfoBg),
+				s.BorderWidth(1),
+				s.BorderColor(tok.InfoText.Alpha(0.28)),
+			).Children(func() {
+				ui.Text("额度 ≥80%").Style(
+					s.FontSize(float32(tok.TextMeta)),
+					s.FontWeight(s.Medium),
+					s.TextColor(tok.InfoText),
+					s.SingleLine(true),
+				)
+			})
 		})
 	})
 }
@@ -284,8 +306,12 @@ func renderComposerAttachments(tok tokens.Tokens, store *ChatStore) {
 				btn := ui.ButtonBase().
 					Label("移除附件 " + chip.Name).
 					Style(
+						motion.TactilePress(),
+						ui.Animate(&ui.Transition{Animation: motion.Effective(motion.Micro), Colors: true}),
 						s.Padding(0, float32(tok.Spacing4)),
+						s.Radius(float32(tok.PillRadius)),
 						s.Background(s.Transparent),
+						s.Hover(s.Background(tok.GhostHover)),
 						s.Cursor(s.CursorPointer),
 					).
 					Children(func() {
@@ -317,6 +343,7 @@ func renderModelPill(tok tokens.Tokens, store *ChatStore, models []agent.ModelOp
 		Label("切换模型").
 		Style(
 			motion.TactilePress(),
+			ui.Animate(&ui.Transition{Animation: motion.Effective(motion.Micro), Colors: true}),
 			s.Direction(s.Horizontal),
 			s.Align(s.Center),
 			s.Justify(s.Center),
@@ -324,8 +351,11 @@ func renderModelPill(tok tokens.Tokens, store *ChatStore, models []agent.ModelOp
 			s.Gap(float32(tok.Spacing4)),
 			s.Padding(0, float32(tok.Spacing8)),
 			s.Radius(float32(tok.PillRadius)),
-			s.Background(tok.ElementBg),
-			s.Hover(s.Background(tok.ElementHover)),
+			s.Background(s.Transparent),
+			s.BorderWidth(0),
+			s.Hover(s.Background(tok.GhostHover)),
+			s.Pressed(s.Background(tok.GhostActive)),
+			s.FocusVisible(s.BorderWidth(1), s.BorderColor(tok.InfoText)),
 			s.Cursor(s.CursorPointer),
 			s.NoShrink(true),
 		).
@@ -372,9 +402,11 @@ func renderComposerModelStrip(tok tokens.Tokens, store *ChatStore, models []agen
 			active := mod.ID == cur
 			bg := tok.ElementBg
 			fg := tok.TextMuted
+			bd := tok.BorderSubtle
 			if active {
-				bg = tok.SelectedRow
-				fg = tok.Text
+				bg = tok.InfoBg
+				fg = tok.InfoText
+				bd = tok.InfoText.Alpha(0.32)
 			}
 			label := mod.Label
 			if label == "" {
@@ -389,6 +421,7 @@ func renderComposerModelStrip(tok tokens.Tokens, store *ChatStore, models []agen
 				Label("选择模型 " + label).
 				Style(
 					motion.TactilePress(),
+					ui.Animate(&ui.Transition{Animation: motion.Effective(motion.Micro), Colors: true}),
 					s.Direction(s.Horizontal),
 					s.Align(s.Center),
 					s.MinHeight(minH),
@@ -396,6 +429,8 @@ func renderComposerModelStrip(tok tokens.Tokens, store *ChatStore, models []agen
 					s.Padding(0, float32(tok.Spacing8)),
 					s.Radius(float32(tok.PillRadius)),
 					s.Background(bg),
+					s.BorderWidth(1),
+					s.BorderColor(bd),
 					s.Hover(s.Background(tok.ElementHover)),
 					s.Cursor(s.CursorPointer),
 				).
@@ -436,10 +471,14 @@ func composerCircleAction(tok tokens.Tokens, icon *ui.SVG, label string, bg, fg 
 			s.Align(s.Center),
 			s.Justify(s.Center),
 			s.Background(bg),
+			s.BorderWidth(0),
+			s.Hover(s.Background(tok.AccentHover)),
+			s.FocusVisible(s.BorderWidth(1), s.BorderColor(tok.InfoText)),
 			s.Disabled(s.Background(tok.ElementDisabled)),
 			s.Cursor(s.CursorPointer),
 			s.NoShrink(true),
 			motion.TactilePress(),
+			ui.Animate(&ui.Transition{Animation: motion.Effective(motion.Micro), Colors: true}),
 		).
 		Children(func() {
 			col := fg

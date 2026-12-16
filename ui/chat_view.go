@@ -7,6 +7,7 @@ import (
 
 	"github.com/LLLin000/AsterUI/agent"
 	"github.com/LLLin000/AsterUI/components"
+	"github.com/LLLin000/AsterUI/craft"
 	"github.com/LLLin000/AsterUI/icons/lucide"
 	"github.com/LLLin000/AsterUI/motion"
 	"github.com/LLLin000/AsterUI/tokens"
@@ -82,7 +83,7 @@ func RenderChat(store *ChatStore, cb ChatCallbacks) ui.Element {
 			ui.Show(func() bool { return len(store.Turns.Get()) == 0 }, func() {
 				renderWelcomeHeroZH(tok, defaultStarters, cb.StaticOrb, cb.OnSend)
 			}, func() {
-				ui.ScrollView().Style(
+				sv := ui.ScrollView().Style(
 					s.Width(s.Fill),
 					s.Grow(1),
 					s.MinHeight(0),
@@ -90,17 +91,17 @@ func RenderChat(store *ChatStore, cb ChatCallbacks) ui.Element {
 					ui.Column().Style(
 						s.Width(s.Fill),
 						s.Align(s.Center),
-						s.Padding(float32(tok.Spacing16), float32(tok.Spacing16), float32(tok.Spacing24), float32(tok.Spacing16)),
+						s.Padding(float32(tok.Spacing12), float32(tok.Spacing16), float32(tok.Spacing48)*1.5, float32(tok.Spacing16)),
 					).Children(func() {
 						ui.Column().Style(
 							s.Width(s.Fill),
 							s.MaxWidth(760),
-							s.Gap(float32(tok.Spacing16)),
+							s.Gap(float32(tok.Spacing12)),
 						).Children(func() {
 							for _, turn := range store.Turns.Get() {
 								t := turn
 								if t.Mine {
-									agent.UserBubble(tok, t.Text)
+									renderUserBubbleZH(tok, t.Text)
 									continue
 								}
 								renderAssistantTurnZH(tok, t, agent.TurnOptions{
@@ -125,18 +126,20 @@ func RenderChat(store *ChatStore, cb ChatCallbacks) ui.Element {
 						})
 					})
 				})
+				motion.EdgeFadeY(sv, false, true)
 			})
 		})
 
 		ui.Column().Style(
 			s.Width(s.Fill),
 			s.Align(s.Center),
-			s.Padding(float32(tok.Spacing8), float32(tok.Spacing16), float32(tok.Spacing12), float32(tok.Spacing16)),
+			s.Padding(float32(tok.Spacing4), float32(tok.Spacing16), float32(tok.Spacing8), float32(tok.Spacing16)),
 		).Children(func() {
 			ui.Column().Style(s.Width(s.Fill), s.MaxWidth(760)).Children(func() {
 				renderComposer(tok, store, cb, mobile)
 			})
 		})
+		components.HairlineDivider()
 	})
 }
 
@@ -180,10 +183,13 @@ func renderWelcomeHeroZH(tok tokens.Tokens, starters []agent.StarterPrompt, stat
 					components.ButtonWith(item.Title, components.ButtonOptions{
 						Variant: components.ButtonSecondary,
 					}).Style(
+						motion.TactilePress(),
+						ui.Animate(&ui.Transition{Animation: motion.Effective(motion.Micro), Colors: true}),
 						s.Radius(float32(tok.PillRadius)),
 						s.Background(tok.Surface),
 						s.BorderColor(tok.BorderSubtle),
-						s.Hover(s.Background(tok.SelectedRow), s.BorderColor(tok.BorderStrong)),
+						s.Hover(s.Background(tok.InfoBg), s.BorderColor(tok.InfoText.Alpha(0.4))),
+						s.FocusVisible(s.BorderColor(tok.InfoText)),
 					).OnClick(func() {
 						if onSelect != nil {
 							onSelect(item.Prompt)
@@ -192,6 +198,26 @@ func renderWelcomeHeroZH(tok tokens.Tokens, starters []agent.StarterPrompt, stat
 				}
 			})
 		}
+	})
+}
+
+func renderUserBubbleZH(tok tokens.Tokens, text *ui.Signal[string]) {
+	ui.Row().Style(
+		s.Width(s.Fill),
+		s.Justify(s.End),
+	).Children(func() {
+		ui.Box().Style(
+			s.Padding(float32(tok.Spacing8), float32(tok.Spacing16)),
+			s.Radius(float32(tok.PanelRadius)),
+			s.Background(tok.Elevated),
+			s.BorderWidth(0),
+			s.MaxWidth(520),
+		).Children(func() {
+			ui.Text(text).Selectable().Style(
+				s.FontSize(float32(tok.TextBody)),
+				s.TextColor(tok.Text),
+			)
+		})
 	})
 }
 
@@ -297,6 +323,7 @@ func renderAssistantTurnZH(tok tokens.Tokens, turn *agent.TurnModel, opts agent.
 				}
 			})
 		})
+		components.HairlineDivider()
 	})
 }
 
@@ -422,20 +449,21 @@ func renderToolDisclosureZH(
 		co := ui.CollapsibleBase(expanded)
 		co.Trigger.Label(headerLabel).Style(
 			motion.TactilePress(),
+			ui.Animate(&ui.Transition{Animation: motion.Effective(motion.Micro), Colors: true}),
 			s.Direction(s.Horizontal),
 			s.Align(s.Center),
 			s.AlignSelf(s.Start),
 			s.Gap(float32(tok.Spacing8)),
 			s.Padding(float32(tok.Spacing4), float32(tok.Spacing12)),
 			s.Radius(float32(tok.PillRadius)),
-			s.Background(tok.ElementBg),
-			s.BorderWidth(1),
-			s.BorderColor(tok.BorderSubtle),
-			s.Hover(s.Background(tok.ElementHover)),
+			s.Background(tok.Elevated),
+			s.BorderWidth(0),
+			s.Hover(s.Background(tok.SelectedRow)),
+			s.FocusVisible(s.BorderWidth(1), s.BorderColor(tok.InfoText)),
 			s.Cursor(s.CursorPointer),
 		).Children(func() {
 			icon := lucide.Sparkles()
-			iconCol := tok.Accent
+			iconCol := tok.InfoText
 			if running > 0 {
 				icon = lucide.Loader()
 			} else if failed > 0 {
@@ -486,6 +514,7 @@ func renderToolDisclosureZH(
 				})
 			})
 		})
+		components.HairlineDivider()
 	})
 }
 
@@ -516,7 +545,7 @@ func renderTimelineRowZH(tok tokens.Tokens, act agent.ActivityItem, showOutput, 
 				}
 				ui.Text(label).Style(
 					s.FontSize(float32(tok.TextMeta)),
-					s.FontWeight(s.Semibold),
+					s.FontWeight(s.Medium),
 					s.TextColor(tok.Text),
 					s.SingleLine(true),
 				)
@@ -562,13 +591,13 @@ func renderTimelineRowZH(tok tokens.Tokens, act agent.ActivityItem, showOutput, 
 func activityIconZH(tok tokens.Tokens, st agent.ActivityStatus) (*ui.SVG, s.Color) {
 	switch st {
 	case agent.StatusRunning:
-		return lucide.Loader(), tok.Accent
+		return lucide.Loader(), tok.InfoText
 	case agent.StatusCompleted:
 		return lucide.Check(), tok.Success
 	case agent.StatusFailed:
 		return lucide.CircleAlert(), tok.Danger
 	case agent.StatusWaiting:
-		return lucide.Clock(), tok.Warning
+		return lucide.Clock(), tok.InfoText
 	default:
 		return lucide.Circle(), tok.TextMuted
 	}
@@ -584,14 +613,11 @@ func renderApprovalCardZH(tok tokens.Tokens, spec agent.ApprovalSpec, mobile boo
 		touchH = float32(tok.Spacing48) - float32(tok.Spacing4)
 	}
 	ui.Column().Style(
+		craft.ElevationStyle(tok, craft.LevelCard),
 		s.Width(s.Fill),
 		s.NoShrink(true),
-		s.Background(tok.Surface),
-		tokens.TopLitBorder(tok, 1),
-		s.Radius(float32(tok.PanelRadius)),
-		s.Padding(float32(tok.Spacing12), float32(tok.Spacing16)),
+		s.Padding(float32(tok.Spacing12)),
 		s.Gap(float32(tok.Spacing8)),
-		s.Shadow(s.BoxShadow{Y: 2, Blur: 10, Color: tok.ShadowAmbient}),
 	).Children(func() {
 		ui.Row().Style(
 			s.Width(s.Fill),
@@ -600,7 +626,7 @@ func renderApprovalCardZH(tok tokens.Tokens, spec agent.ApprovalSpec, mobile boo
 			s.Gap(float32(tok.Spacing8)),
 		).Children(func() {
 			ui.Row().Style(s.Align(s.Center), s.Gap(float32(tok.Spacing8)), s.Grow(1), s.MinWidth(0)).Children(func() {
-				components.IconBoxSized(lucide.FileDiff(), tok.IconSm, tok.Accent)
+				components.IconBoxSized(lucide.FileDiff(), tok.IconSm, tok.InfoText)
 				ui.Text("文档修改确认").Style(
 					s.FontSize(float32(tok.TextBody)),
 					s.FontWeight(s.Semibold),
@@ -627,15 +653,15 @@ func renderApprovalCardZH(tok tokens.Tokens, spec agent.ApprovalSpec, mobile boo
 				s.Align(s.Center),
 				s.Gap(float32(tok.Spacing8)),
 				s.Padding(float32(tok.Spacing8), float32(tok.Spacing12)),
-				s.Background(tok.WarningBg),
+				s.Background(tok.InfoBg),
 				s.BorderWidth(1),
-				s.BorderColor(tok.Warning),
+				s.BorderColor(tok.InfoText.Alpha(0.32)),
 				s.Radius(tok.InnerPanelRadius(tok.Spacing4)),
 			).Children(func() {
-				components.IconBoxSized(lucide.ShieldAlert(), tok.IconSm, tok.WarningText)
+				components.IconBoxSized(lucide.ShieldAlert(), tok.IconSm, tok.InfoText)
 				ui.Text("实验执行锁已开启：Run 进行中禁止直接写入方案文档").Style(
 					s.FontSize(float32(tok.TextMeta)),
-					s.TextColor(tok.WarningText),
+					s.TextColor(tok.InfoText),
 				)
 			})
 		}
@@ -657,7 +683,7 @@ func renderApprovalCardZH(tok tokens.Tokens, spec agent.ApprovalSpec, mobile boo
 			}).Style(s.MinHeight(touchH)).OnClick(onDecline)
 			btn := components.ButtonWith("批准写入", components.ButtonOptions{
 				Variant: components.ButtonPrimary,
-			}).Style(s.MinHeight(touchH)).OnClick(onApprove)
+			}).Style(s.MinHeight(touchH), s.FocusVisible(s.BorderColor(tok.InfoText))).OnClick(onApprove)
 			if spec.ModeLab {
 				btn.Disabled(true)
 			}
@@ -717,8 +743,6 @@ func renderSessionStrip(tok tokens.Tokens, store *ChatStore, cb ChatCallbacks) {
 		s.Align(s.Center),
 		s.Justify(s.SpaceBetween),
 		s.Gap(float32(tok.Spacing8)),
-		s.BorderWidth(1),
-		s.BorderColor(tok.BorderSubtle),
 	).Children(func() {
 		ui.Row().Style(
 			s.Align(s.Center),
@@ -730,16 +754,22 @@ func renderSessionStrip(tok tokens.Tokens, store *ChatStore, cb ChatCallbacks) {
 				active := sess.ID == activeID
 				bg := s.Transparent
 				fg := tok.TextMuted
+				bd := s.Transparent
 				if active {
-					bg = tok.ElementBg
-					fg = tok.Text
+					bg = tok.InfoBg
+					fg = tok.InfoText
+					bd = tok.InfoText.Alpha(0.28)
 				}
 				btn := ui.ButtonBase().
 					Label("会话 " + sess.Title).
 					Style(
+						motion.TactilePress(),
+						ui.Animate(&ui.Transition{Animation: motion.Effective(motion.Micro), Colors: true}),
 						s.Padding(float32(tok.Spacing4), float32(tok.Spacing8)),
 						s.Radius(float32(tok.ControlRadius)),
 						s.Background(bg),
+						s.BorderWidth(1),
+						s.BorderColor(bd),
 						s.Hover(s.Background(tok.GhostHover)),
 						s.Cursor(s.CursorPointer),
 					).
@@ -770,6 +800,7 @@ func renderSessionStrip(tok tokens.Tokens, store *ChatStore, cb ChatCallbacks) {
 			store.NewSession("", "")
 		})
 	})
+	components.HairlineDivider()
 }
 
 type ledgerKindSpec struct {
@@ -791,7 +822,7 @@ func ledgerPillColors(tok tokens.Tokens, kind asternous.InfoStateKind) (s.Color,
 	case asternous.StateConfirmedFact:
 		return tok.NeutralBg, tok.NeutralText
 	case asternous.StateUserConstraint:
-		return tok.WarningBg, tok.WarningText
+		return tok.Elevated, tok.Text
 	case asternous.StateConfirmedDecision:
 		return tok.SuccessBg, tok.SuccessText
 	case asternous.StateEvidenceRef:
@@ -833,8 +864,6 @@ func renderDesignLedgerStrip(tok tokens.Tokens, store *ChatStore) {
 		s.Width(s.Fill),
 		s.Padding(float32(tok.Spacing4), float32(tok.Spacing16)),
 		s.Background(tok.Surface),
-		s.BorderWidth(1),
-		s.BorderColor(tok.BorderSubtle),
 		s.Gap(float32(tok.Spacing4)),
 	).Children(func() {
 		ui.Row().Style(
@@ -886,11 +915,12 @@ func renderDesignLedgerStrip(tok tokens.Tokens, store *ChatStore) {
 							btn := ui.ButtonBase().
 								Label("采纳 " + entry.Summary).
 								Style(
+									motion.TactilePress(),
+									ui.Animate(&ui.Transition{Animation: motion.Effective(motion.Micro), Colors: true}),
 									s.Padding(float32(tok.Spacing4), float32(tok.Spacing8)),
 									s.Radius(float32(tok.PillRadius)),
 									s.Background(bg),
-									s.BorderWidth(1),
-									s.BorderColor(tok.BorderSubtle),
+									s.BorderWidth(0),
 									s.Hover(s.Background(tok.ElementHover)),
 									s.Cursor(s.CursorPointer),
 								).
@@ -916,8 +946,7 @@ func renderDesignLedgerStrip(tok tokens.Tokens, store *ChatStore) {
 							s.Padding(float32(tok.Spacing4), float32(tok.Spacing8)),
 							s.Radius(float32(tok.PillRadius)),
 							s.Background(bg),
-							s.BorderWidth(1),
-							s.BorderColor(tok.BorderSubtle),
+							s.BorderWidth(0),
 						).Children(func() {
 							ui.Text(pillText).Style(
 								s.FontSize(float32(tok.TextMeta)),
@@ -929,5 +958,6 @@ func renderDesignLedgerStrip(tok tokens.Tokens, store *ChatStore) {
 				}
 			})
 		})
+		components.HairlineDivider()
 	})
 }

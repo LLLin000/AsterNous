@@ -615,4 +615,105 @@ func TestExportB4DraftWidgetScreenshots(t *testing.T) {
 		_ = f.Close()
 		t.Logf("exported %s", dest)
 	})
+
+	// 4. SC-13, SC-25, SC-26 cards together
+	t.Run("b4_sc13_sc25_sc26", func(t *testing.T) {
+		ctx := context.Background()
+		_, _, svc, store, drainBus := setupB4DraftFixture(t)
+		_ = svc.SerialDilution(ctx, aci.SerialDilutionReq{
+			Title:                      "BSA 2-fold Standard Series",
+			TopConcentration:           2000,
+			ConcentrationUnit:          "ug/mL",
+			DilutionFactor:             2,
+			Steps:                      6,
+			VolumePerWellUL:            150,
+			ReplicatesPerConcentration: 1,
+			DeadVolumePerStepUL:        20,
+		})
+		_ = svc.FitStandardCurve(ctx, aci.FitStandardCurveReq{
+			Title:       "BCA Protein Calibration",
+			Model:       "ols",
+			ConcUnit:    "ug/mL",
+			SignalLabel: "OD562",
+			Standards: []aci.StandardPointInput{
+				{Conc: 0, Signal: 0.05},
+				{Conc: 125, Signal: 0.19},
+				{Conc: 250, Signal: 0.34},
+				{Conc: 500, Signal: 0.62},
+				{Conc: 1000, Signal: 1.18},
+			},
+			Unknowns: []aci.UnknownSampleReq{
+				{SampleID: "Sample-A", Signal: 0.48},
+			},
+		})
+		_ = svc.AnalyzeReadout(ctx, aci.AnalyzeReadoutReq{
+			Title:    "Drug-X Viability Curve",
+			Kind:     "dose_response",
+			DoseUnit: "uM",
+			Group:    "Drug-X",
+			DosePoints: []aci.DosePointInput{
+				{Dose: 0.01, Response: 98},
+				{Dose: 0.1, Response: 84},
+				{Dose: 1.0, Response: 51},
+				{Dose: 10.0, Response: 19},
+				{Dose: 100.0, Response: 6},
+			},
+		})
+		drainBus(3)
+		tt := ui.NewTesterWith(func() {
+			RenderChat(store, ChatCallbacks{StaticOrb: true})
+		}, 1200, 1080, ui.TesterOptions{})
+		tt.Advance(250 * time.Millisecond)
+		img := tt.Image()
+		if img == nil {
+			t.Fatal("nil image for SC-13/25/26")
+		}
+		dest := filepath.Join(outDir, "b4_sc13_sc25_sc26_1200x1080.png")
+		f, err := os.Create(dest)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := png.Encode(f, img); err != nil {
+			_ = f.Close()
+			t.Fatal(err)
+		}
+		_ = f.Close()
+		t.Logf("exported %s", dest)
+	})
+
+	// 5. Narrow 380dp docked drawer simulation
+	t.Run("b4_docked_380x820", func(t *testing.T) {
+		ctx := context.Background()
+		_, _, svc, store, drainBus := setupB4DraftFixture(t)
+		_ = svc.PrepareSolution(ctx, aci.PrepareSolutionReq{
+			Title:             "Anti-Ki67 Primary Ab (1:200)",
+			Mode:              "ratio_dilution",
+			StockName:         "Primary Ab Stock",
+			DiluentName:       "1% BSA/PBS",
+			RatioDenom:        200,
+			VolumePerTargetUL: 100,
+			TargetCount:       24,
+			OveragePct:        10,
+		})
+		drainBus(1)
+		tt := ui.NewTesterWith(func() {
+			RenderChat(store, ChatCallbacks{StaticOrb: true})
+		}, 380, 820, ui.TesterOptions{})
+		tt.Advance(250 * time.Millisecond)
+		img := tt.Image()
+		if img == nil {
+			t.Fatal("nil image for 380x820 docked drawer")
+		}
+		dest := filepath.Join(outDir, "b4_docked_380x820.png")
+		f, err := os.Create(dest)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := png.Encode(f, img); err != nil {
+			_ = f.Close()
+			t.Fatal(err)
+		}
+		_ = f.Close()
+		t.Logf("exported %s", dest)
+	})
 }

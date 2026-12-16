@@ -3,6 +3,7 @@ package ui
 import (
 	"github.com/LLLin000/AsterUI/agent"
 	"github.com/LLLin000/AsterUI/components"
+	"github.com/LLLin000/AsterUI/craft"
 	"github.com/LLLin000/AsterUI/icons/lucide"
 	"github.com/LLLin000/AsterUI/motion"
 	"github.com/LLLin000/AsterUI/tokens"
@@ -81,16 +82,11 @@ func renderFloatingPanel(
 ) {
 	ui.Column().Style(
 		motion.DialogSurfaceTransition(),
+		craft.ElevationStyle(tok, craft.LevelFloating),
 		s.Width(436),
 		s.Height(620),
 		s.Background(tok.Canvas),
-		tokens.TopLitBorder(tok, 1),
-		s.Radius(float32(tok.DialogRadius)),
 		s.Overflow(s.Clip),
-		s.Shadow(
-			s.BoxShadow{Y: 4, Blur: float32(tok.Spacing16), Color: tok.ShadowAmbient},
-			s.BoxShadow{Y: float32(tok.Spacing16), Blur: float32(tok.Spacing32), Color: tok.ShadowColor},
-		),
 	).Children(func() {
 		ui.Row().Style(
 			s.Width(s.Fill),

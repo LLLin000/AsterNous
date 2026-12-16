@@ -11,6 +11,7 @@ import (
 	"github.com/LLLin000/AsterCore/scimath"
 	"github.com/LLLin000/AsterCore/vizui"
 	"github.com/LLLin000/AsterUI/components"
+	"github.com/LLLin000/AsterUI/craft"
 	"github.com/LLLin000/AsterUI/icons/lucide"
 	"github.com/LLLin000/AsterUI/motion"
 	"github.com/LLLin000/AsterUI/tokens"
@@ -405,7 +406,8 @@ func (st *DraftWidgetCardState) hydrateFromWidget(w *asternous.DraftWidget) {
 		}
 		_ = json.Unmarshal(w.ResultJSON, &res)
 		if len(res.Cells) > 0 || len(req.Cells) > 0 {
-			hm := vizui.NewPlateHeatmapState(req.PlateID, w.Title, 96, req.ValueColumn, "")
+			dbg := st.DebugMode != nil && st.DebugMode.Get()
+			hm := vizui.NewPlateHeatmapState(req.PlateID, stripDraftDebugTags(w.Title, dbg), 96, req.ValueColumn, "")
 			hm.ReadOnly = true
 			for i, rc := range req.Cells {
 				wid := strings.ToUpper(strings.TrimSpace(rc.Well))
@@ -457,13 +459,10 @@ func RenderDraftWidgetCard(tok tokens.Tokens, st *DraftWidgetCardState, mobile b
 	st.ensureSignals()
 
 	return ui.Column().Key("draft-widget-card:"+st.DraftID).Style(
+		craft.ElevationStyle(tok, craft.LevelCard),
 		s.Width(s.Fill),
-		s.Radius(float32(tok.PanelRadius)),
-		s.Background(tok.Surface),
-		tokens.TopLitBorder(tok, 1),
-		s.Padding(float32(tok.Spacing12), float32(tok.Spacing16)),
+		s.Padding(float32(tok.Spacing12)),
 		s.Gap(float32(tok.Spacing8)),
-		s.Shadow(s.BoxShadow{Y: 1, Blur: 3, Color: tok.ShadowAmbient}),
 	).Children(func() {
 		_ = st.Rev.Get()
 		w := st.Widget.Get()
@@ -471,53 +470,55 @@ func RenderDraftWidgetCard(tok tokens.Tokens, st *DraftWidgetCardState, mobile b
 			return
 		}
 		debugOn := st.DebugMode != nil && st.DebugMode.Get()
+		if !debugOn && w.Title != "" {
+			cleanedTitle := stripDraftDebugTags(w.Title, false)
+			switch {
+			case st.cellSeeding != nil:
+				st.cellSeeding.Title = cleanedTitle
+			case st.ratioPrep != nil:
+				st.ratioPrep.Title = cleanedTitle
+			case st.serialDil != nil:
+				st.serialDil.Title = cleanedTitle
+			case st.stdCurve != nil:
+				st.stdCurve.Title = cleanedTitle
+			case st.doseResp != nil:
+				st.doseResp.Title = cleanedTitle
+			}
+		}
 		canCommit := !w.Committed && w.Status != aci.StatusDraftWaitingInput && w.Status != "invalid" && st.OnCommit != nil && supportsExplicitCommit(w.Component)
 
-		// In-card calm status & revision strip (never detached outside the card).
-		ui.Row().Key(fmt.Sprintf("status-%v-%d-%s-%v", w.Committed, w.Revision, w.Status, debugOn)).Style(
-			s.Width(s.Fill),
-			s.Wrap(true),
-			s.Align(s.Center),
-			s.Justify(s.SpaceBetween),
-			s.Gap(float32(tok.Spacing8)),
-		).Children(func() {
-			ui.Row().Style(
-				s.Align(s.Center),
-				s.Gap(float32(tok.Spacing8)),
-				s.Wrap(true),
-			).Children(func() {
-				renderDraftStatusPill(tok, w)
-				if w.Revision > 1 {
-					ui.Row().Style(
-						s.Align(s.Center),
-						s.Padding(0, float32(tok.Spacing8)),
-						s.MinHeight(float32(tok.Spacing20)),
-						s.Radius(float32(tok.PillRadius)),
-						s.Background(tok.Elevated),
-						s.BorderWidth(1),
-						s.BorderColor(tok.BorderSubtle),
-					).Children(func() {
-						ui.Text(fmt.Sprintf("Rev %d", w.Revision)).Style(
-							s.FontSize(float32(tok.TextMeta)),
-							s.FontFeatures("tnum"),
-							s.TextColor(tok.TextMuted),
-							s.SingleLine(true),
-						)
-					})
-				}
-				if debugOn {
-					meta := w.Component
-					if w.CommitModuleID != "" {
-						meta += " · " + w.CommitModuleID
-					}
-					ui.Text(meta).Style(
+		headerExtraFn := func() {
+			renderDraftStatusPill(tok, w)
+			if w.Revision > 1 {
+				ui.Row().Style(
+					s.Align(s.Center),
+					s.Padding(0, float32(tok.Spacing8)),
+					s.MinHeight(float32(tok.Spacing24)),
+					s.Radius(float32(tok.PillRadius)),
+					s.Background(tok.Elevated),
+					s.BorderWidth(0),
+				).Children(func() {
+					ui.Text(fmt.Sprintf("Rev %d", w.Revision)).Style(
 						s.FontSize(float32(tok.TextMeta)),
+						s.FontWeight(s.Medium),
+						s.FontFeatures("tnum"),
 						s.TextColor(tok.TextMuted),
 						s.SingleLine(true),
 					)
+				})
+			}
+			if debugOn {
+				meta := w.Component
+				if w.CommitModuleID != "" {
+					meta += " · " + w.CommitModuleID
 				}
-			})
-		})
+				ui.Text(meta).Style(
+					s.FontSize(float32(tok.TextMeta)),
+					s.TextColor(tok.TextMuted),
+					s.SingleLine(true),
+				)
+			}
+		}
 
 		ui.Show(func() bool { return st.ErrMsg.Get() != "" }, func() {
 			ui.Row().Style(
@@ -552,6 +553,8 @@ func RenderDraftWidgetCard(tok tokens.Tokens, st *DraftWidgetCardState, mobile b
 		case st.cellSeeding != nil:
 			st.cellSeeding.Compact = true
 			st.cellSeeding.HideHeaderToggle = true
+			st.cellSeeding.ReplaceCompactBadge = true
+			st.cellSeeding.CompactHeaderExtra = headerExtraFn
 			st.cellSeeding.Expanded = st.Expanded
 			st.cellSeeding.DebugMode = debugOn
 			st.cellSeeding.CompactFooter = footerFn
@@ -559,6 +562,8 @@ func RenderDraftWidgetCard(tok tokens.Tokens, st *DraftWidgetCardState, mobile b
 		case st.ratioPrep != nil:
 			st.ratioPrep.Compact = true
 			st.ratioPrep.HideHeaderToggle = true
+			st.ratioPrep.ReplaceCompactBadge = true
+			st.ratioPrep.CompactHeaderExtra = headerExtraFn
 			st.ratioPrep.Expanded = st.Expanded
 			st.ratioPrep.DebugMode = debugOn
 			st.ratioPrep.CompactFooter = footerFn
@@ -566,6 +571,8 @@ func RenderDraftWidgetCard(tok tokens.Tokens, st *DraftWidgetCardState, mobile b
 		case st.serialDil != nil:
 			st.serialDil.Compact = true
 			st.serialDil.HideHeaderToggle = true
+			st.serialDil.ReplaceCompactBadge = true
+			st.serialDil.CompactHeaderExtra = headerExtraFn
 			st.serialDil.Expanded = st.Expanded
 			st.serialDil.DebugMode = debugOn
 			st.serialDil.CompactFooter = footerFn
@@ -573,6 +580,8 @@ func RenderDraftWidgetCard(tok tokens.Tokens, st *DraftWidgetCardState, mobile b
 		case st.stdCurve != nil:
 			st.stdCurve.Compact = true
 			st.stdCurve.HideHeaderToggle = true
+			st.stdCurve.ReplaceCompactBadge = true
+			st.stdCurve.CompactHeaderExtra = headerExtraFn
 			st.stdCurve.Expanded = st.Expanded
 			st.stdCurve.DebugMode = debugOn
 			st.stdCurve.CompactFooter = footerFn
@@ -580,6 +589,8 @@ func RenderDraftWidgetCard(tok tokens.Tokens, st *DraftWidgetCardState, mobile b
 		case st.doseResp != nil:
 			st.doseResp.Compact = true
 			st.doseResp.HideHeaderToggle = true
+			st.doseResp.ReplaceCompactBadge = true
+			st.doseResp.CompactHeaderExtra = headerExtraFn
 			st.doseResp.Expanded = st.Expanded
 			st.doseResp.DebugMode = debugOn
 			st.doseResp.CompactFooter = footerFn
@@ -587,9 +598,12 @@ func RenderDraftWidgetCard(tok tokens.Tokens, st *DraftWidgetCardState, mobile b
 		case st.heatmap != nil:
 			stripInnerCardChrome(vizui.RenderPlateHeatmap(tok, st.heatmap, mobile))
 			ui.Box().Style(s.Width(s.Fill), s.Height(1), s.Background(tok.HairlineDivider))
-			ui.Row().Style(s.Width(s.Fill), s.Wrap(true), s.Align(s.Center), s.Gap(float32(tok.Spacing8))).Children(footerFn)
+			ui.Row().Style(s.Width(s.Fill), s.Wrap(true), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(float32(tok.Spacing8))).Children(func() {
+				ui.Row().Style(s.Align(s.Center), s.Gap(float32(tok.Spacing8)), s.Wrap(true)).Children(headerExtraFn)
+				footerFn()
+			})
 		default:
-			renderDraftFallbackSummary(tok, w, debugOn)
+			renderDraftFallbackSummary(tok, w, debugOn, headerExtraFn)
 			ui.Box().Style(s.Width(s.Fill), s.Height(1), s.Background(tok.HairlineDivider))
 			ui.Row().Style(s.Width(s.Fill), s.Wrap(true), s.Align(s.Center), s.Gap(float32(tok.Spacing8))).Children(footerFn)
 		}
@@ -598,18 +612,22 @@ func RenderDraftWidgetCard(tok tokens.Tokens, st *DraftWidgetCardState, mobile b
 
 func renderDraftStatusPill(tok tokens.Tokens, w *asternous.DraftWidget) {
 	badgeText := "试算草案"
-	badgeBg := tok.Elevated
-	badgeFg := tok.TextMuted
+	badgeBg := tok.InfoBg
+	badgeFg := tok.InfoText
+	badgeBorder := tok.InfoText.Alpha(0.24)
 	var icon *ui.SVG
 	if w.Committed {
 		badgeText = "已写入文档"
-		badgeBg = tok.SuccessBg
-		badgeFg = tok.SuccessText
+		badgeBg = tok.Success.Alpha(0.11)
+		badgeFg = tok.Success
+		badgeBorder = tok.Success.Alpha(0.24)
 		icon = lucide.Check()
 	} else if w.Status == aci.StatusDraftWaitingInput {
 		badgeText = "待补实测"
-		badgeBg = tok.WarningBg
-		badgeFg = tok.WarningText
+		badgeBg = tok.Elevated
+		badgeFg = tok.InfoText
+		badgeBorder = tok.InfoText.Alpha(0.32)
+		icon = lucide.Clock()
 	}
 	ui.Row().Style(
 		s.Align(s.Center),
@@ -620,7 +638,7 @@ func renderDraftStatusPill(tok tokens.Tokens, w *asternous.DraftWidget) {
 		s.Radius(float32(tok.PillRadius)),
 		s.Background(badgeBg),
 		s.BorderWidth(1),
-		s.BorderColor(tok.BorderSubtle),
+		s.BorderColor(badgeBorder),
 	).Children(func() {
 		if icon != nil {
 			ui.Icon(icon).Style(
@@ -632,7 +650,7 @@ func renderDraftStatusPill(tok tokens.Tokens, w *asternous.DraftWidget) {
 		}
 		ui.Text(badgeText).Style(
 			s.FontSize(float32(tok.TextMeta)),
-			s.FontWeight(s.Semibold),
+			s.FontWeight(s.Medium),
 			s.TextColor(badgeFg),
 			s.SingleLine(true),
 		)
@@ -663,18 +681,18 @@ func renderDraftCardFooter(tok tokens.Tokens, st *DraftWidgetCardState, w *aster
 			if !w.Committed && supportsParamExpand(w.Component) {
 				isExp := st.Expanded.Get()
 				lbl := "调整参数 ▾"
-				bg := tok.ElementBg
-				fg := tok.Text
-				bd := tok.BorderSubtle
+				bg := s.Transparent
+				fg := tok.TextMuted
 				if isExp {
 					lbl = "收起参数 ▴"
-					bg = tok.SelectedRow
-					bd = tok.BorderStrong
+					bg = tok.GhostSelected
+					fg = tok.Text
 				}
 				ui.ButtonBase().
 					Label("调整参数").
 					Style(
 						motion.TactilePress(),
+						ui.Animate(&ui.Transition{Animation: motion.Effective(motion.Micro), Colors: true}),
 						s.Direction(s.Horizontal),
 						s.Align(s.Center),
 						s.Justify(s.Center),
@@ -682,9 +700,10 @@ func renderDraftCardFooter(tok tokens.Tokens, st *DraftWidgetCardState, w *aster
 						s.Padding(0, float32(tok.Spacing12)),
 						s.Radius(float32(tok.ControlRadius)),
 						s.Background(bg),
-						s.BorderWidth(1),
-						s.BorderColor(bd),
-						s.Hover(s.Background(tok.ElementHover)),
+						s.BorderWidth(0),
+						s.Hover(s.Background(tok.GhostHover)),
+						s.Pressed(s.Background(tok.GhostActive)),
+						s.FocusVisible(s.BorderWidth(1), s.BorderColor(tok.InfoText)),
 						s.Cursor(s.CursorPointer),
 						s.NoShrink(true),
 					).
@@ -712,6 +731,7 @@ func renderDraftCardFooter(tok tokens.Tokens, st *DraftWidgetCardState, w *aster
 				Label("复制结果").
 				Style(
 					motion.TactilePress(),
+					ui.Animate(&ui.Transition{Animation: motion.Effective(motion.Micro), Colors: true}),
 					s.Direction(s.Horizontal),
 					s.Align(s.Center),
 					s.Justify(s.Center),
@@ -722,6 +742,7 @@ func renderDraftCardFooter(tok tokens.Tokens, st *DraftWidgetCardState, w *aster
 					s.Background(s.Transparent),
 					s.Hover(s.Background(tok.GhostHover)),
 					s.Pressed(s.Background(tok.GhostActive)),
+					s.FocusVisible(s.BorderWidth(1), s.BorderColor(tok.InfoText)),
 					s.Cursor(s.CursorPointer),
 					s.NoShrink(true),
 				).
@@ -758,7 +779,10 @@ func renderDraftCardFooter(tok tokens.Tokens, st *DraftWidgetCardState, w *aster
 		if canCommit {
 			components.ButtonWith("确认写入文档", components.ButtonOptions{
 				Variant: components.ButtonPrimary,
-			}).Style(s.MinHeight(touchH)).OnClick(func() {
+			}).Style(
+				s.MinHeight(touchH),
+				s.FocusVisible(s.BorderColor(tok.InfoText)),
+			).OnClick(func() {
 				cur := st.Widget.Peek()
 				if cur == nil || st.OnCommit == nil {
 					return
@@ -917,7 +941,7 @@ func FormatDraftSummary(st *DraftWidgetCardState, w *asternous.DraftWidget) stri
 		}
 
 	default:
-		if p := strings.TrimSpace(w.AsterMLPreview); p != "" {
+		if p := stripDraftDebugTags(strings.TrimSpace(w.AsterMLPreview), false); p != "" {
 			lines = append(lines, p)
 		}
 	}
@@ -925,7 +949,7 @@ func FormatDraftSummary(st *DraftWidgetCardState, w *asternous.DraftWidget) stri
 	return strings.Join(lines, "\n")
 }
 
-func renderDraftFallbackSummary(tok tokens.Tokens, w *asternous.DraftWidget, debugOn bool) {
+func renderDraftFallbackSummary(tok tokens.Tokens, w *asternous.DraftWidget, debugOn bool, headerExtra func()) {
 	title := stripDraftDebugTags(strings.TrimSpace(w.Title), debugOn)
 	if title == "" {
 		title = "试算对象"
@@ -934,14 +958,25 @@ func renderDraftFallbackSummary(tok tokens.Tokens, w *asternous.DraftWidget, deb
 		s.Width(s.Fill),
 		s.Gap(float32(tok.Spacing8)),
 	).Children(func() {
-		ui.Text(title).Style(
-			s.FontSize(float32(tok.TextSection)),
-			s.FontWeight(s.Bold),
-			s.TextColor(tok.Text),
-		)
-		preview := strings.TrimSpace(w.AsterMLPreview)
+		ui.Row().Style(
+			s.Width(s.Fill),
+			s.Wrap(true),
+			s.Align(s.Center),
+			s.Justify(s.SpaceBetween),
+			s.Gap(float32(tok.Spacing8)),
+		).Children(func() {
+			ui.Text(title).Style(
+				s.FontSize(float32(tok.TextSection)),
+				s.FontWeight(s.Semibold),
+				s.TextColor(tok.Text),
+			)
+			if headerExtra != nil {
+				ui.Row().Style(s.Align(s.Center), s.Gap(float32(tok.Spacing8)), s.NoShrink(true)).Children(headerExtra)
+			}
+		})
+		preview := stripDraftDebugTags(strings.TrimSpace(w.AsterMLPreview), debugOn)
 		if preview == "" {
-			preview = strings.TrimSpace(string(w.ResultJSON))
+			preview = stripDraftDebugTags(strings.TrimSpace(string(w.ResultJSON)), debugOn)
 			if len(preview) > 220 {
 				preview = preview[:220] + "…"
 			}

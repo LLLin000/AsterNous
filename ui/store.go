@@ -90,17 +90,43 @@ type TraceSnapshot struct {
 	CacheHitRate float64
 }
 
+// SettingsDraft holds persistent form draft signals so section navigation,
+// connection tests (ConnStatus refresh), or mobile top-right Save never lose
+// unsaved user edits.
+type SettingsDraft struct {
+	Dialect          *ui.Signal[string]
+	BaseURL          *ui.Signal[string]
+	ModelID          *ui.Signal[string]
+	FailoverModel    *ui.Signal[string]
+	APIKeySet        *ui.Signal[bool]
+	APIKeyDraft      *ui.Signal[string]
+	TranscriptMode   *ui.Signal[string]
+	CollapseTiming   *ui.Signal[string]
+	UsageMode        *ui.Signal[string]
+	MaxToolSteps     *ui.Signal[float64]
+	CompactAfterMsgs *ui.Signal[float64]
+	SearchProvider   *ui.Signal[string]
+	EnablePubMed     *ui.Signal[bool]
+	EnableLazyMCP    *ui.Signal[bool]
+	ExaKeySet        *ui.Signal[bool]
+	ExaKeyDraft      *ui.Signal[string]
+	ModeLabShield    *ui.Signal[bool]
+	AlwaysAskEdit    *ui.Signal[bool]
+	MaskSecrets      *ui.Signal[bool]
+}
+
 // ChatStore is the headless Signal-backed ViewModel connecting
 // control.EventBus and asternous.Session to asterui/agent views.
 type ChatStore struct {
-	mu         sync.Mutex
-	turns      map[string]*agent.TurnModel
-	turnOrd    []string
-	sceneCards map[string]*vizui.SceneCardState
-	draftCards map[string]*DraftWidgetCardState
-	nextSeq    int
-	apiKey     string
-	exaKey     string
+	mu            sync.Mutex
+	turns         map[string]*agent.TurnModel
+	turnOrd       []string
+	sceneCards    map[string]*vizui.SceneCardState
+	draftCards    map[string]*DraftWidgetCardState
+	settingsDraft *SettingsDraft
+	nextSeq       int
+	apiKey        string
+	exaKey        string
 
 	Turns            *ui.Signal[[]*agent.TurnModel]
 	Input            *ui.Signal[string]
@@ -171,16 +197,114 @@ func NewChatStore() *ChatStore {
 	}
 }
 
+// EnsureSettingsDraft returns the persistent draft signals for RenderSettings,
+// lazily initializing them from the current committed SettingsState.
+func (s *ChatStore) EnsureSettingsDraft() *SettingsDraft {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.settingsDraft != nil {
+		return s.settingsDraft
+	}
+	st := s.Settings.Peek()
+	s.settingsDraft = &SettingsDraft{
+		Dialect:          ui.NewSignal(string(st.Dialect)),
+		BaseURL:          ui.NewSignal(st.BaseURL),
+		ModelID:          ui.NewSignal(st.ModelID),
+		FailoverModel:    ui.NewSignal(st.FailoverModel),
+		APIKeySet:        ui.NewSignal(st.APIKeySet),
+		APIKeyDraft:      ui.NewSignal(""),
+		TranscriptMode:   ui.NewSignal(string(st.TranscriptMode)),
+		CollapseTiming:   ui.NewSignal(string(st.CollapseTiming)),
+		UsageMode:        ui.NewSignal(string(st.UsageMode)),
+		MaxToolSteps:     ui.NewSignal(float64(st.MaxToolSteps)),
+		CompactAfterMsgs: ui.NewSignal(float64(st.CompactAfterMsgs)),
+		SearchProvider:   ui.NewSignal(st.SearchProvider),
+		EnablePubMed:     ui.NewSignal(st.EnablePubMed),
+		EnableLazyMCP:    ui.NewSignal(st.EnableLazyMCP),
+		ExaKeySet:        ui.NewSignal(st.ExaKeySet),
+		ExaKeyDraft:      ui.NewSignal(""),
+		ModeLabShield:    ui.NewSignal(st.ModeLabShield),
+		AlwaysAskEdit:    ui.NewSignal(st.AlwaysAskEdit),
+		MaskSecrets:      ui.NewSignal(st.MaskSecrets),
+	}
+	return s.settingsDraft
+}
+
+// ResetSettingsDraft discards unsaved draft edits and reloads from Settings.
+func (s *ChatStore) ResetSettingsDraft() {
+	d := s.EnsureSettingsDraft()
+	st := s.Settings.Peek()
+	d.Dialect.Set(string(st.Dialect))
+	d.BaseURL.Set(st.BaseURL)
+	d.ModelID.Set(st.ModelID)
+	d.FailoverModel.Set(st.FailoverModel)
+	d.APIKeySet.Set(st.APIKeySet)
+	d.APIKeyDraft.Set("")
+	d.TranscriptMode.Set(string(st.TranscriptMode))
+	d.CollapseTiming.Set(string(st.CollapseTiming))
+	d.UsageMode.Set(string(st.UsageMode))
+	d.MaxToolSteps.Set(float64(st.MaxToolSteps))
+	d.CompactAfterMsgs.Set(float64(st.CompactAfterMsgs))
+	d.SearchProvider.Set(st.SearchProvider)
+	d.EnablePubMed.Set(st.EnablePubMed)
+	d.EnableLazyMCP.Set(st.EnableLazyMCP)
+	d.ExaKeySet.Set(st.ExaKeySet)
+	d.ExaKeyDraft.Set("")
+	d.ModeLabShield.Set(st.ModeLabShield)
+	d.AlwaysAskEdit.Set(st.AlwaysAskEdit)
+	d.MaskSecrets.Set(st.MaskSecrets)
+}
+
+// CommitSettingsDraft flushes all persistent settings draft signals into Settings
+// and returns the committed SettingsState.
+func (s *ChatStore) CommitSettingsDraft() SettingsState {
+	d := s.EnsureSettingsDraft()
+	if rawKey := strings.TrimSpace(d.APIKeyDraft.Peek()); rawKey != "" {
+		s.SetAPIKey(rawKey)
+		d.APIKeyDraft.Set("")
+	}
+	if rawExa := strings.TrimSpace(d.ExaKeyDraft.Peek()); rawExa != "" {
+		s.SetExaKey(rawExa)
+		d.ExaKeyDraft.Set("")
+	}
+	next := s.Settings.Peek()
+	next.Dialect = asternous.ModelDialect(d.Dialect.Peek())
+	next.BaseURL = d.BaseURL.Peek()
+	next.ModelID = d.ModelID.Peek()
+	next.FailoverModel = d.FailoverModel.Peek()
+	next.TranscriptMode = agent.TranscriptViewMode(d.TranscriptMode.Peek())
+	next.CollapseTiming = agent.CollapseTiming(d.CollapseTiming.Peek())
+	next.UsageMode = agent.PerformanceUsageMode(d.UsageMode.Peek())
+	next.MaxToolSteps = int(d.MaxToolSteps.Peek())
+	next.CompactAfterMsgs = int(d.CompactAfterMsgs.Peek())
+	next.SearchProvider = d.SearchProvider.Peek()
+	next.EnablePubMed = d.EnablePubMed.Peek()
+	next.EnableLazyMCP = d.EnableLazyMCP.Peek()
+	next.ModeLabShield = d.ModeLabShield.Peek()
+	next.AlwaysAskEdit = d.AlwaysAskEdit.Peek()
+	next.MaskSecrets = d.MaskSecrets.Peek()
+	s.Settings.Set(next)
+	s.SelectedModel.Set(next.ModelID)
+	u := s.Usage.Peek()
+	u.MaxToolSteps = next.MaxToolSteps
+	s.Usage.Set(u)
+	return next
+}
+
 // SetAPIKey stores the model credential write-only without echoing raw text in Settings.
 func (s *ChatStore) SetAPIKey(raw string) {
 	trimmed := strings.TrimSpace(raw)
 	s.mu.Lock()
 	s.apiKey = trimmed
+	draft := s.settingsDraft
 	s.mu.Unlock()
 	st := s.Settings.Peek()
 	st.APIKeySet = trimmed != ""
 	st.APIKeyMasked = agent.MaskSecret(trimmed)
 	s.Settings.Set(st)
+	if draft != nil {
+		draft.APIKeySet.Set(st.APIKeySet)
+	}
 }
 
 // APIKey returns the stored model credential for in-process model wiring.
@@ -203,11 +327,15 @@ func (s *ChatStore) ExaKey() string {
 func (s *ChatStore) ClearAPIKey() {
 	s.mu.Lock()
 	s.apiKey = ""
+	draft := s.settingsDraft
 	s.mu.Unlock()
 	st := s.Settings.Peek()
 	st.APIKeySet = false
 	st.APIKeyMasked = ""
 	s.Settings.Set(st)
+	if draft != nil {
+		draft.APIKeySet.Set(false)
+	}
 }
 
 // SetExaKey stores the Exa search credential write-only.
@@ -215,11 +343,15 @@ func (s *ChatStore) SetExaKey(raw string) {
 	trimmed := strings.TrimSpace(raw)
 	s.mu.Lock()
 	s.exaKey = trimmed
+	draft := s.settingsDraft
 	s.mu.Unlock()
 	st := s.Settings.Peek()
 	st.ExaKeySet = trimmed != ""
 	st.ExaKeyMasked = agent.MaskSecret(trimmed)
 	s.Settings.Set(st)
+	if draft != nil {
+		draft.ExaKeySet.Set(st.ExaKeySet)
+	}
 }
 
 // BeginUserTurn appends a user bubble and an empty streaming assistant turn,
@@ -512,6 +644,14 @@ func (s *ChatStore) SelectModel(modelID string) {
 	s.SelectedModel.Set(modelID)
 	st := ApplyModelPreset(s.Settings.Peek(), modelID)
 	s.Settings.Set(st)
+	s.mu.Lock()
+	draft := s.settingsDraft
+	s.mu.Unlock()
+	if draft != nil {
+		draft.Dialect.Set(string(st.Dialect))
+		draft.BaseURL.Set(st.BaseURL)
+		draft.ModelID.Set(st.ModelID)
+	}
 }
 
 // NewSession adds a new session entry and switches ActiveSessionID to it.

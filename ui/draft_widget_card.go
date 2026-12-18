@@ -498,7 +498,7 @@ func RenderDraftWidgetCard(tok tokens.Tokens, st *DraftWidgetCardState, mobile b
 					s.Background(tok.Elevated),
 					s.BorderWidth(0),
 				).Children(func() {
-					ui.Text(fmt.Sprintf("Rev %d", w.Revision)).Style(
+					ui.Text(fmt.Sprintf("第 %d 版", w.Revision)).Style(
 						s.FontSize(float32(tok.TextMeta)),
 						s.FontWeight(s.Medium),
 						s.FontFeatures("tnum"),
@@ -526,8 +526,7 @@ func RenderDraftWidgetCard(tok tokens.Tokens, st *DraftWidgetCardState, mobile b
 				s.Padding(float32(tok.Spacing8), float32(tok.Spacing12)),
 				s.Radius(tok.InnerPanelRadius(tok.Spacing4)),
 				s.Background(tok.DangerBg),
-				s.BorderWidth(1),
-				s.BorderColor(tok.Danger),
+				s.BorderWidth(0),
 			).Children(func() {
 				ui.Text(st.ErrMsg.Get()).Style(
 					s.FontSize(float32(tok.TextMeta)),
@@ -614,19 +613,16 @@ func renderDraftStatusPill(tok tokens.Tokens, w *asternous.DraftWidget) {
 	badgeText := "试算草案"
 	badgeBg := tok.InfoBg
 	badgeFg := tok.InfoText
-	badgeBorder := tok.InfoText.Alpha(0.24)
 	var icon *ui.SVG
 	if w.Committed {
 		badgeText = "已写入文档"
 		badgeBg = tok.Success.Alpha(0.11)
 		badgeFg = tok.Success
-		badgeBorder = tok.Success.Alpha(0.24)
 		icon = lucide.Check()
 	} else if w.Status == aci.StatusDraftWaitingInput {
 		badgeText = "待补实测"
 		badgeBg = tok.Elevated
 		badgeFg = tok.InfoText
-		badgeBorder = tok.InfoText.Alpha(0.32)
 		icon = lucide.Clock()
 	}
 	ui.Row().Style(
@@ -637,8 +633,7 @@ func renderDraftStatusPill(tok tokens.Tokens, w *asternous.DraftWidget) {
 		s.MinHeight(float32(tok.Spacing24)),
 		s.Radius(float32(tok.PillRadius)),
 		s.Background(badgeBg),
-		s.BorderWidth(1),
-		s.BorderColor(badgeBorder),
+		s.BorderWidth(0),
 	).Children(func() {
 		if icon != nil {
 			ui.Icon(icon).Style(
@@ -666,18 +661,16 @@ func renderDraftCardFooter(tok tokens.Tokens, st *DraftWidgetCardState, w *aster
 		touchH = float32(tok.Spacing48) - float32(tok.Spacing4) // 44dp mobile hit target
 	}
 
-	ui.Row().Style(
-		s.Width(s.Fill),
-		s.Wrap(true),
-		s.Align(s.Center),
-		s.Justify(s.SpaceBetween),
-		s.Gap(float32(tok.Spacing8)),
-	).Children(func() {
-		ui.Row().Style(
+	renderSecondaryActions := func(fillRow bool) {
+		row := ui.Row().Style(
 			s.Align(s.Center),
 			s.Gap(float32(tok.Spacing8)),
 			s.Wrap(true),
-		).Children(func() {
+		)
+		if fillRow {
+			row.Style(s.Width(s.Fill), s.Justify(s.SpaceBetween))
+		}
+		row.Children(func() {
 			if !w.Committed && supportsParamExpand(w.Component) {
 				isExp := st.Expanded.Get()
 				lbl := "调整参数 ▾"
@@ -775,14 +768,21 @@ func renderDraftCardFooter(tok tokens.Tokens, st *DraftWidgetCardState, w *aster
 					st.Copied.Set(true)
 				})
 		})
+	}
 
+	renderCommitAction := func(fullWidth bool) {
 		if canCommit {
-			components.ButtonWith("确认写入文档", components.ButtonOptions{
+			btn := components.ButtonWith("确认写入文档", components.ButtonOptions{
 				Variant: components.ButtonPrimary,
 			}).Style(
+				motion.TactilePress(),
 				s.MinHeight(touchH),
 				s.FocusVisible(s.BorderColor(tok.InfoText)),
-			).OnClick(func() {
+			)
+			if fullWidth {
+				btn.Style(s.Width(s.Fill))
+			}
+			btn.OnClick(func() {
 				cur := st.Widget.Peek()
 				if cur == nil || st.OnCommit == nil {
 					return
@@ -833,6 +833,28 @@ func renderDraftCardFooter(tok tokens.Tokens, st *DraftWidgetCardState, w *aster
 				)
 			})
 		}
+	}
+
+	if mobile {
+		ui.Column().Style(
+			s.Width(s.Fill),
+			s.Gap(float32(tok.Spacing8)),
+		).Children(func() {
+			renderSecondaryActions(true)
+			renderCommitAction(true)
+		})
+		return
+	}
+
+	ui.Row().Style(
+		s.Width(s.Fill),
+		s.Wrap(true),
+		s.Align(s.Center),
+		s.Justify(s.SpaceBetween),
+		s.Gap(float32(tok.Spacing8)),
+	).Children(func() {
+		renderSecondaryActions(false)
+		renderCommitAction(false)
 	})
 }
 

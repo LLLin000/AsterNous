@@ -120,7 +120,15 @@ func renderComposer(tok tokens.Tokens, store *ChatStore, cb ChatCallbacks, mobil
 				s.Grow(1),
 				s.MinWidth(0),
 			).Children(func() {
-				if !mobile {
+				hideUsage := mobile
+				if !hideUsage {
+					if c := ui.Current(); c != nil {
+						if sz := c.Size().Peek(); sz.Width > 0 && sz.Width < 420 {
+							hideUsage = true
+						}
+					}
+				}
+				if !hideUsage {
 					renderComposerUsage(tok, store.Usage, store.Settings.Get().UsageMode)
 				}
 				ui.Show(store.Streaming, func() {
@@ -243,6 +251,12 @@ func renderComposerUsage(tok tokens.Tokens, usage *ui.Signal[agent.UsageSnapshot
 					return fmt.Sprintf("%s · ~$%.4f", base, u.EstimatedCostUSD)
 				}
 				return base
+			}
+			if total >= 1000 {
+				if u.CachedTokens > 0 {
+					return fmt.Sprintf("%.1fk · 缓存 %.0f%%", float64(total)/1000.0, u.CacheHitRatio()*100)
+				}
+				return fmt.Sprintf("%.1fk tok", float64(total)/1000.0)
 			}
 			if u.CachedTokens > 0 {
 				return fmt.Sprintf("%d tok · 缓存 %.0f%%", total, u.CacheHitRatio()*100)

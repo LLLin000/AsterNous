@@ -299,8 +299,8 @@ func TestDraftWidgetCardRenderPatchAndCommit(t *testing.T) {
 		t.Fatalf("expected in-place update without duplicate cards (want 6, got %d)", cardCountAfter)
 	}
 	tt.Frame()
-	if !tt.HasText("Rev 2") {
-		t.Fatalf("expected Rev 2 pill after revision bump, texts=%v", tt.Texts())
+	if !tt.HasText("第 2 版") {
+		t.Fatalf("expected 第 2 版 pill after revision bump, texts=%v", tt.Texts())
 	}
 
 	// Verify compact accordion toggle expands authoritative inputs on demand.

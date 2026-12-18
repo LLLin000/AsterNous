@@ -166,7 +166,7 @@ func renderWelcomeHeroZH(tok tokens.Tokens, starters []agent.StarterPrompt, stat
 				s.FontWeight(s.Semibold),
 				s.TextColor(tok.Text),
 			)
-			ui.Text("实验设计、量纲安全配液与循证文献检索").Style(
+			ui.Text("实验设计、精准配液与文献检索助手").Style(
 				s.FontSize(float32(tok.TextBody)),
 				s.TextColor(tok.TextMuted),
 			)
@@ -293,8 +293,7 @@ func renderAssistantTurnZH(tok tokens.Tokens, turn *agent.TurnModel, opts agent.
 				ui.Box().Style(
 					s.Width(s.Fill),
 					s.Background(tok.DangerBg),
-					s.BorderWidth(1),
-					s.BorderColor(tok.Danger),
+					s.BorderWidth(0),
 					s.Radius(float32(tok.ControlRadius)),
 					s.Padding(float32(tok.Spacing8), float32(tok.Spacing12)),
 				).Children(func() {
@@ -323,7 +322,6 @@ func renderAssistantTurnZH(tok tokens.Tokens, turn *agent.TurnModel, opts agent.
 				}
 			})
 		})
-		components.HairlineDivider()
 	})
 }
 
@@ -388,9 +386,9 @@ func humanToolLabelZH(toolName string, debugOn bool) string {
 	case "inspect_object":
 		zh = "检视实验对象"
 	case "observe_workspace":
-		zh = "感知工作区状态"
+		zh = "阅读当前工作区"
 	case "discover_capabilities":
-		zh = "按需检索科学能力"
+		zh = "查找实验工具"
 	case "lab.check":
 		zh = "实验完整性核查"
 	default:
@@ -514,7 +512,6 @@ func renderToolDisclosureZH(
 				})
 			})
 		})
-		components.HairlineDivider()
 	})
 }
 
@@ -654,12 +651,11 @@ func renderApprovalCardZH(tok tokens.Tokens, spec agent.ApprovalSpec, mobile boo
 				s.Gap(float32(tok.Spacing8)),
 				s.Padding(float32(tok.Spacing8), float32(tok.Spacing12)),
 				s.Background(tok.InfoBg),
-				s.BorderWidth(1),
-				s.BorderColor(tok.InfoText.Alpha(0.32)),
+				s.BorderWidth(0),
 				s.Radius(tok.InnerPanelRadius(tok.Spacing4)),
 			).Children(func() {
 				components.IconBoxSized(lucide.ShieldAlert(), tok.IconSm, tok.InfoText)
-				ui.Text("实验执行锁已开启：Run 进行中禁止直接写入方案文档").Style(
+				ui.Text("实验执行中，方案已锁定只读").Style(
 					s.FontSize(float32(tok.TextMeta)),
 					s.TextColor(tok.InfoText),
 				)
@@ -752,31 +748,44 @@ func renderSessionStrip(tok tokens.Tokens, store *ChatStore, cb ChatCallbacks) {
 			for _, sm := range sessions {
 				sess := sm
 				active := sess.ID == activeID
-				bg := s.Transparent
 				fg := tok.TextMuted
-				bd := s.Transparent
+				fw := s.Medium
 				if active {
-					bg = tok.InfoBg
 					fg = tok.InfoText
-					bd = tok.InfoText.Alpha(0.28)
+					fw = s.Semibold
 				}
 				btn := ui.ButtonBase().
+					Key("asternous-session:"+sess.ID).
 					Label("会话 " + sess.Title).
 					Style(
 						motion.TactilePress(),
 						ui.Animate(&ui.Transition{Animation: motion.Effective(motion.Micro), Colors: true}),
+						s.Position(s.Relative),
 						s.Padding(float32(tok.Spacing4), float32(tok.Spacing8)),
-						s.Radius(float32(tok.ControlRadius)),
-						s.Background(bg),
-						s.BorderWidth(1),
-						s.BorderColor(bd),
+						s.Radius(float32(tok.PillRadius)),
+						s.Background(s.Transparent),
+						s.BorderWidth(0),
 						s.Hover(s.Background(tok.GhostHover)),
 						s.Cursor(s.CursorPointer),
 					).
 					Children(func() {
+						ui.Box().IgnoreInput(true).Style(
+							s.Position(s.Absolute),
+							s.Top(0), s.Right(0), s.Bottom(0), s.Left(0),
+						).Children(func() {
+							ui.Show(func() bool { return active }, func() {
+								ui.Box().IgnoreInput(true).Style(
+									s.Position(s.Absolute),
+									s.Top(0), s.Right(0), s.Bottom(0), s.Left(0),
+									s.Radius(float32(tok.PillRadius)),
+									s.Background(tok.InfoBg),
+									motion.SharedPillTransition("asternous-session-pill"),
+								)
+							})
+						})
 						ui.Text(sess.Title).Style(
 							s.FontSize(float32(tok.TextMeta)),
-							s.FontWeight(s.Medium),
+							s.FontWeight(fw),
 							s.TextColor(fg),
 							s.SingleLine(true),
 						)
@@ -876,7 +885,7 @@ func renderDesignLedgerStrip(tok tokens.Tokens, store *ChatStore) {
 				s.Align(s.Center),
 				s.Gap(float32(tok.Spacing8)),
 			).Children(func() {
-				ui.Text("实验状态台账").Style(
+				ui.Text("本次设计摘要").Style(
 					s.FontSize(float32(tok.TextMeta)),
 					s.FontWeight(s.Semibold),
 					s.TextColor(tok.Text),

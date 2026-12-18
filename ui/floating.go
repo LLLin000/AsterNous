@@ -54,17 +54,17 @@ func RenderFloatingAssistant(store *ChatStore, opts FloatingOptions) ui.Element 
 	return ui.Column().Style(
 		s.Position(s.Absolute),
 		s.Right(rightOffset),
-		s.Bottom(44),
+		s.Bottom(36),
 		s.Align(s.End),
 		s.Gap(float32(tok.Spacing12)),
 		s.ZIndex(90),
 	).Children(func() {
 		ui.Show(open, func() {
-			renderFloatingPanel(tok, store, open, inSettings, opts)
+			renderFloatingPanel(tok, store, open, inSettings, opts, rightOffset)
 		})
 
 		agent.FloatingOrbButton(tok, agent.OrbOptions{
-			Size:   60,
+			Size:   44,
 			State:  orbState,
 			Static: opts.StaticOrb,
 		}, func() {
@@ -79,12 +79,21 @@ func renderFloatingPanel(
 	open *ui.Signal[bool],
 	inSettings *ui.Signal[bool],
 	opts FloatingOptions,
+	rightOffset float32,
 ) {
+	panelW := float32(420)
+	panelH := float32(600)
+	if c := ui.Current(); c != nil {
+		if sz := c.Size().Peek(); sz.Width > 0 && sz.Height > 0 {
+			panelH = min(float32(600), max(float32(340), sz.Height-132))
+			panelW = min(float32(420), max(float32(300), sz.Width-rightOffset-24))
+		}
+	}
 	ui.Column().Style(
 		motion.DialogSurfaceTransition(),
 		craft.ElevationStyle(tok, craft.LevelFloating),
-		s.Width(436),
-		s.Height(620),
+		s.Width(panelW),
+		s.Height(panelH),
 		s.Background(tok.Canvas),
 		s.Overflow(s.Clip),
 	).Children(func() {

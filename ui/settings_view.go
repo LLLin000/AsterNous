@@ -7,6 +7,7 @@ import (
 	"github.com/LLLin000/AsterUI/components"
 	"github.com/LLLin000/AsterUI/craft"
 	"github.com/LLLin000/AsterUI/icons/lucide"
+	"github.com/LLLin000/AsterUI/motion"
 	"github.com/LLLin000/AsterUI/tokens"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
@@ -22,11 +23,11 @@ type sectionMeta struct {
 
 func settingsSections() []sectionMeta {
 	return []sectionMeta{
-		{ID: SectionModels, Title: "模型与凭据", Icon: lucide.Cpu()},
-		{ID: SectionAgentLoop, Title: "推理循环与显示", Icon: lucide.SlidersHorizontal()},
+		{ID: SectionModels, Title: "模型与密钥", Icon: lucide.Cpu()},
+		{ID: SectionAgentLoop, Title: "思考与显示", Icon: lucide.SlidersHorizontal()},
 		{ID: SectionKnowledge, Title: "文献与知识检索", Icon: lucide.BookOpen()},
 		{ID: SectionSafety, Title: "安全与实验锁", Icon: lucide.Shield()},
-		{ID: SectionTrace, Title: "会话遥测", Icon: lucide.Activity()},
+		{ID: SectionTrace, Title: "用量与统计", Icon: lucide.Activity()},
 	}
 }
 
@@ -61,13 +62,15 @@ func renderDesktopSettings(tok tokens.Tokens, store *ChatStore, onSave func(Sett
 				fg := tok.TextMuted
 				iconCol := tok.TextMuted
 				if active {
-					bg = tok.SelectedRow
-					fg = tok.Text
-					iconCol = tok.Accent
+					bg = tok.InfoBg
+					fg = tok.InfoText
+					iconCol = tok.InfoText
 				}
 				ui.ButtonBase().
 					Label(sc.Title).
 					Style(
+						motion.TactilePress(),
+						ui.Animate(&ui.Transition{Animation: motion.Effective(motion.Micro), Colors: true}),
 						s.Width(s.Fill),
 						s.Direction(s.Horizontal),
 						s.Align(s.Center),
@@ -102,11 +105,16 @@ func renderDesktopSettings(tok tokens.Tokens, store *ChatStore, onSave func(Sett
 		).Children(func() {
 			ui.Column().Style(
 				s.Width(s.Fill),
-				s.MaxWidth(640),
+				s.Align(s.Center),
 				s.Padding(float32(tok.Spacing24)),
-				s.Gap(float32(tok.Spacing16)),
 			).Children(func() {
-				renderSectionBody(tok, store, store.SettingsPage.Get(), onSave)
+				ui.Column().Style(
+					s.Width(s.Fill),
+					s.MaxWidth(680),
+					s.Gap(float32(tok.Spacing16)),
+				).Children(func() {
+					renderSectionBody(tok, store, store.SettingsPage.Get(), false, onSave)
+				})
 			})
 		})
 	})
@@ -135,11 +143,15 @@ func renderMobileSettings(tok tokens.Tokens, store *ChatStore, onSave func(Setti
 				craft.MobileNavBar(tok, craft.MobileNavBarOptions{
 					Title:       title,
 					CancelLabel: "返回",
-					OnCancel:    func() { store.MobileInDetail.Set(false) },
-					SaveLabel:   "保存",
+					OnCancel: func() {
+						store.ResetSettingsDraft()
+						store.MobileInDetail.Set(false)
+					},
+					SaveLabel: "保存",
 					OnSave: func() {
+						saved := store.CommitSettingsDraft()
 						if onSave != nil {
-							onSave(store.Settings.Peek())
+							onSave(saved)
 						}
 						store.MobileInDetail.Set(false)
 					},
@@ -150,7 +162,7 @@ func renderMobileSettings(tok tokens.Tokens, store *ChatStore, onSave func(Setti
 						s.Padding(float32(tok.Spacing16)),
 						s.Gap(float32(tok.Spacing16)),
 					).Children(func() {
-						renderSectionBody(tok, store, sec, onSave)
+						renderSectionBody(tok, store, sec, true, onSave)
 					})
 				})
 			})
@@ -182,70 +194,117 @@ func renderMobileSettings(tok tokens.Tokens, store *ChatStore, onSave func(Setti
 	})
 }
 
-func renderSectionBody(tok tokens.Tokens, store *ChatStore, sec SettingsSection, onSave func(SettingsState)) {
-	st := store.Settings.Get()
+func renderSectionBody(tok tokens.Tokens, store *ChatStore, sec SettingsSection, compact bool, onSave func(SettingsState)) {
+	d := store.EnsureSettingsDraft()
+	commit := func() {
+		saved := store.CommitSettingsDraft()
+		if onSave != nil {
+			onSave(saved)
+		}
+	}
+
 	switch sec {
 	case SectionModels:
-		baseURL := ui.NewSignal(st.BaseURL)
-		modelID := ui.NewSignal(st.ModelID)
-		failover := ui.NewSignal(st.FailoverModel)
-		dialect := ui.NewSignal(string(st.Dialect))
-		apiConfigured := ui.NewSignal(st.APIKeySet)
-		apiDraft := ui.NewSignal("")
-
-		settingsGroupCard(tok, "模型与只写凭据", func() {
+		settingsGroupCard(tok, "模型与密钥", func() {
 			labeledField(tok, "服务商预设", func() {
-				ui.Row().Style(s.Wrap(true), s.Gap(float32(tok.Spacing4))).Children(func() {
+				ui.Row().Style(
+					s.Wrap(true),
+					s.Align(s.Center),
+					s.Gap(float32(tok.Spacing4)),
+					s.Padding(float32(tok.Spacing4)),
+					s.Radius(float32(tok.ControlRadius)),
+					s.Background(tok.RecessedWell),
+					s.BorderWidth(0),
+				).Children(func() {
 					for _, pr := range ProviderPresets() {
 						preset := pr
-						active := asternous.ModelDialect(dialect.Get()) == preset.Dialect && baseURL.Get() == preset.BaseURL
-						variant := components.ButtonOutline
+						active := asternous.ModelDialect(d.Dialect.Get()) == preset.Dialect && d.BaseURL.Get() == preset.BaseURL
+						fg := tok.TextMuted
+						fw := s.Medium
 						if active {
-							variant = components.ButtonPrimary
+							fg = tok.InfoText
+							fw = s.Semibold
 						}
-						components.ButtonWith(preset.Name, components.ButtonOptions{
-							Variant: variant,
-						}).OnClick(func() {
-							dialect.Set(string(preset.Dialect))
-							baseURL.Set(preset.BaseURL)
-							modelID.Set(preset.ModelID)
-						})
+						btnAttrs := []s.Attr{
+							motion.TactilePress(),
+							s.Padding(float32(tok.Spacing4), float32(tok.Spacing8)),
+							s.Radius(tok.InnerControlRadius(tok.Spacing4)),
+							s.BorderWidth(0),
+							s.Align(s.Center),
+							s.Justify(s.Center),
+							s.Cursor(s.CursorPointer),
+						}
+						if !active {
+							btnAttrs = append(btnAttrs, s.Hover(s.Background(tok.GhostHover)))
+						}
+						ui.ButtonBase().
+							Key("asternous-provider:"+preset.Name).
+							Label(preset.Name).
+							Style(btnAttrs...).
+							Children(func() {
+								ui.Box().IgnoreInput(true).Style(
+									s.Position(s.Absolute),
+									s.Top(0), s.Right(0), s.Bottom(0), s.Left(0),
+								).Children(func() {
+									ui.Show(func() bool { return active }, func() {
+										ui.Box().IgnoreInput(true).Style(
+											s.Position(s.Absolute),
+											s.Top(0), s.Right(0), s.Bottom(0), s.Left(0),
+											s.Radius(tok.InnerControlRadius(tok.Spacing4)),
+											s.Background(tok.Surface),
+											s.Shadow(s.BoxShadow{Y: 1, Blur: 3, Color: tok.ShadowAmbient}),
+											motion.SharedPillTransition("asternous-provider-pill"),
+										)
+									})
+								})
+								ui.Text(preset.Name).Style(
+									s.FontSize(float32(tok.TextMeta)),
+									s.FontWeight(fw),
+									s.TextColor(fg),
+									s.SingleLine(true),
+								)
+							}).
+							OnClick(func() {
+								d.Dialect.Set(string(preset.Dialect))
+								d.BaseURL.Set(preset.BaseURL)
+								d.ModelID.Set(preset.ModelID)
+							})
 					}
 				})
 			})
 			components.HairlineDivider()
 			labeledField(tok, "接口协议", func() {
-				components.SelectString(dialect, []string{
-					string(asternous.DialectOpenAI),
-					string(asternous.DialectAnthropic),
-					string(asternous.DialectGemini),
+				components.Select(d.Dialect, []components.SelectOption[string]{
+					{Value: string(asternous.DialectOpenAI), Label: "OpenAI 兼容"},
+					{Value: string(asternous.DialectAnthropic), Label: "Anthropic"},
+					{Value: string(asternous.DialectGemini), Label: "Gemini"},
 				}, "接口协议")
 			})
 			components.HairlineDivider()
 			labeledField(tok, "接口地址", func() {
-				components.TextBox(baseURL, components.TextBoxOptions{Placeholder: "https://api.openai.com/v1"}).Style(s.Grow(1))
+				components.TextBox(d.BaseURL, components.TextBoxOptions{Placeholder: "https://api.openai.com/v1"}).Style(s.Grow(1))
 			})
 			components.HairlineDivider()
 			labeledField(tok, "模型标识", func() {
-				components.TextBox(modelID, components.TextBoxOptions{Placeholder: "gpt-4o / deepseek-chat"}).Style(s.Grow(1))
+				components.TextBox(d.ModelID, components.TextBoxOptions{Placeholder: "gpt-4o / deepseek-chat"}).Style(s.Grow(1))
 			})
 			components.HairlineDivider()
-			labeledField(tok, "备用故障转移模型", func() {
-				components.TextBox(failover, components.TextBoxOptions{Placeholder: "可选备用模型"}).Style(s.Grow(1))
+			labeledField(tok, "备用模型", func() {
+				components.TextBox(d.FailoverModel, components.TextBoxOptions{Placeholder: "可选备用模型"}).Style(s.Grow(1))
 			})
 			components.HairlineDivider()
-			prof := asternous.DefaultModelProfile(asternous.ModelDialect(dialect.Get()), modelID.Get())
-			labeledField(tok, "模型调度档案", func() {
+			prof := asternous.DefaultModelProfile(asternous.ModelDialect(d.Dialect.Get()), d.ModelID.Get())
+			labeledField(tok, "上下文规格", func() {
 				ui.Row().Style(s.Wrap(true), s.Align(s.Center), s.Gap(float32(tok.Spacing4))).Children(func() {
 					components.Badge(fmt.Sprintf("%dk 上下文", prof.ContextWindow/1000), components.BadgeNeutral)
 					components.Badge(fmt.Sprintf("压缩阈值 %.0f%%", prof.CompactThresholdRatio*100), components.BadgeNeutral)
-					if isLocalModelEndpoint(baseURL.Get()) {
+					if isLocalModelEndpoint(d.BaseURL.Get()) {
 						components.Badge("本地免密可用", components.BadgeSuccess)
 					}
 				})
 			})
 			components.HairlineDivider()
-			renderWriteOnlySecretFieldZH(tok, "模型 API 密钥（本地服务可留空）", apiConfigured, apiDraft, store.SetAPIKey, store.ClearAPIKey)
+			renderWriteOnlySecretFieldZH(tok, "模型 API 密钥（本地服务可留空）", d.APIKeySet, d.APIKeyDraft, store.SetAPIKey, store.ClearAPIKey)
 		})
 
 		ui.Row().Style(
@@ -257,17 +316,17 @@ func renderSectionBody(tok tokens.Tokens, store *ChatStore, sec SettingsSection,
 			ui.Row().Style(s.Align(s.Center), s.Gap(float32(tok.Spacing8))).Children(func() {
 				components.ButtonWith("测试连接", components.ButtonOptions{
 					Variant: components.ButtonOutline,
-				}).OnClick(func() {
+				}).Style(motion.TactilePress()).OnClick(func() {
 					next := store.Settings.Peek()
-					next.Dialect = asternous.ModelDialect(dialect.Peek())
-					next.BaseURL = baseURL.Peek()
-					next.ModelID = modelID.Peek()
+					next.Dialect = asternous.ModelDialect(d.Dialect.Peek())
+					next.BaseURL = d.BaseURL.Peek()
+					next.ModelID = d.ModelID.Peek()
 					if store.OnTestConnection != nil {
 						store.ConnStatus.Set("testing")
 						store.OnTestConnection(next)
 					} else {
 						store.ConnStatus.Set("error")
-						store.ConnError.Set("控制器未挂载")
+						store.ConnError.Set("助手服务尚未就绪")
 					}
 				})
 				switch store.ConnStatus.Get() {
@@ -284,135 +343,87 @@ func renderSectionBody(tok tokens.Tokens, store *ChatStore, sec SettingsSection,
 				}
 			})
 
-			components.ButtonWith("应用模型设置", components.ButtonOptions{
-				Variant: components.ButtonPrimary,
-			}).OnClick(func() {
-				next := store.Settings.Peek()
-				next.Dialect = asternous.ModelDialect(dialect.Peek())
-				next.BaseURL = baseURL.Peek()
-				next.ModelID = modelID.Peek()
-				next.FailoverModel = failover.Peek()
-				store.Settings.Set(next)
-				store.SelectedModel.Set(next.ModelID)
-				if onSave != nil {
-					onSave(next)
-				}
-			})
+			if !compact {
+				components.ButtonWith("应用模型设置", components.ButtonOptions{
+					Variant: components.ButtonPrimary,
+				}).Style(motion.TactilePress()).OnClick(commit)
+			}
 		})
 
 	case SectionAgentLoop:
-		transcript := ui.NewSignal(string(st.TranscriptMode))
-		collapse := ui.NewSignal(string(st.CollapseTiming))
-		usageMode := ui.NewSignal(string(st.UsageMode))
-		maxSteps := ui.NewSignal(float64(st.MaxToolSteps))
-		compactMsgs := ui.NewSignal(float64(st.CompactAfterMsgs))
-
-		settingsGroupCard(tok, "推理循环与轨迹显示", func() {
+		settingsGroupCard(tok, "思考与显示", func() {
 			labeledField(tok, "过程详细度", func() {
-				components.SelectString(transcript, []string{
-					string(agent.TranscriptCompact),
-					string(agent.TranscriptStandard),
-					string(agent.TranscriptDetailed),
-					string(agent.TranscriptVerbose),
+				components.Select(d.TranscriptMode, []components.SelectOption[string]{
+					{Value: string(agent.TranscriptCompact), Label: "精简"},
+					{Value: string(agent.TranscriptStandard), Label: "标准"},
+					{Value: string(agent.TranscriptDetailed), Label: "详细"},
+					{Value: string(agent.TranscriptVerbose), Label: "完整输出"},
 				}, "过程详细度")
 			})
 			components.HairlineDivider()
-			labeledField(tok, "轨迹折叠时机", func() {
-				components.SelectString(collapse, []string{
-					string(agent.CollapseOnCompletion),
-					string(agent.CollapseOnNextInput),
-				}, "轨迹折叠时机")
+			labeledField(tok, "折叠时机", func() {
+				components.Select(d.CollapseTiming, []components.SelectOption[string]{
+					{Value: string(agent.CollapseOnCompletion), Label: "完成后自动折叠"},
+					{Value: string(agent.CollapseOnNextInput), Label: "下次提问时折叠"},
+				}, "折叠时机")
 			})
 			components.HairlineDivider()
 			labeledField(tok, "用量显示", func() {
-				components.SelectString(usageMode, []string{
-					string(agent.UsageCompact),
-					string(agent.UsageDetailed),
+				components.Select(d.UsageMode, []components.SelectOption[string]{
+					{Value: string(agent.UsageCompact), Label: "简洁用量"},
+					{Value: string(agent.UsageDetailed), Label: "详细用量"},
 				}, "用量显示")
 			})
 			components.HairlineDivider()
 			labeledField(tok, "单轮最大工具步数", func() {
-				components.NumberInput(maxSteps, 1, 100, 1)
+				components.NumberInput(d.MaxToolSteps, 1, 100, 1)
 			})
 			components.HairlineDivider()
 			labeledField(tok, "历史压缩阈值（消息数）", func() {
-				components.NumberInput(compactMsgs, 4, 100, 2)
+				components.NumberInput(d.CompactAfterMsgs, 4, 100, 2)
 			})
 		})
 
-		rightAlignedAction(tok, "保存循环设置", func() {
-			next := store.Settings.Peek()
-			next.TranscriptMode = agent.TranscriptViewMode(transcript.Peek())
-			next.CollapseTiming = agent.CollapseTiming(collapse.Peek())
-			next.UsageMode = agent.PerformanceUsageMode(usageMode.Peek())
-			next.MaxToolSteps = int(maxSteps.Peek())
-			next.CompactAfterMsgs = int(compactMsgs.Peek())
-			store.Settings.Set(next)
-			u := store.Usage.Peek()
-			u.MaxToolSteps = next.MaxToolSteps
-			store.Usage.Set(u)
-			if onSave != nil {
-				onSave(next)
-			}
-		})
+		if !compact {
+			rightAlignedAction(tok, "保存显示设置", commit)
+		}
 
 	case SectionKnowledge:
-		provider := ui.NewSignal(st.SearchProvider)
-		pubMed := ui.NewSignal(st.EnablePubMed)
-		lazyMCP := ui.NewSignal(st.EnableLazyMCP)
-		exaConfigured := ui.NewSignal(st.ExaKeySet)
-		exaDraft := ui.NewSignal("")
-
-		settingsGroupCard(tok, "知识库与科学文献检索", func() {
+		settingsGroupCard(tok, "文献与知识检索", func() {
 			labeledField(tok, "搜索引擎", func() {
-				components.SelectString(provider, []string{"exa", "duckduckgo"}, "搜索引擎")
+				components.Select(d.SearchProvider, []components.SelectOption[string]{
+					{Value: "exa", Label: "Exa 科学搜索"},
+					{Value: "duckduckgo", Label: "DuckDuckGo"},
+				}, "搜索引擎")
 			})
 			components.HairlineDivider()
-			renderWriteOnlySecretFieldZH(tok, "Exa API 密钥", exaConfigured, exaDraft, store.SetExaKey, nil)
+			renderWriteOnlySecretFieldZH(tok, "Exa API 密钥", d.ExaKeySet, d.ExaKeyDraft, store.SetExaKey, nil)
 			components.HairlineDivider()
-			components.Switch(pubMed, "启用 PubMed / Europe PMC / Crossref / SciCrunch / PubChem")
+			components.Switch(d.EnablePubMed, "启用 PubMed / Europe PMC / Crossref / SciCrunch / PubChem")
 			components.HairlineDivider()
-			components.Switch(lazyMCP, "启用按需远程 MCP 扩展（默认关闭）")
+			components.Switch(d.EnableLazyMCP, "启用按需远程 MCP 扩展（默认关闭）")
 		})
 
-		rightAlignedAction(tok, "保存检索设置", func() {
-			next := store.Settings.Peek()
-			next.SearchProvider = provider.Peek()
-			next.EnablePubMed = pubMed.Peek()
-			next.EnableLazyMCP = lazyMCP.Peek()
-			store.Settings.Set(next)
-			if onSave != nil {
-				onSave(next)
-			}
-		})
+		if !compact {
+			rightAlignedAction(tok, "保存检索设置", commit)
+		}
 
 	case SectionSafety:
-		modeLab := ui.NewSignal(st.ModeLabShield)
-		alwaysAsk := ui.NewSignal(st.AlwaysAskEdit)
-		maskSec := ui.NewSignal(st.MaskSecrets)
-
-		settingsGroupCard(tok, "安全边界与权限", func() {
-			components.Switch(modeLab, "实验执行只读锁（Run 期间锁定方案文档修改）")
+		settingsGroupCard(tok, "安全与实验锁", func() {
+			components.Switch(d.ModeLabShield, "实验执行只读锁（执行期间锁定方案文档修改）")
 			components.HairlineDivider()
-			components.Switch(alwaysAsk, "写入或修改方案文档前必须人工逐项确认")
+			components.Switch(d.AlwaysAskEdit, "写入或修改方案文档前必须人工逐项确认")
 			components.HairlineDivider()
-			components.Switch(maskSec, "在追踪日志与导出内容中自动脱敏密钥")
+			components.Switch(d.MaskSecrets, "在追踪日志与导出内容中自动脱敏密钥")
 		})
 
-		rightAlignedAction(tok, "保存安全设置", func() {
-			next := store.Settings.Peek()
-			next.ModeLabShield = modeLab.Peek()
-			next.AlwaysAskEdit = alwaysAsk.Peek()
-			next.MaskSecrets = maskSec.Peek()
-			store.Settings.Set(next)
-			if onSave != nil {
-				onSave(next)
-			}
-		})
+		if !compact {
+			rightAlignedAction(tok, "保存安全设置", commit)
+		}
 
 	case SectionTrace:
 		tr := store.Trace.Get()
-		settingsGroupCard(tok, "会话遥测与缓存统计", func() {
+		settingsGroupCard(tok, "用量与统计", func() {
 			ui.Text(fmt.Sprintf("总轮次：%d", tr.TotalTurns)).Style(s.FontSize(float32(tok.TextBody)), s.FontFeatures("tnum"), s.TextColor(tok.Text))
 			components.HairlineDivider()
 			ui.Text(fmt.Sprintf("工具调用：%d（异常：%d）", tr.ToolCalls, tr.ToolErrors)).Style(s.FontSize(float32(tok.TextBody)), s.FontFeatures("tnum"), s.TextColor(tok.Text))
@@ -429,7 +440,7 @@ func rightAlignedAction(tok tokens.Tokens, label string, onClick func()) {
 	).Children(func() {
 		components.ButtonWith(label, components.ButtonOptions{
 			Variant: components.ButtonPrimary,
-		}).OnClick(onClick)
+		}).Style(motion.TactilePress()).OnClick(onClick)
 	})
 }
 
@@ -488,7 +499,7 @@ func renderWriteOnlySecretFieldZH(
 			s.Gap(float32(tok.Spacing8)),
 		).Children(func() {
 			components.TextBox(draft, components.TextBoxOptions{
-				Placeholder: "输入密钥以设置或轮换（仅存内存，不回显）",
+				Placeholder: "输入 API 密钥（仅保存在本地内存）",
 				Password:    true,
 			}).Style(s.Grow(1), s.MinWidth(0))
 			components.ButtonWith("保存", components.ButtonOptions{

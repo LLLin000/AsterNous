@@ -128,10 +128,12 @@ func main() {
 									},
 								})
 							}, func() {
-								nousui.RenderSettings(store, store.MobilePreview.Get(), func(st nousui.SettingsState) {
-									if controller != nil {
-										_ = controller.ApplySettings(context.Background(), st)
-									}
+								ui.DynamicOn(store.MobilePreview.Get, func(mobile bool) {
+									nousui.RenderSettings(store, mobile, func(st nousui.SettingsState) {
+										if controller != nil {
+											_ = controller.ApplySettings(context.Background(), st)
+										}
+									})
 								})
 							})
 						})

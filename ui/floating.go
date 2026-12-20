@@ -49,7 +49,16 @@ func RenderFloatingAssistant(store *ChatStore, opts FloatingOptions) ui.Element 
 			return agent.OrbOpen
 		}
 		return agent.OrbIdle
-	}()
+	}
+
+	sizer := ui.Box().IgnoreInput(true).Style(
+		s.Position(s.Absolute),
+		s.Top(0),
+		s.Right(0),
+		s.Bottom(0),
+		s.Left(0),
+	)
+	containerSize := sizer.Size()
 
 	return ui.Column().Style(
 		s.Position(s.Absolute),
@@ -60,15 +69,17 @@ func RenderFloatingAssistant(store *ChatStore, opts FloatingOptions) ui.Element 
 		s.ZIndex(90),
 	).Children(func() {
 		ui.Show(open, func() {
-			renderFloatingPanel(tok, store, open, inSettings, opts, rightOffset)
+			renderFloatingPanel(tok, store, open, inSettings, opts, rightOffset, containerSize)
 		})
 
-		agent.FloatingOrbButton(tok, agent.OrbOptions{
-			Size:   44,
-			State:  orbState,
-			Static: opts.StaticOrb,
-		}, func() {
-			open.Set(!open.Peek())
+		ui.DynamicOn(orbState, func(st agent.OrbState) {
+			agent.FloatingOrbButton(tok, agent.OrbOptions{
+				Size:   44,
+				State:  st,
+				Static: opts.StaticOrb,
+			}, func() {
+				open.Set(!open.Peek())
+			})
 		})
 	})
 }
@@ -80,20 +91,22 @@ func renderFloatingPanel(
 	inSettings *ui.Signal[bool],
 	opts FloatingOptions,
 	rightOffset float32,
+	containerSize ui.Reader[ui.Size],
 ) {
-	panelW := float32(420)
-	panelH := float32(600)
-	if c := ui.Current(); c != nil {
-		if sz := c.Size().Peek(); sz.Width > 0 && sz.Height > 0 {
-			panelH = min(float32(600), max(float32(340), sz.Height-132))
-			panelW = min(float32(420), max(float32(300), sz.Width-rightOffset-24))
-		}
-	}
 	ui.Column().Style(
 		motion.DialogSurfaceTransition(),
 		craft.ElevationStyle(tok, craft.LevelFloating),
-		s.Width(panelW),
-		s.Height(panelH),
+		s.Dynamic(func() s.Attr {
+			panelW := float32(420)
+			panelH := float32(600)
+			if containerSize != nil {
+				if sz := containerSize.Get(); sz.Width > 0 && sz.Height > 0 {
+					panelH = min(float32(600), max(float32(340), sz.Height-132))
+					panelW = min(float32(420), max(float32(300), sz.Width-rightOffset-24))
+				}
+			}
+			return s.Of(s.Width(panelW), s.Height(panelH))
+		}),
 		s.Background(tok.Canvas),
 		s.Overflow(s.Clip),
 	).Children(func() {

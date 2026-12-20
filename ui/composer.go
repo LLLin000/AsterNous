@@ -16,16 +16,24 @@ import (
 	asternous "github.com/LLLin000/AsterNous"
 )
 
-func renderComposer(tok tokens.Tokens, store *ChatStore, cb ChatCallbacks, mobile bool) ui.Element {
-	ph := "输入实验设计、配液或文献指令…"
-	if mobile {
-		ph = "输入实验设计、配液或分析问题…"
+func renderComposer(tok tokens.Tokens, store *ChatStore, cb ChatCallbacks, mobile *ui.Signal[bool]) ui.Element {
+	isMobile := func() bool {
+		return mobile != nil && mobile.Get()
 	}
-
-	hitMin := float32(tok.ButtonHeight)
-	if mobile && float32(tok.Spacing48)-float32(tok.Spacing4) > hitMin {
-		hitMin = float32(tok.Spacing48) - float32(tok.Spacing4) // 44dp mobile touch target
+	hitMin := func() float32 {
+		h := float32(tok.ButtonHeight)
+		if isMobile() && float32(tok.Spacing48)-float32(tok.Spacing4) > h {
+			h = float32(tok.Spacing48) - float32(tok.Spacing4) // 44dp mobile touch target
+		}
+		return h
 	}
+	minHeightAttr := s.Dynamic(func() s.Attr {
+		return s.MinHeight(hitMin())
+	})
+	minHitBoxAttr := s.Dynamic(func() s.Attr {
+		h := hitMin()
+		return s.Of(s.MinWidth(h), s.MinHeight(h))
+	})
 
 	hasPayload := func() bool {
 		if strings.TrimSpace(store.Input.Get()) != "" {
@@ -53,7 +61,7 @@ func renderComposer(tok tokens.Tokens, store *ChatStore, cb ChatCallbacks, mobil
 		store.Input.Set("")
 	}
 
-	return ui.Column().Style(
+	composerBox := ui.Column().Style(
 		craft.ElevationStyle(tok, craft.LevelFloating),
 		s.Width(s.Fill),
 		s.NoShrink(true),
@@ -61,26 +69,48 @@ func renderComposer(tok tokens.Tokens, store *ChatStore, cb ChatCallbacks, mobil
 		ui.Animate(&ui.Transition{Animation: motion.Effective(motion.Micro), Colors: true}),
 		s.Padding(float32(tok.Spacing8), float32(tok.Spacing12)),
 		s.Gap(float32(tok.Spacing4)),
-	).Children(func() {
+	)
+	composerSize := composerBox.Size()
+
+	return composerBox.Children(func() {
 		models := DefaultModelCatalog()
 		ui.Show(store.ModelPickerOpen, func() {
-			renderComposerModelStrip(tok, store, models, cb.OnSelectModel, hitMin)
+			renderComposerModelStrip(tok, store, models, cb.OnSelectModel, minHeightAttr)
 		})
 		ui.Show(func() bool { return len(store.AttachmentChips.Get()) > 0 }, func() {
 			renderComposerAttachments(tok, store)
 		})
 
-		inputMinH := float32(tok.Spacing32) + float32(tok.Spacing4)
-		if mobile {
-			inputMinH = hitMin
-		}
-		in := ui.TextInput(store.Input).
-			Placeholder(ph).
-			OnSubmit(send)
-		in.Label("实验指令输入")
-		in.Style(
+		var ta *ui.TextAreaElement
+		ta = ui.TextArea(store.Input).
+			Lines(1, 8).
+			Placeholder(func() string {
+				if isMobile() {
+					return "输入实验设计、配液或分析问题…"
+				}
+				return "输入实验设计、配液或文献指令…"
+			}).
+			OnSubmit(send).
+			OnTextKey(func(k ui.TextKey) bool {
+				if k.Key != ui.KeyEnter || k.Mods != 0 {
+					return false
+				}
+				if ta != nil && ta.Composing() {
+					return false
+				}
+				send()
+				return true
+			})
+		ta.Label("实验指令输入")
+		ta.Style(
 			s.Width(s.Fill),
-			s.MinHeight(inputMinH),
+			s.Dynamic(func() s.Attr {
+				inputMinH := float32(tok.Spacing32) + float32(tok.Spacing4)
+				if isMobile() {
+					inputMinH = hitMin()
+				}
+				return s.MinHeight(inputMinH)
+			}),
 			s.Padding(float32(tok.Spacing4), float32(tok.Spacing4)),
 			s.Background(s.Transparent),
 			s.BorderWidth(0),
@@ -103,14 +133,13 @@ func renderComposer(tok tokens.Tokens, store *ChatStore, cb ChatCallbacks, mobil
 				if cb.OnAttach != nil {
 					components.IconButton(lucide.Paperclip(), "添加附件或图片", components.ButtonGhost).
 						Style(
-							s.MinWidth(hitMin),
-							s.MinHeight(hitMin),
+							minHitBoxAttr,
 							s.FocusVisible(s.BorderWidth(1), s.BorderColor(tok.InfoText)),
 						).
 						OnClick(cb.OnAttach)
 				}
-				renderEffortPillZH(tok, store.Effort, hitMin)
-				renderModelPill(tok, store, models, cb.OnSelectModel, hitMin, mobile)
+				renderEffortPillZH(tok, store.Effort, minHeightAttr)
+				renderModelPill(tok, store, models, cb.OnSelectModel, minHeightAttr, isMobile)
 			})
 
 			ui.Row().Style(
@@ -120,17 +149,16 @@ func renderComposer(tok tokens.Tokens, store *ChatStore, cb ChatCallbacks, mobil
 				s.Grow(1),
 				s.MinWidth(0),
 			).Children(func() {
-				hideUsage := mobile
-				if !hideUsage {
-					if c := ui.Current(); c != nil {
-						if sz := c.Size().Peek(); sz.Width > 0 && sz.Width < 420 {
-							hideUsage = true
-						}
+				showUsage := ui.NewMemo(func() bool {
+					if isMobile() {
+						return false
 					}
-				}
-				if !hideUsage {
-					renderComposerUsage(tok, store.Usage, store.Settings.Get().UsageMode)
-				}
+					w := composerSize.Get().Width
+					return w == 0 || w >= 420
+				})
+				ui.Show(showUsage, func() {
+					renderComposerUsage(tok, store.Usage, store.Settings)
+				})
 				ui.Show(store.Streaming, func() {
 					ui.Row().Style(
 						s.Align(s.Center),
@@ -141,7 +169,7 @@ func renderComposer(tok tokens.Tokens, store *ChatStore, cb ChatCallbacks, mobil
 							components.ButtonWith("插入引导", components.ButtonOptions{
 								Variant: components.ButtonOutline,
 							}).Style(
-								s.MinHeight(hitMin),
+								minHeightAttr,
 								s.FocusVisible(s.BorderColor(tok.InfoText)),
 							).OnClick(send).Disabled(func() bool {
 								return strings.TrimSpace(store.Input.Get()) == ""
@@ -178,7 +206,7 @@ func effortLabelZH(lv agent.EffortLevel) string {
 	}
 }
 
-func renderEffortPillZH(tok tokens.Tokens, effort *ui.Signal[agent.EffortLevel], minH float32) {
+func renderEffortPillZH(tok tokens.Tokens, effort *ui.Signal[agent.EffortLevel], minHAttr s.Attr) {
 	if effort == nil {
 		return
 	}
@@ -191,7 +219,7 @@ func renderEffortPillZH(tok tokens.Tokens, effort *ui.Signal[agent.EffortLevel],
 			s.Direction(s.Horizontal),
 			s.Align(s.Center),
 			s.Justify(s.Center),
-			s.MinHeight(minH),
+			minHAttr,
 			s.Gap(float32(tok.Spacing4)),
 			s.Padding(0, float32(tok.Spacing8)),
 			s.Radius(float32(tok.PillRadius)),
@@ -204,11 +232,11 @@ func renderEffortPillZH(tok tokens.Tokens, effort *ui.Signal[agent.EffortLevel],
 			s.NoShrink(true),
 		).
 		Children(func() {
-			col := tok.InfoText
-			if effort.Get() == agent.EffortOff {
-				col = tok.TextMuted
-			}
-			components.IconBoxSized(lucide.Sparkles(), tok.IconSm, col)
+			ui.Show(func() bool { return effort.Get() == agent.EffortOff }, func() {
+				components.IconBoxSized(lucide.Sparkles(), tok.IconSm, tok.TextMuted)
+			}, func() {
+				components.IconBoxSized(lucide.Sparkles(), tok.IconSm, tok.InfoText)
+			})
 			ui.Text(func() string {
 				return effortLabelZH(effort.Get())
 			}).Style(
@@ -231,7 +259,7 @@ func renderEffortPillZH(tok tokens.Tokens, effort *ui.Signal[agent.EffortLevel],
 		})
 }
 
-func renderComposerUsage(tok tokens.Tokens, usage *ui.Signal[agent.UsageSnapshot], mode agent.PerformanceUsageMode) {
+func renderComposerUsage(tok tokens.Tokens, usage *ui.Signal[agent.UsageSnapshot], settings *ui.Signal[SettingsState]) {
 	if usage == nil {
 		return
 	}
@@ -243,6 +271,10 @@ func renderComposerUsage(tok tokens.Tokens, usage *ui.Signal[agent.UsageSnapshot
 	).Children(func() {
 		ui.Text(func() string {
 			u := usage.Get()
+			mode := agent.UsageCompact
+			if settings != nil {
+				mode = settings.Get().UsageMode
+			}
 			total := u.InputTokens + u.OutputTokens
 			if mode == agent.UsageDetailed {
 				base := fmt.Sprintf("输入 %d（缓存 %d · %.0f%%）· 输出 %d · 步数 %d/%d",
@@ -297,8 +329,7 @@ func renderComposerAttachments(tok tokens.Tokens, store *ChatStore) {
 		s.Wrap(true),
 		s.Gap(float32(tok.Spacing4)),
 	).Children(func() {
-		for _, ch := range store.AttachmentChips.Get() {
-			chip := ch
+		ui.For(store.AttachmentChips, func(ch agent.AttachmentChip) string { return ch.ID }, func(chip agent.AttachmentChip) {
 			ui.Row().Style(
 				s.Align(s.Center),
 				s.Gap(float32(tok.Spacing4)),
@@ -333,24 +364,27 @@ func renderComposerAttachments(tok tokens.Tokens, store *ChatStore) {
 					})
 				btn.OnClick(func() { store.RemoveAttachment(chip.ID) })
 			})
-		}
+		})
 	})
 }
 
-func renderModelPill(tok tokens.Tokens, store *ChatStore, models []agent.ModelOption, onSelect func(string), minH float32, mobile bool) {
-	activeID := store.SelectedModel.Get()
-	activeLabel := activeID
-	for _, m := range models {
-		if m.ID == activeID && m.Label != "" {
-			activeLabel = m.Label
-			break
+func renderModelPill(tok tokens.Tokens, store *ChatStore, models []agent.ModelOption, onSelect func(string), minHAttr s.Attr, isMobile func() bool) {
+	activeLabelFn := func() string {
+		activeID := store.SelectedModel.Get()
+		activeLabel := activeID
+		for _, m := range models {
+			if m.ID == activeID && m.Label != "" {
+				activeLabel = m.Label
+				break
+			}
 		}
-	}
-	if activeLabel == "" && len(models) > 0 {
-		activeLabel = models[0].Label
-	}
-	if mobile && len([]rune(activeLabel)) > 12 {
-		activeLabel = string([]rune(activeLabel)[:11]) + "…"
+		if activeLabel == "" && len(models) > 0 {
+			activeLabel = models[0].Label
+		}
+		if isMobile() && len([]rune(activeLabel)) > 12 {
+			activeLabel = string([]rune(activeLabel)[:11]) + "…"
+		}
+		return activeLabel
 	}
 
 	ui.ButtonBase().
@@ -361,7 +395,7 @@ func renderModelPill(tok tokens.Tokens, store *ChatStore, models []agent.ModelOp
 			s.Direction(s.Horizontal),
 			s.Align(s.Center),
 			s.Justify(s.Center),
-			s.MinHeight(minH),
+			minHAttr,
 			s.Gap(float32(tok.Spacing4)),
 			s.Padding(0, float32(tok.Spacing8)),
 			s.Radius(float32(tok.PillRadius)),
@@ -374,7 +408,7 @@ func renderModelPill(tok tokens.Tokens, store *ChatStore, models []agent.ModelOp
 			s.NoShrink(true),
 		).
 		Children(func() {
-			ui.Text(activeLabel).Style(
+			ui.Text(activeLabelFn).Style(
 				s.FontSize(float32(tok.TextMeta)),
 				s.FontWeight(s.Medium),
 				s.TextColor(tok.TextMuted),
@@ -402,9 +436,7 @@ func renderModelPill(tok tokens.Tokens, store *ChatStore, models []agent.ModelOp
 		})
 }
 
-func renderComposerModelStrip(tok tokens.Tokens, store *ChatStore, models []agent.ModelOption, onSelect func(string), minH float32) {
-	cur := store.SelectedModel.Get()
-	dialect := store.Settings.Get().Dialect
+func renderComposerModelStrip(tok tokens.Tokens, store *ChatStore, models []agent.ModelOption, onSelect func(string), minHAttr s.Attr) {
 	ui.Row().Style(
 		s.Width(s.Fill),
 		s.Wrap(true),
@@ -413,23 +445,17 @@ func renderComposerModelStrip(tok tokens.Tokens, store *ChatStore, models []agen
 	).Children(func() {
 		for _, m := range models {
 			mod := m
-			active := mod.ID == cur
-			bg := tok.ElementBg
-			fg := tok.TextMuted
-			bd := tok.BorderSubtle
-			if active {
-				bg = tok.InfoBg
-				fg = tok.InfoText
-				bd = tok.InfoText.Alpha(0.32)
-			}
 			label := mod.Label
 			if label == "" {
 				label = mod.ID
 			}
-			prof := asternous.DefaultModelProfile(dialect, mod.ID)
-			ctxTag := fmt.Sprintf("%dk", prof.ContextWindow/1000)
-			if prof.ContextWindow >= 1000000 {
-				ctxTag = "1M"
+			isActive := func() bool { return store.SelectedModel.Get() == mod.ID }
+			ctxTagFn := func() string {
+				prof := asternous.DefaultModelProfile(store.Settings.Get().Dialect, mod.ID)
+				if prof.ContextWindow >= 1000000 {
+					return "1M"
+				}
+				return fmt.Sprintf("%dk", prof.ContextWindow/1000)
 			}
 			ui.ButtonBase().
 				Label("选择模型 " + label).
@@ -438,13 +464,17 @@ func renderComposerModelStrip(tok tokens.Tokens, store *ChatStore, models []agen
 					ui.Animate(&ui.Transition{Animation: motion.Effective(motion.Micro), Colors: true}),
 					s.Direction(s.Horizontal),
 					s.Align(s.Center),
-					s.MinHeight(minH),
+					minHAttr,
 					s.Gap(float32(tok.Spacing4)),
 					s.Padding(0, float32(tok.Spacing8)),
 					s.Radius(float32(tok.PillRadius)),
-					s.Background(bg),
 					s.BorderWidth(1),
-					s.BorderColor(bd),
+					s.Dynamic(func() s.Attr {
+						if isActive() {
+							return s.Of(s.Background(tok.InfoBg), s.BorderColor(tok.InfoText.Alpha(0.32)))
+						}
+						return s.Of(s.Background(tok.ElementBg), s.BorderColor(tok.BorderSubtle))
+					}),
 					s.Hover(s.Background(tok.ElementHover)),
 					s.Cursor(s.CursorPointer),
 				).
@@ -452,10 +482,15 @@ func renderComposerModelStrip(tok tokens.Tokens, store *ChatStore, models []agen
 					ui.Text(label).Style(
 						s.FontSize(float32(tok.TextMeta)),
 						s.FontWeight(s.Medium),
-						s.TextColor(fg),
+						s.Dynamic(func() s.Attr {
+							if isActive() {
+								return s.TextColor(tok.InfoText)
+							}
+							return s.TextColor(tok.TextMuted)
+						}),
 						s.SingleLine(true),
 					)
-					components.Badge(ctxTag, components.BadgeNeutral)
+					components.Badge(ctxTagFn, components.BadgeNeutral)
 					if mod.SupportsVision {
 						components.Badge("视觉", components.BadgeNeutral)
 					}
@@ -474,13 +509,15 @@ func renderComposerModelStrip(tok tokens.Tokens, store *ChatStore, models []agen
 	})
 }
 
-func composerCircleAction(tok tokens.Tokens, icon *ui.SVG, label string, bg, fg s.Color, size float32, disabled func() bool, onClick func()) {
+func composerCircleAction(tok tokens.Tokens, icon *ui.SVG, label string, bg, fg s.Color, sizeFn func() float32, disabled func() bool, onClick func()) {
 	btn := ui.ButtonBase().
 		Label(label).
 		Disabled(disabled).
 		Style(
-			s.Width(size),
-			s.Height(size),
+			s.Dynamic(func() s.Attr {
+				sz := sizeFn()
+				return s.Of(s.Width(sz), s.Height(sz))
+			}),
 			s.Radius(float32(tok.PillRadius)),
 			s.Align(s.Center),
 			s.Justify(s.Center),
@@ -495,11 +532,11 @@ func composerCircleAction(tok tokens.Tokens, icon *ui.SVG, label string, bg, fg 
 			ui.Animate(&ui.Transition{Animation: motion.Effective(motion.Micro), Colors: true}),
 		).
 		Children(func() {
-			col := fg
-			if disabled() {
-				col = tok.TextDisabled
-			}
-			components.IconBoxSized(icon, tok.IconSm, col)
+			ui.Show(disabled, func() {
+				components.IconBoxSized(icon, tok.IconSm, tok.TextDisabled)
+			}, func() {
+				components.IconBoxSized(icon, tok.IconSm, fg)
+			})
 		})
 	if onClick != nil {
 		btn.OnClick(onClick)

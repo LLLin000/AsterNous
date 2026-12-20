@@ -13,6 +13,7 @@ import (
 	"github.com/LLLin000/AsterUI/tokens"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
+	"github.com/egoist/mygo/ui/editor"
 	"github.com/egoist/mygo/ui/markdown"
 
 	asternous "github.com/LLLin000/AsterNous"
@@ -58,10 +59,9 @@ func RenderChat(store *ChatStore, cb ChatCallbacks) ui.Element {
 		store.OnInsertAsterML = cb.OnInsertAsterML
 	}
 	mdOpts := &markdown.Options{
-		Reveal: &markdown.Reveal{Unit: markdown.ByWord},
+		Reveal:         &markdown.Reveal{Unit: markdown.ByWord},
+		ShareSelection: true,
 	}
-	mobile := store.MobilePreview.Get()
-	debugOn := store.DebugMode != nil && store.DebugMode.Get()
 
 	return ui.Column().Style(
 		s.Width(s.Fill),
@@ -75,6 +75,7 @@ func RenderChat(store *ChatStore, cb ChatCallbacks) ui.Element {
 			renderDesignLedgerStrip(tok, store)
 		})
 		ui.Column().Style(
+			s.Position(s.Relative),
 			s.Width(s.Fill),
 			s.Grow(1),
 			s.MinHeight(0),
@@ -83,29 +84,35 @@ func RenderChat(store *ChatStore, cb ChatCallbacks) ui.Element {
 			ui.Show(func() bool { return len(store.Turns.Get()) == 0 }, func() {
 				renderWelcomeHeroZH(tok, defaultStarters, cb.StaticOrb, cb.OnSend)
 			}, func() {
-				sv := ui.ScrollView().Style(
+				ui.Column().Style(
+					s.Position(s.Relative),
 					s.Width(s.Fill),
 					s.Grow(1),
 					s.MinHeight(0),
+					s.Align(s.Center),
 				).Children(func() {
-					ui.Column().Style(
-						s.Width(s.Fill),
-						s.Align(s.Center),
-						s.Padding(float32(tok.Spacing12), float32(tok.Spacing16), float32(tok.Spacing48)*1.5, float32(tok.Spacing16)),
-					).Children(func() {
+					list := ui.List(store.Turns, func(t *agent.TurnModel) string {
+						if t == nil {
+							return ""
+						}
+						return t.ID
+					}, func(t *agent.TurnModel, _ ui.ListRow) {
+						if t == nil {
+							return
+						}
 						ui.Column().Style(
 							s.Width(s.Fill),
-							s.MaxWidth(760),
-							s.Gap(float32(tok.Spacing12)),
+							s.Align(s.Center),
 						).Children(func() {
-							for _, turn := range store.Turns.Get() {
-								t := turn
+							ui.Column().Style(
+								s.Width(s.Fill),
+								s.MaxWidth(760),
+							).Children(func() {
 								if t.Mine {
 									renderUserBubbleZH(tok, t.Text)
-									continue
+									return
 								}
-								renderAssistantTurnZH(tok, t, agent.TurnOptions{
-									TranscriptMode: store.Settings.Get().TranscriptMode,
+								renderAssistantTurnZH(tok, t, store, agent.TurnOptions{
 									Markdown:       mdOpts,
 									StaticOrb:      cb.StaticOrb,
 									OnOpenCitation: cb.OnOpenCitation,
@@ -121,12 +128,62 @@ func RenderChat(store *ChatStore, cb ChatCallbacks) ui.Element {
 										}
 										store.ClearApproval(sp.InterruptID)
 									},
-								}, debugOn, mobile)
-							}
+								})
+							})
 						})
+					}).
+						FollowEnd().
+						FollowAnimation(ui.Smooth).
+						RowStyle(s.Of(s.Radius(0), s.Background(s.Transparent))).
+						Style(
+							s.Width(s.Fill),
+							s.Height(s.Fill),
+							s.Padding(float32(tok.Spacing12), float32(tok.Spacing16), float32(tok.Spacing48), float32(tok.Spacing16)),
+							s.Gap(float32(tok.Spacing12)),
+						)
+					list.Element.Selectable().CopyData(markdown.CopyData)
+					motion.EdgeFadeY(list.Element, false, true)
+
+					ui.Show(func() bool {
+						return !list.AtEnd() && len(store.Turns.Get()) > 0
+					}, func() {
+						ui.ButtonBase().
+							Label("跳至最新").
+							Style(
+								motion.TactilePress(),
+								ui.Animate(&ui.Transition{Animation: motion.Snappy, Opacity: true, Pose: true, Colors: true}),
+								craft.ElevationStyle(tok, craft.LevelFloating),
+								s.Position(s.Absolute),
+								s.Bottom(float32(tok.Spacing12)),
+								s.AlignSelf(s.Center),
+								s.ZIndex(20),
+								s.Direction(s.Horizontal),
+								s.Align(s.Center),
+								s.Justify(s.Center),
+								s.Gap(float32(tok.Spacing4)),
+								s.Padding(float32(tok.Spacing4), float32(tok.Spacing12)),
+								s.MinHeight(float32(tok.Spacing32)),
+								s.Radius(float32(tok.PillRadius)),
+								s.Background(tok.Surface),
+								s.BorderWidth(1),
+								s.BorderColor(tok.BorderSubtle),
+								s.Hover(s.Background(tok.Elevated), s.BorderColor(tok.BorderStrong)),
+								s.FocusVisible(s.BorderColor(tok.InfoText)),
+								s.Cursor(s.CursorPointer),
+							).
+							Children(func() {
+								ui.Text("跳至最新 ↓").Style(
+									s.FontSize(float32(tok.TextMeta)),
+									s.FontWeight(s.Medium),
+									s.TextColor(tok.Text),
+									s.SingleLine(true),
+								)
+							}).
+							OnClick(func() {
+								list.ScrollToEnd()
+							})
 					})
 				})
-				motion.EdgeFadeY(sv, false, true)
 			})
 		})
 
@@ -136,7 +193,7 @@ func RenderChat(store *ChatStore, cb ChatCallbacks) ui.Element {
 			s.Padding(float32(tok.Spacing4), float32(tok.Spacing16), float32(tok.Spacing8), float32(tok.Spacing16)),
 		).Children(func() {
 			ui.Column().Style(s.Width(s.Fill), s.MaxWidth(760)).Children(func() {
-				renderComposer(tok, store, cb, mobile)
+				renderComposer(tok, store, cb, store.MobilePreview)
 			})
 		})
 		components.HairlineDivider()
@@ -213,7 +270,7 @@ func renderUserBubbleZH(tok tokens.Tokens, text *ui.Signal[string]) {
 			s.BorderWidth(0),
 			s.MaxWidth(520),
 		).Children(func() {
-			ui.Text(text).Selectable().Style(
+			ui.Text(text).Style(
 				s.FontSize(float32(tok.TextBody)),
 				s.TextColor(tok.Text),
 			)
@@ -221,14 +278,10 @@ func renderUserBubbleZH(tok tokens.Tokens, text *ui.Signal[string]) {
 	})
 }
 
-func renderAssistantTurnZH(tok tokens.Tokens, turn *agent.TurnModel, opts agent.TurnOptions, debugOn, mobile bool) {
-	mode := opts.TranscriptMode
-	if mode == "" {
-		mode = agent.TranscriptDetailed
-	}
+func renderAssistantTurnZH(tok tokens.Tokens, turn *agent.TurnModel, store *ChatStore, opts agent.TurnOptions) {
 	mdOpts := opts.Markdown
 	if mdOpts == nil {
-		mdOpts = &markdown.Options{}
+		mdOpts = &markdown.Options{ShareSelection: true}
 	}
 	orbPadTop := float32(tok.Spacing4) * 0.5
 	ui.Row().Style(
@@ -238,10 +291,12 @@ func renderAssistantTurnZH(tok tokens.Tokens, turn *agent.TurnModel, opts agent.
 		s.Gap(float32(tok.Spacing12)),
 	).Children(func() {
 		ui.Box().Style(s.Padding(orbPadTop, 0, 0, 0), s.NoShrink(true)).Children(func() {
-			agent.AsterOrb(tok, agent.OrbOptions{
-				Size:   24,
-				State:  turn.OrbState(),
-				Static: opts.StaticOrb,
+			ui.DynamicOn(turn.OrbState, func(st agent.OrbState) {
+				agent.AsterOrb(tok, agent.OrbOptions{
+					Size:   24,
+					State:  st,
+					Static: opts.StaticOrb,
+				})
 			})
 		})
 
@@ -254,14 +309,29 @@ func renderAssistantTurnZH(tok tokens.Tokens, turn *agent.TurnModel, opts agent.
 				return strings.TrimSpace(turn.Thinking.Get()) != "" || len(turn.Activities.Get()) > 0
 			})
 			ui.Show(hasTrace, func() {
-				renderToolDisclosureZH(tok, turn.Thinking, turn.Activities, turn.Expanded, mode, debugOn)
+				renderToolDisclosureZH(tok, turn.Thinking, turn.Activities, turn.Expanded, store)
 			})
 
 			hasText := ui.NewMemo(func() bool {
 				return turn.Text.Get() != "" || !turn.Done.Get()
 			})
+			var md *markdown.ViewElement
 			ui.Show(hasText, func() {
-				markdown.Stream(turn.Text, turn.Done, mdOpts)
+				md = markdown.Stream(turn.Text, turn.Done, mdOpts)
+				ui.OnCleanup(func() { md = nil })
+			})
+
+			isRevealed := ui.NewMemo(func() bool {
+				if !turn.Done.Get() {
+					return false
+				}
+				if !hasText.Get() {
+					return true
+				}
+				if md != nil {
+					return md.Revealed().Get()
+				}
+				return true
 			})
 
 			if turn.Parts != nil {
@@ -280,10 +350,19 @@ func renderAssistantTurnZH(tok tokens.Tokens, turn *agent.TurnModel, opts agent.
 			}
 
 			hasCites := ui.NewMemo(func() bool {
-				return len(turn.Citations.Get()) > 0
+				return isRevealed.Get() && len(turn.Citations.Get()) > 0
 			})
 			ui.Show(hasCites, func() {
-				agent.CitationBar(tok, turn.Citations.Get(), opts.OnOpenCitation)
+				ui.Box().Style(
+					s.Width(s.Fill),
+					ui.Animate(&ui.Transition{Animation: motion.Snappy, Opacity: true, Pose: true}),
+				).Children(func() {
+					ui.Dynamic(func() {
+						if cites := turn.Citations.Get(); len(cites) > 0 {
+							agent.CitationBar(tok, cites, opts.OnOpenCitation)
+						}
+					})
+				})
 			})
 
 			hasErr := ui.NewMemo(func() bool {
@@ -297,7 +376,7 @@ func renderAssistantTurnZH(tok tokens.Tokens, turn *agent.TurnModel, opts agent.
 					s.Radius(float32(tok.ControlRadius)),
 					s.Padding(float32(tok.Spacing8), float32(tok.Spacing12)),
 				).Children(func() {
-					ui.Text(turn.Error).Selectable().Style(
+					ui.Text(turn.Error).Style(
 						s.FontSize(float32(tok.TextMeta)),
 						s.TextColor(tok.DangerText),
 					)
@@ -305,21 +384,23 @@ func renderAssistantTurnZH(tok tokens.Tokens, turn *agent.TurnModel, opts agent.
 			})
 
 			hasApproval := ui.NewMemo(func() bool {
-				return turn.Approval.Get() != nil
+				return isRevealed.Get() && turn.Approval.Get() != nil
 			})
 			ui.Show(hasApproval, func() {
-				if spec := turn.Approval.Get(); spec != nil {
-					sp := *spec
-					renderApprovalCardZH(tok, sp, mobile, func() {
-						if opts.OnApprove != nil {
-							opts.OnApprove(sp)
-						}
-					}, func() {
-						if opts.OnDecline != nil {
-							opts.OnDecline(sp)
-						}
-					})
-				}
+				ui.Dynamic(func() {
+					if spec := turn.Approval.Get(); spec != nil {
+						sp := *spec
+						renderApprovalCardZH(tok, sp, store.MobilePreview, func() {
+							if opts.OnApprove != nil {
+								opts.OnApprove(sp)
+							}
+						}, func() {
+							if opts.OnDecline != nil {
+								opts.OnDecline(sp)
+							}
+						})
+					}
+				})
 			})
 		})
 	})
@@ -405,110 +486,147 @@ func renderToolDisclosureZH(
 	thinking *ui.Signal[string],
 	activities *ui.Signal[[]agent.ActivityItem],
 	expanded *ui.Signal[bool],
-	mode agent.TranscriptViewMode,
-	debugOn bool,
+	store *ChatStore,
 ) {
-	if mode == agent.TranscriptCompact {
-		return
-	}
-	ui.Column().Style(
-		s.Width(s.Fill),
-		s.NoShrink(true),
-		s.Gap(float32(tok.Spacing4)),
-	).Children(func() {
-		acts := activities.Get()
-		var totalMs int64
-		running := 0
-		failed := 0
-		for _, a := range acts {
-			totalMs += a.DurationMs
-			if a.Status == agent.StatusRunning {
-				running++
-			} else if a.Status == agent.StatusFailed {
-				failed++
-			}
+	transcriptMode := func() agent.TranscriptViewMode {
+		m := store.Settings.Get().TranscriptMode
+		if m == "" {
+			return agent.TranscriptDetailed
 		}
-
-		headerLabel := "推理过程"
-		if len(acts) > 0 {
+		return m
+	}
+	showDisclosure := ui.NewMemo(func() bool {
+		return transcriptMode() != agent.TranscriptCompact
+	})
+	ui.Show(showDisclosure, func() {
+		headerLabel := func() string {
+			acts := activities.Get()
+			var totalMs int64
+			running := 0
+			failed := 0
+			for _, a := range acts {
+				totalMs += a.DurationMs
+				if a.Status == agent.StatusRunning {
+					running++
+				} else if a.Status == agent.StatusFailed {
+					failed++
+				}
+			}
+			if len(acts) == 0 {
+				return "推理过程"
+			}
 			lastLabel := humanToolLabelZH(acts[len(acts)-1].ToolName, false)
 			switch {
 			case running > 0:
-				headerLabel = fmt.Sprintf("正在执行 · %s（共 %d 步）", lastLabel, len(acts))
+				return fmt.Sprintf("正在执行 · %s（共 %d 步）", lastLabel, len(acts))
 			case failed > 0:
-				headerLabel = fmt.Sprintf("执行完成 · %d 项异常 · 共 %d 步", failed, len(acts))
+				return fmt.Sprintf("执行完成 · %d 项异常 · 共 %d 步", failed, len(acts))
 			case totalMs > 0:
-				headerLabel = fmt.Sprintf("已完成 · %s等 %d 步 (%d ms)", lastLabel, len(acts), totalMs)
+				return fmt.Sprintf("已完成 · %s等 %d 步 (%d ms)", lastLabel, len(acts), totalMs)
 			default:
-				headerLabel = fmt.Sprintf("已完成 · %s等 %d 步", lastLabel, len(acts))
+				return fmt.Sprintf("已完成 · %s等 %d 步", lastLabel, len(acts))
 			}
 		}
 
-		co := ui.CollapsibleBase(expanded)
-		co.Trigger.Label(headerLabel).Style(
-			motion.TactilePress(),
-			ui.Animate(&ui.Transition{Animation: motion.Effective(motion.Micro), Colors: true}),
-			s.Direction(s.Horizontal),
-			s.Align(s.Center),
-			s.AlignSelf(s.Start),
-			s.Gap(float32(tok.Spacing8)),
-			s.Padding(float32(tok.Spacing4), float32(tok.Spacing12)),
-			s.Radius(float32(tok.PillRadius)),
-			s.Background(tok.Elevated),
-			s.BorderWidth(0),
-			s.Hover(s.Background(tok.SelectedRow)),
-			s.FocusVisible(s.BorderWidth(1), s.BorderColor(tok.InfoText)),
-			s.Cursor(s.CursorPointer),
-		).Children(func() {
-			icon := lucide.Sparkles()
-			iconCol := tok.InfoText
+		headerIconKind := func() int {
+			acts := activities.Get()
+			running, failed := 0, 0
+			for _, a := range acts {
+				if a.Status == agent.StatusRunning {
+					running++
+				} else if a.Status == agent.StatusFailed {
+					failed++
+				}
+			}
 			if running > 0 {
-				icon = lucide.Loader()
-			} else if failed > 0 {
-				icon = lucide.CircleAlert()
-				iconCol = tok.Danger
+				return 1
 			}
-			components.IconBoxSized(icon, tok.IconSm, iconCol)
-			ui.Text(headerLabel).Style(
-				s.FontSize(float32(tok.TextMeta)),
-				s.FontWeight(s.Medium),
-				s.FontFeatures("tnum"),
-				s.TextColor(tok.TextMuted),
-				s.SingleLine(true),
-			)
-			chev := lucide.ChevronRight()
-			if expanded.Get() {
-				chev = lucide.ChevronDown()
+			if failed > 0 {
+				return 2
 			}
-			components.IconBoxSized(chev, tok.IconSm, tok.TextMuted)
-		})
+			return 0
+		}
 
-		ui.Show(expanded, func() {
-			ui.Row().Style(
-				motion.AccordionTransition(),
-				s.Width(s.Fill),
-				s.Padding(float32(tok.Spacing4), 0, float32(tok.Spacing4), float32(tok.Spacing8)),
-				s.Gap(float32(tok.Spacing12)),
+		ui.Column().Style(
+			s.Width(s.Fill),
+			s.NoShrink(true),
+			s.Gap(float32(tok.Spacing4)),
+		).Children(func() {
+			co := ui.CollapsibleBase(expanded)
+			co.Trigger.Label(headerLabel).Style(
+				motion.TactilePress(),
+				ui.Animate(&ui.Transition{Animation: motion.Effective(motion.Micro), Colors: true}),
+				s.Direction(s.Horizontal),
+				s.Align(s.Center),
+				s.AlignSelf(s.Start),
+				s.Gap(float32(tok.Spacing8)),
+				s.Padding(float32(tok.Spacing4), float32(tok.Spacing12)),
+				s.Radius(float32(tok.PillRadius)),
+				s.Background(tok.Elevated),
+				s.BorderWidth(0),
+				s.Hover(s.Background(tok.SelectedRow)),
+				s.FocusVisible(s.BorderWidth(1), s.BorderColor(tok.InfoText)),
+				s.Cursor(s.CursorPointer),
 			).Children(func() {
-				ui.Box().Style(
-					s.Width(2),
-					s.Background(tok.HairlineDivider),
-					s.Radius(float32(tok.PillRadius)),
+				ui.DynamicOn(headerIconKind, func(kind int) {
+					icon := lucide.Sparkles()
+					iconCol := tok.InfoText
+					if kind == 1 {
+						icon = lucide.Loader()
+					} else if kind == 2 {
+						icon = lucide.CircleAlert()
+						iconCol = tok.Danger
+					}
+					components.IconBoxSized(icon, tok.IconSm, iconCol)
+				})
+				ui.Text(headerLabel).Style(
+					s.FontSize(float32(tok.TextMeta)),
+					s.FontWeight(s.Medium),
+					s.FontFeatures("tnum"),
+					s.TextColor(tok.TextMuted),
+					s.SingleLine(true),
 				)
-				ui.Column().Style(
-					s.Grow(1),
-					s.Gap(float32(tok.Spacing4)),
+				ui.Show(expanded, func() {
+					components.IconBoxSized(lucide.ChevronDown(), tok.IconSm, tok.TextMuted)
+				}, func() {
+					components.IconBoxSized(lucide.ChevronRight(), tok.IconSm, tok.TextMuted)
+				})
+			})
+
+			ui.Show(expanded, func() {
+				ui.Row().Style(
+					motion.AccordionTransition(),
+					s.Width(s.Fill),
+					s.Padding(float32(tok.Spacing4), 0, float32(tok.Spacing4), float32(tok.Spacing8)),
+					s.Gap(float32(tok.Spacing12)),
 				).Children(func() {
-					th := strings.TrimSpace(thinking.Get())
-					if th != "" && (mode == agent.TranscriptDetailed || mode == agent.TranscriptVerbose) {
-						ui.Text(th).Selectable().Style(
-							s.FontSize(float32(tok.TextMeta)),
-							s.TextColor(tok.TextMuted),
-						)
-					}
-					for _, act := range acts {
-						renderTimelineRowZH(tok, act, mode == agent.TranscriptVerbose, debugOn)
-					}
+					ui.Box().Style(
+						s.Width(2),
+						s.Background(tok.HairlineDivider),
+						s.Radius(float32(tok.PillRadius)),
+					)
+					ui.Column().Style(
+						s.Grow(1),
+						s.Gap(float32(tok.Spacing4)),
+					).Children(func() {
+						showThinking := ui.NewMemo(func() bool {
+							m := transcriptMode()
+							return strings.TrimSpace(thinking.Get()) != "" && (m == agent.TranscriptDetailed || m == agent.TranscriptVerbose)
+						})
+						ui.Show(showThinking, func() {
+							ui.Text(func() string { return strings.TrimSpace(thinking.Get()) }).Style(
+								s.FontSize(float32(tok.TextMeta)),
+								s.TextColor(tok.TextMuted),
+							)
+						})
+						ui.Dynamic(func() {
+							verbose := transcriptMode() == agent.TranscriptVerbose
+							dbg := store.DebugMode != nil && store.DebugMode.Get()
+							for _, act := range activities.Get() {
+								renderTimelineRowZH(tok, act, verbose, dbg)
+							}
+						})
+					})
 				})
 			})
 		})
@@ -600,15 +718,18 @@ func activityIconZH(tok tokens.Tokens, st agent.ActivityStatus) (*ui.SVG, s.Colo
 	}
 }
 
-func renderApprovalCardZH(tok tokens.Tokens, spec agent.ApprovalSpec, mobile bool, onApprove, onDecline func()) {
+func renderApprovalCardZH(tok tokens.Tokens, spec agent.ApprovalSpec, mobile *ui.Signal[bool], onApprove, onDecline func()) {
 	shortHash := spec.ExpectedHash
 	if len(shortHash) > 8 {
 		shortHash = shortHash[:8]
 	}
-	touchH := float32(tok.ButtonHeight)
-	if mobile && float32(tok.Spacing48)-float32(tok.Spacing4) > touchH {
-		touchH = float32(tok.Spacing48) - float32(tok.Spacing4)
-	}
+	touchHeightAttr := s.Dynamic(func() s.Attr {
+		touchH := float32(tok.ButtonHeight)
+		if mobile != nil && mobile.Get() && float32(tok.Spacing48)-float32(tok.Spacing4) > touchH {
+			touchH = float32(tok.Spacing48) - float32(tok.Spacing4)
+		}
+		return s.MinHeight(touchH)
+	})
 	ui.Column().Style(
 		craft.ElevationStyle(tok, craft.LevelCard),
 		s.Width(s.Fill),
@@ -676,10 +797,10 @@ func renderApprovalCardZH(tok tokens.Tokens, spec agent.ApprovalSpec, mobile boo
 		).Children(func() {
 			components.ButtonWith("拒绝", components.ButtonOptions{
 				Variant: components.ButtonGhost,
-			}).Style(s.MinHeight(touchH)).OnClick(onDecline)
+			}).Style(touchHeightAttr).OnClick(onDecline)
 			btn := components.ButtonWith("批准写入", components.ButtonOptions{
 				Variant: components.ButtonPrimary,
-			}).Style(s.MinHeight(touchH), s.FocusVisible(s.BorderColor(tok.InfoText))).OnClick(onApprove)
+			}).Style(touchHeightAttr, s.FocusVisible(s.BorderColor(tok.InfoText))).OnClick(onApprove)
 			if spec.ModeLab {
 				btn.Disabled(true)
 			}
@@ -687,12 +808,84 @@ func renderApprovalCardZH(tok tokens.Tokens, spec agent.ApprovalSpec, mobile boo
 	})
 }
 
-func renderSemanticDiffZH(tok tokens.Tokens, diff string) {
+func extractDiffOldNew(diff string) (oldText, newText string, ok bool) {
 	lines := strings.Split(strings.TrimRight(diff, "\r\n"), "\n")
-	half := tok.Spacing4 / 2
-	diffPadY := float32(tok.Spacing4) * 0.25
-	diffRad := tok.InnerControlRadius(half)
+	var oldLines, newLines []string
+	hasChange := false
+	for _, ln := range lines {
+		switch {
+		case strings.HasPrefix(ln, "diff --git "),
+			strings.HasPrefix(ln, "index "),
+			strings.HasPrefix(ln, "--- "),
+			strings.HasPrefix(ln, "+++ "),
+			strings.HasPrefix(ln, "@@"),
+			strings.HasPrefix(ln, `\ No newline`):
+			continue
+		case strings.HasPrefix(ln, "-"):
+			oldLines = append(oldLines, ln[1:])
+			hasChange = true
+		case strings.HasPrefix(ln, "+"):
+			newLines = append(newLines, ln[1:])
+			hasChange = true
+		case strings.HasPrefix(ln, " "):
+			oldLines = append(oldLines, ln[1:])
+			newLines = append(newLines, ln[1:])
+		default:
+			oldLines = append(oldLines, ln)
+			newLines = append(newLines, ln)
+		}
+	}
+	if !hasChange {
+		return "", "", false
+	}
+	return strings.Join(oldLines, "\n"), strings.Join(newLines, "\n"), true
+}
 
+func renderSemanticDiffZH(tok tokens.Tokens, diff string) {
+	var ds *editor.DiffState
+	if files, err := editor.ParsePatch(diff); err == nil && len(files) > 0 && len(files[0].Hunks) > 0 {
+		ds = &editor.DiffState{
+			Layout:       editor.DiffUnified,
+			Indicators:   editor.DiffClassic,
+			FitContent:   true,
+			Wrap:         true,
+			NoScrollbars: true,
+			NoCaretFind:  true,
+			Font:         editor.Font{Size: float32(tok.TextMeta)},
+		}
+		ds.SetPatch(files[0])
+	} else if oldText, newText, ok := extractDiffOldNew(diff); ok {
+		ds = &editor.DiffState{
+			Old:             editor.NewBuffer(oldText),
+			New:             editor.NewBuffer(newText),
+			Layout:          editor.DiffUnified,
+			Indicators:      editor.DiffClassic,
+			FitContent:      true,
+			Wrap:            true,
+			NoScrollbars:    true,
+			NoCaretFind:     true,
+			ExpandUnchanged: true,
+			Font:            editor.Font{Size: float32(tok.TextMeta)},
+		}
+	}
+
+	if ds != nil {
+		ui.Box().Style(
+			s.Width(s.Fill),
+			s.Background(tok.CodeBg),
+			s.Radius(tok.InnerPanelRadius(tok.Spacing4)),
+			s.BorderWidth(1),
+			s.BorderColor(tok.BorderSubtle),
+			s.Overflow(s.Clip),
+		).Children(func() {
+			editor.DiffView(ds).Style(s.Width(s.Fill))
+		})
+		return
+	}
+
+	// Fallback for summary-only previews without old/new diff lines.
+	lines := strings.Split(strings.TrimRight(diff, "\r\n"), "\n")
+	diffPadY := float32(tok.Spacing4) * 0.25
 	ui.Column().Style(
 		s.Width(s.Fill),
 		s.Background(tok.CodeBg),
@@ -703,27 +896,13 @@ func renderSemanticDiffZH(tok tokens.Tokens, diff string) {
 		s.Gap(2),
 	).Children(func() {
 		for _, ln := range lines {
-			bg := s.Transparent
-			fg := tok.TextMuted
-			switch {
-			case strings.HasPrefix(ln, "+") && !strings.HasPrefix(ln, "+++"):
-				bg = tok.SuccessBg
-				fg = tok.SuccessText
-			case strings.HasPrefix(ln, "-") && !strings.HasPrefix(ln, "---"):
-				bg = tok.DangerBg
-				fg = tok.DangerText
-			case strings.HasPrefix(ln, "@@"):
-				fg = tok.Accent
-			}
 			ui.Box().Style(
 				s.Width(s.Fill),
-				s.Background(bg),
-				s.Radius(diffRad),
 				s.Padding(diffPadY, float32(tok.Spacing8)),
 			).Children(func() {
-				ui.Text(ln).Selectable().Style(
+				ui.Text(ln).Style(
 					s.FontSize(float32(tok.TextMeta)),
-					s.TextColor(fg),
+					s.TextColor(tok.TextMuted),
 				)
 			})
 		}
@@ -731,8 +910,6 @@ func renderSemanticDiffZH(tok tokens.Tokens, diff string) {
 }
 
 func renderSessionStrip(tok tokens.Tokens, store *ChatStore, cb ChatCallbacks) {
-	sessions := store.Sessions.Get()
-	activeID := store.ActiveSessionID.Get()
 	ui.Row().Style(
 		s.Width(s.Fill),
 		s.Padding(float32(tok.Spacing8), float32(tok.Spacing16)),
@@ -745,15 +922,8 @@ func renderSessionStrip(tok tokens.Tokens, store *ChatStore, cb ChatCallbacks) {
 			s.Gap(float32(tok.Spacing4)),
 			s.Wrap(true),
 		).Children(func() {
-			for _, sm := range sessions {
-				sess := sm
-				active := sess.ID == activeID
-				fg := tok.TextMuted
-				fw := s.Medium
-				if active {
-					fg = tok.InfoText
-					fw = s.Semibold
-				}
+			ui.For(store.Sessions, func(sm SessionMeta) string { return sm.ID }, func(sess SessionMeta) {
+				isActive := func() bool { return store.ActiveSessionID.Get() == sess.ID }
 				btn := ui.ButtonBase().
 					Key("asternous-session:"+sess.ID).
 					Label("会话 " + sess.Title).
@@ -773,7 +943,7 @@ func renderSessionStrip(tok tokens.Tokens, store *ChatStore, cb ChatCallbacks) {
 							s.Position(s.Absolute),
 							s.Top(0), s.Right(0), s.Bottom(0), s.Left(0),
 						).Children(func() {
-							ui.Show(func() bool { return active }, func() {
+							ui.Show(isActive, func() {
 								ui.Box().IgnoreInput(true).Style(
 									s.Position(s.Absolute),
 									s.Top(0), s.Right(0), s.Bottom(0), s.Left(0),
@@ -785,9 +955,13 @@ func renderSessionStrip(tok tokens.Tokens, store *ChatStore, cb ChatCallbacks) {
 						})
 						ui.Text(sess.Title).Style(
 							s.FontSize(float32(tok.TextMeta)),
-							s.FontWeight(fw),
-							s.TextColor(fg),
 							s.SingleLine(true),
+							s.Dynamic(func() s.Attr {
+								if isActive() {
+									return s.Of(s.FontWeight(s.Semibold), s.TextColor(tok.InfoText))
+								}
+								return s.Of(s.FontWeight(s.Medium), s.TextColor(tok.TextMuted))
+							}),
 						)
 					})
 				btn.OnClick(func() {
@@ -796,7 +970,7 @@ func renderSessionStrip(tok tokens.Tokens, store *ChatStore, cb ChatCallbacks) {
 						cb.OnSwitchSession(sess.ID)
 					}
 				})
-			}
+			})
 		})
 
 		components.ButtonWith("+ 新建会话", components.ButtonOptions{
@@ -846,27 +1020,22 @@ func ledgerPillColors(tok tokens.Tokens, kind asternous.InfoStateKind) (s.Color,
 }
 
 func renderDesignLedgerStrip(tok tokens.Tokens, store *ChatStore) {
-	entries := store.Ledger.Get()
-	expanded := store.LedgerExpanded.Get()
-
-	counts := make(map[asternous.InfoStateKind]int, len(ledgerStripKinds))
-	for _, e := range entries {
-		counts[e.Kind]++
-	}
-	parts := make([]string, 0, len(ledgerStripKinds))
-	for _, spec := range ledgerStripKinds {
-		if n := counts[spec.kind]; n > 0 {
-			parts = append(parts, fmt.Sprintf("%d 项%s", n, spec.label))
+	summaryText := func() string {
+		entries := store.Ledger.Get()
+		counts := make(map[asternous.InfoStateKind]int, len(ledgerStripKinds))
+		for _, e := range entries {
+			counts[e.Kind]++
 		}
-	}
-	summaryText := strings.Join(parts, " · ")
-	if summaryText == "" {
-		summaryText = fmt.Sprintf("%d 条记录", len(entries))
-	}
-
-	toggleLabel := "展开"
-	if expanded {
-		toggleLabel = "收起"
+		parts := make([]string, 0, len(ledgerStripKinds))
+		for _, spec := range ledgerStripKinds {
+			if n := counts[spec.kind]; n > 0 {
+				parts = append(parts, fmt.Sprintf("%d 项%s", n, spec.label))
+			}
+		}
+		if s := strings.Join(parts, " · "); s != "" {
+			return s
+		}
+		return fmt.Sprintf("%d 条记录", len(entries))
 	}
 
 	ui.Column().Style(
@@ -898,73 +1067,81 @@ func renderDesignLedgerStrip(tok tokens.Tokens, store *ChatStore) {
 					s.SingleLine(true),
 				)
 			})
-			components.ButtonWith(toggleLabel, components.ButtonOptions{
+			components.ButtonWith(func() string {
+				if store.LedgerExpanded.Get() {
+					return "收起"
+				}
+				return "展开"
+			}, components.ButtonOptions{
 				Variant: components.ButtonGhost,
 			}).OnClick(func() {
-				store.LedgerExpanded.Set(!expanded)
+				store.LedgerExpanded.Set(!store.LedgerExpanded.Peek())
 			})
 		})
 
-		ui.Show(func() bool { return expanded }, func() {
-			ui.Row().Style(
-				motion.AccordionTransition(),
-				s.Width(s.Fill),
-				s.Wrap(true),
-				s.Gap(float32(tok.Spacing4)),
-			).Children(func() {
-				for _, spec := range ledgerStripKinds {
-					for _, item := range entries {
-						if item.Kind != spec.kind {
-							continue
-						}
-						entry := item
-						bg, fg := ledgerPillColors(tok, entry.Kind)
-						pillText := fmt.Sprintf("%s：%s", spec.label, entry.Summary)
-						if entry.Kind == asternous.StateCandidateOption {
-							btn := ui.ButtonBase().
-								Label("采纳 " + entry.Summary).
-								Style(
-									motion.TactilePress(),
-									ui.Animate(&ui.Transition{Animation: motion.Effective(motion.Micro), Colors: true}),
-									s.Padding(float32(tok.Spacing4), float32(tok.Spacing8)),
-									s.Radius(float32(tok.PillRadius)),
-									s.Background(bg),
-									s.BorderWidth(0),
-									s.Hover(s.Background(tok.ElementHover)),
-									s.Cursor(s.CursorPointer),
-								).
-								Children(func() {
-									ui.Text(pillText).Style(
-										s.FontSize(float32(tok.TextMeta)),
-										s.FontWeight(s.Medium),
-										s.TextColor(fg),
-										s.SingleLine(true),
-									)
+		ui.Show(store.LedgerExpanded, func() {
+			ui.Dynamic(func() {
+				entries := store.Ledger.Get()
+				ui.Row().Style(
+					motion.AccordionTransition(),
+					s.Width(s.Fill),
+					s.Wrap(true),
+					s.Gap(float32(tok.Spacing4)),
+				).Children(func() {
+					for _, spec := range ledgerStripKinds {
+						for _, item := range entries {
+							if item.Kind != spec.kind {
+								continue
+							}
+							entry := item
+							bg, fg := ledgerPillColors(tok, entry.Kind)
+							pillText := fmt.Sprintf("%s：%s", spec.label, entry.Summary)
+							if entry.Kind == asternous.StateCandidateOption {
+								btn := ui.ButtonBase().
+									Label("采纳 " + entry.Summary).
+									Style(
+										motion.TactilePress(),
+										ui.Animate(&ui.Transition{Animation: motion.Effective(motion.Micro), Colors: true}),
+										s.Padding(float32(tok.Spacing4), float32(tok.Spacing8)),
+										s.Radius(float32(tok.PillRadius)),
+										s.Background(bg),
+										s.BorderWidth(0),
+										s.Hover(s.Background(tok.ElementHover)),
+										s.Cursor(s.CursorPointer),
+									).
+									Children(func() {
+										ui.Text(pillText).Style(
+											s.FontSize(float32(tok.TextMeta)),
+											s.FontWeight(s.Medium),
+											s.TextColor(fg),
+											s.SingleLine(true),
+										)
+									})
+								btn.OnClick(func() {
+									if store.OnUpsertLedger == nil {
+										return
+									}
+									promoted := entry
+									promoted.Kind = asternous.StateConfirmedDecision
+									_ = store.OnUpsertLedger(promoted)
 								})
-							btn.OnClick(func() {
-								if store.OnUpsertLedger == nil {
-									return
-								}
-								promoted := entry
-								promoted.Kind = asternous.StateConfirmedDecision
-								_ = store.OnUpsertLedger(promoted)
+								continue
+							}
+							ui.Row().Style(
+								s.Padding(float32(tok.Spacing4), float32(tok.Spacing8)),
+								s.Radius(float32(tok.PillRadius)),
+								s.Background(bg),
+								s.BorderWidth(0),
+							).Children(func() {
+								ui.Text(pillText).Style(
+									s.FontSize(float32(tok.TextMeta)),
+									s.TextColor(fg),
+									s.SingleLine(true),
+								)
 							})
-							continue
 						}
-						ui.Row().Style(
-							s.Padding(float32(tok.Spacing4), float32(tok.Spacing8)),
-							s.Radius(float32(tok.PillRadius)),
-							s.Background(bg),
-							s.BorderWidth(0),
-						).Children(func() {
-							ui.Text(pillText).Style(
-								s.FontSize(float32(tok.TextMeta)),
-								s.TextColor(fg),
-								s.SingleLine(true),
-							)
-						})
 					}
-				}
+				})
 			})
 		})
 		components.HairlineDivider()

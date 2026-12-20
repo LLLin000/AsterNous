@@ -408,7 +408,7 @@ func (st *DraftWidgetCardState) hydrateFromWidget(w *asternous.DraftWidget) {
 		}
 		_ = json.Unmarshal(w.ResultJSON, &res)
 		if len(res.Cells) > 0 || len(req.Cells) > 0 {
-			dbg := st.DebugMode != nil && st.DebugMode.Get()
+			dbg := st.DebugMode != nil && st.DebugMode.Peek()
 			hm := vizui.NewPlateHeatmapState(req.PlateID, stripDraftDebugTags(w.Title, dbg), 96, req.ValueColumn, "")
 			hm.ReadOnly = true
 			for i, rc := range req.Cells {
@@ -466,12 +466,13 @@ func RenderDraftWidgetCard(tok tokens.Tokens, st *DraftWidgetCardState, mobile b
 		s.Padding(float32(tok.Spacing12)),
 		s.Gap(float32(tok.Spacing8)),
 	).Children(func() {
-		_ = st.Rev.Get()
-		w := st.Widget.Get()
-		if w == nil {
-			return
-		}
-		debugOn := st.DebugMode != nil && st.DebugMode.Get()
+		ui.Dynamic(func() {
+			_ = st.Rev.Get()
+			w := st.Widget.Get()
+			if w == nil {
+				return
+			}
+			debugOn := st.DebugMode != nil && st.DebugMode.Get()
 		if !debugOn && w.Title != "" {
 			cleanedTitle := stripDraftDebugTags(w.Title, false)
 			switch {
@@ -532,7 +533,7 @@ func RenderDraftWidgetCard(tok tokens.Tokens, st *DraftWidgetCardState, mobile b
 				s.Background(tok.DangerBg),
 				s.BorderWidth(0),
 			).Children(func() {
-				ui.Text(st.ErrMsg.Get()).Style(
+				ui.Text(st.ErrMsg).Style(
 					s.FontSize(float32(tok.TextMeta)),
 					s.TextColor(tok.DangerText),
 				)
@@ -610,6 +611,7 @@ func RenderDraftWidgetCard(tok tokens.Tokens, st *DraftWidgetCardState, mobile b
 			ui.Box().Style(s.Width(s.Fill), s.Height(1), s.Background(tok.HairlineDivider))
 			ui.Row().Style(s.Width(s.Fill), s.Wrap(true), s.Align(s.Center), s.Gap(float32(tok.Spacing8))).Children(footerFn)
 		}
+		})
 	})
 }
 
@@ -676,15 +678,6 @@ func renderDraftCardFooter(tok tokens.Tokens, st *DraftWidgetCardState, w *aster
 		}
 		row.Children(func() {
 			if !w.Committed && supportsParamExpand(w.Component) {
-				isExp := st.Expanded.Get()
-				lbl := "调整参数 ▾"
-				bg := s.Transparent
-				fg := tok.TextMuted
-				if isExp {
-					lbl = "收起参数 ▴"
-					bg = tok.GhostSelected
-					fg = tok.Text
-				}
 				ui.ButtonBase().
 					Label("调整参数").
 					Style(
@@ -696,7 +689,12 @@ func renderDraftCardFooter(tok tokens.Tokens, st *DraftWidgetCardState, w *aster
 						s.MinHeight(touchH),
 						s.Padding(0, float32(tok.Spacing12)),
 						s.Radius(float32(tok.ControlRadius)),
-						s.Background(bg),
+						s.Dynamic(func() s.Attr {
+							if st.Expanded.Get() {
+								return s.Background(tok.GhostSelected)
+							}
+							return s.Background(s.Transparent)
+						}),
 						s.BorderWidth(0),
 						s.Hover(s.Background(tok.GhostHover)),
 						s.Pressed(s.Background(tok.GhostActive)),
@@ -705,10 +703,20 @@ func renderDraftCardFooter(tok tokens.Tokens, st *DraftWidgetCardState, w *aster
 						s.NoShrink(true),
 					).
 					Children(func() {
-						ui.Text(lbl).Style(
+						ui.Text(func() string {
+							if st.Expanded.Get() {
+								return "收起参数 ▴"
+							}
+							return "调整参数 ▾"
+						}).Style(
 							s.FontSize(float32(tok.TextMeta)),
 							s.FontWeight(s.Medium),
-							s.TextColor(fg),
+							s.Dynamic(func() s.Attr {
+								if st.Expanded.Get() {
+									return s.TextColor(tok.Text)
+								}
+								return s.TextColor(tok.TextMuted)
+							}),
 							s.SingleLine(true),
 						)
 					}).
@@ -717,13 +725,6 @@ func renderDraftCardFooter(tok tokens.Tokens, st *DraftWidgetCardState, w *aster
 					})
 			}
 
-			copied := st.Copied.Get()
-			copyLbl := "复制结果"
-			copyFg := tok.TextMuted
-			if copied {
-				copyLbl = "已复制"
-				copyFg = tok.SuccessText
-			}
 			ui.ButtonBase().
 				Label("复制结果").
 				Style(
@@ -744,20 +745,35 @@ func renderDraftCardFooter(tok tokens.Tokens, st *DraftWidgetCardState, w *aster
 					s.NoShrink(true),
 				).
 				Children(func() {
-					ic := lucide.Copy()
-					if copied {
-						ic = lucide.Check()
-					}
-					ui.Icon(ic).Style(
-						s.Width(float32(tok.IconSm)),
-						s.Height(float32(tok.IconSm)),
-						s.TextColor(copyFg),
-						s.NoShrink(true),
-					)
-					ui.Text(copyLbl).Style(
+					ui.Show(st.Copied, func() {
+						ui.Icon(lucide.Check()).Style(
+							s.Width(float32(tok.IconSm)),
+							s.Height(float32(tok.IconSm)),
+							s.TextColor(tok.SuccessText),
+							s.NoShrink(true),
+						)
+					}, func() {
+						ui.Icon(lucide.Copy()).Style(
+							s.Width(float32(tok.IconSm)),
+							s.Height(float32(tok.IconSm)),
+							s.TextColor(tok.TextMuted),
+							s.NoShrink(true),
+						)
+					})
+					ui.Text(func() string {
+						if st.Copied.Get() {
+							return "已复制"
+						}
+						return "复制结果"
+					}).Style(
 						s.FontSize(float32(tok.TextMeta)),
 						s.FontWeight(s.Medium),
-						s.TextColor(copyFg),
+						s.Dynamic(func() s.Attr {
+							if st.Copied.Get() {
+								return s.TextColor(tok.SuccessText)
+							}
+							return s.TextColor(tok.TextMuted)
+						}),
 						s.SingleLine(true),
 					)
 				}).

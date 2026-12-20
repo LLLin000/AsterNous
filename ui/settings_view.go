@@ -57,15 +57,7 @@ func renderDesktopSettings(tok tokens.Tokens, store *ChatStore, onSave func(Sett
 		).Children(func() {
 			for _, sec := range settingsSections() {
 				sc := sec
-				active := store.SettingsPage.Get() == sc.ID
-				bg := s.Transparent
-				fg := tok.TextMuted
-				iconCol := tok.TextMuted
-				if active {
-					bg = tok.InfoBg
-					fg = tok.InfoText
-					iconCol = tok.InfoText
-				}
+				isActive := func() bool { return store.SettingsPage.Get() == sc.ID }
 				ui.ButtonBase().
 					Label(sc.Title).
 					Style(
@@ -78,16 +70,30 @@ func renderDesktopSettings(tok tokens.Tokens, store *ChatStore, onSave func(Sett
 						s.Gap(float32(tok.Spacing8)),
 						s.Padding(float32(tok.Spacing8), float32(tok.Spacing12)),
 						s.Radius(float32(tok.ControlRadius)),
-						s.Background(bg),
+						s.Dynamic(func() s.Attr {
+							if isActive() {
+								return s.Background(tok.InfoBg)
+							}
+							return s.Background(s.Transparent)
+						}),
 						s.Hover(s.Background(tok.GhostHover)),
 						s.Cursor(s.CursorPointer),
 					).
 					Children(func() {
-						components.IconBoxSized(sc.Icon, tok.IconSm, iconCol)
+						ui.Show(isActive, func() {
+							components.IconBoxSized(sc.Icon, tok.IconSm, tok.InfoText)
+						}, func() {
+							components.IconBoxSized(sc.Icon, tok.IconSm, tok.TextMuted)
+						})
 						ui.Text(sc.Title).Style(
 							s.FontSize(float32(tok.TextData)),
 							s.FontWeight(s.Medium),
-							s.TextColor(fg),
+							s.Dynamic(func() s.Attr {
+								if isActive() {
+									return s.TextColor(tok.InfoText)
+								}
+								return s.TextColor(tok.TextMuted)
+							}),
 							s.SingleLine(true),
 						)
 					}).
@@ -113,7 +119,9 @@ func renderDesktopSettings(tok tokens.Tokens, store *ChatStore, onSave func(Sett
 					s.MaxWidth(680),
 					s.Gap(float32(tok.Spacing16)),
 				).Children(func() {
-					renderSectionBody(tok, store, store.SettingsPage.Get(), false, onSave)
+					ui.DynamicOn(store.SettingsPage.Get, func(sec SettingsSection) {
+						renderSectionBody(tok, store, sec, false, onSave)
+					})
 				})
 			})
 		})
@@ -127,42 +135,43 @@ func renderMobileSettings(tok tokens.Tokens, store *ChatStore, onSave func(Setti
 		s.Background(tok.Canvas),
 	).Children(func() {
 		ui.Show(store.MobileInDetail, func() {
-			sec := store.SettingsPage.Get()
-			title := "设置"
-			for _, sMeta := range settingsSections() {
-				if sMeta.ID == sec {
-					title = sMeta.Title
-					break
+			ui.DynamicOn(store.SettingsPage.Get, func(sec SettingsSection) {
+				title := "设置"
+				for _, sMeta := range settingsSections() {
+					if sMeta.ID == sec {
+						title = sMeta.Title
+						break
+					}
 				}
-			}
-			ui.Column().Style(
-				s.Width(s.Fill),
-				s.Height(s.Fill),
-				s.Background(tok.Canvas),
-			).Children(func() {
-				craft.MobileNavBar(tok, craft.MobileNavBarOptions{
-					Title:       title,
-					CancelLabel: "返回",
-					OnCancel: func() {
-						store.ResetSettingsDraft()
-						store.MobileInDetail.Set(false)
-					},
-					SaveLabel: "保存",
-					OnSave: func() {
-						saved := store.CommitSettingsDraft()
-						if onSave != nil {
-							onSave(saved)
-						}
-						store.MobileInDetail.Set(false)
-					},
-				})
-				ui.ScrollView().Style(s.Grow(1)).Children(func() {
-					ui.Column().Style(
-						s.Width(s.Fill),
-						s.Padding(float32(tok.Spacing16)),
-						s.Gap(float32(tok.Spacing16)),
-					).Children(func() {
-						renderSectionBody(tok, store, sec, true, onSave)
+				ui.Column().Style(
+					s.Width(s.Fill),
+					s.Height(s.Fill),
+					s.Background(tok.Canvas),
+				).Children(func() {
+					craft.MobileNavBar(tok, craft.MobileNavBarOptions{
+						Title:       title,
+						CancelLabel: "返回",
+						OnCancel: func() {
+							store.ResetSettingsDraft()
+							store.MobileInDetail.Set(false)
+						},
+						SaveLabel: "保存",
+						OnSave: func() {
+							saved := store.CommitSettingsDraft()
+							if onSave != nil {
+								onSave(saved)
+							}
+							store.MobileInDetail.Set(false)
+						},
+					})
+					ui.ScrollView().Style(s.Grow(1)).Children(func() {
+						ui.Column().Style(
+							s.Width(s.Fill),
+							s.Padding(float32(tok.Spacing16)),
+							s.Gap(float32(tok.Spacing16)),
+						).Children(func() {
+							renderSectionBody(tok, store, sec, true, onSave)
+						})
 					})
 				})
 			})
@@ -218,35 +227,34 @@ func renderSectionBody(tok tokens.Tokens, store *ChatStore, sec SettingsSection,
 				).Children(func() {
 					for _, pr := range ProviderPresets() {
 						preset := pr
-						active := asternous.ModelDialect(d.Dialect.Get()) == preset.Dialect && d.BaseURL.Get() == preset.BaseURL
-						fg := tok.TextMuted
-						fw := s.Medium
-						if active {
-							fg = tok.InfoText
-							fw = s.Semibold
-						}
-						btnAttrs := []s.Attr{
-							motion.TactilePress(),
-							s.Padding(float32(tok.Spacing4), float32(tok.Spacing8)),
-							s.Radius(tok.InnerControlRadius(tok.Spacing4)),
-							s.BorderWidth(0),
-							s.Align(s.Center),
-							s.Justify(s.Center),
-							s.Cursor(s.CursorPointer),
-						}
-						if !active {
-							btnAttrs = append(btnAttrs, s.Hover(s.Background(tok.GhostHover)))
+						isActive := func() bool {
+							return asternous.ModelDialect(d.Dialect.Get()) == preset.Dialect && d.BaseURL.Get() == preset.BaseURL
 						}
 						ui.ButtonBase().
 							Key("asternous-provider:"+preset.Name).
 							Label(preset.Name).
-							Style(btnAttrs...).
+							Style(
+								motion.TactilePress(),
+								s.Position(s.Relative),
+								s.Padding(float32(tok.Spacing4), float32(tok.Spacing8)),
+								s.Radius(tok.InnerControlRadius(tok.Spacing4)),
+								s.BorderWidth(0),
+								s.Align(s.Center),
+								s.Justify(s.Center),
+								s.Cursor(s.CursorPointer),
+								s.Dynamic(func() s.Attr {
+									if !isActive() {
+										return s.Hover(s.Background(tok.GhostHover))
+									}
+									return s.Of()
+								}),
+							).
 							Children(func() {
 								ui.Box().IgnoreInput(true).Style(
 									s.Position(s.Absolute),
 									s.Top(0), s.Right(0), s.Bottom(0), s.Left(0),
 								).Children(func() {
-									ui.Show(func() bool { return active }, func() {
+									ui.Show(isActive, func() {
 										ui.Box().IgnoreInput(true).Style(
 											s.Position(s.Absolute),
 											s.Top(0), s.Right(0), s.Bottom(0), s.Left(0),
@@ -259,9 +267,13 @@ func renderSectionBody(tok tokens.Tokens, store *ChatStore, sec SettingsSection,
 								})
 								ui.Text(preset.Name).Style(
 									s.FontSize(float32(tok.TextMeta)),
-									s.FontWeight(fw),
-									s.TextColor(fg),
 									s.SingleLine(true),
+									s.Dynamic(func() s.Attr {
+										if isActive() {
+											return s.Of(s.FontWeight(s.Semibold), s.TextColor(tok.InfoText))
+										}
+										return s.Of(s.FontWeight(s.Medium), s.TextColor(tok.TextMuted))
+									}),
 								)
 							}).
 							OnClick(func() {
@@ -293,14 +305,19 @@ func renderSectionBody(tok tokens.Tokens, store *ChatStore, sec SettingsSection,
 				components.TextBox(d.FailoverModel, components.TextBoxOptions{Placeholder: "可选备用模型"}).Style(s.Grow(1))
 			})
 			components.HairlineDivider()
-			prof := asternous.DefaultModelProfile(asternous.ModelDialect(d.Dialect.Get()), d.ModelID.Get())
 			labeledField(tok, "上下文规格", func() {
 				ui.Row().Style(s.Wrap(true), s.Align(s.Center), s.Gap(float32(tok.Spacing4))).Children(func() {
-					components.Badge(fmt.Sprintf("%dk 上下文", prof.ContextWindow/1000), components.BadgeNeutral)
-					components.Badge(fmt.Sprintf("压缩阈值 %.0f%%", prof.CompactThresholdRatio*100), components.BadgeNeutral)
-					if isLocalModelEndpoint(d.BaseURL.Get()) {
+					components.Badge(func() string {
+						prof := asternous.DefaultModelProfile(asternous.ModelDialect(d.Dialect.Get()), d.ModelID.Get())
+						return fmt.Sprintf("%dk 上下文", prof.ContextWindow/1000)
+					}, components.BadgeNeutral)
+					components.Badge(func() string {
+						prof := asternous.DefaultModelProfile(asternous.ModelDialect(d.Dialect.Get()), d.ModelID.Get())
+						return fmt.Sprintf("压缩阈值 %.0f%%", prof.CompactThresholdRatio*100)
+					}, components.BadgeNeutral)
+					ui.Show(func() bool { return isLocalModelEndpoint(d.BaseURL.Get()) }, func() {
 						components.Badge("本地免密可用", components.BadgeSuccess)
-					}
+					})
 				})
 			})
 			components.HairlineDivider()
@@ -329,18 +346,24 @@ func renderSectionBody(tok tokens.Tokens, store *ChatStore, sec SettingsSection,
 						store.ConnError.Set("助手服务尚未就绪")
 					}
 				})
-				switch store.ConnStatus.Get() {
-				case "connected":
-					components.Badge(fmt.Sprintf("已连接 · %d ms", store.ConnLatencyMs.Get()), components.BadgeSuccess)
-				case "testing":
-					components.Badge("正在测试…", components.BadgeNeutral)
-				case "error":
-					msg := store.ConnError.Get()
-					if msg == "" {
-						msg = "连接失败"
+				ui.DynamicOn(store.ConnStatus.Get, func(status string) {
+					switch status {
+					case "connected":
+						components.Badge(func() string {
+							return fmt.Sprintf("已连接 · %d ms", store.ConnLatencyMs.Get())
+						}, components.BadgeSuccess)
+					case "testing":
+						components.Badge("正在测试…", components.BadgeNeutral)
+					case "error":
+						components.Badge(func() string {
+							msg := store.ConnError.Get()
+							if msg == "" {
+								return "连接失败"
+							}
+							return msg
+						}, components.BadgeWarning)
 					}
-					components.Badge(msg, components.BadgeWarning)
-				}
+				})
 			})
 
 			if !compact {
@@ -422,13 +445,19 @@ func renderSectionBody(tok tokens.Tokens, store *ChatStore, sec SettingsSection,
 		}
 
 	case SectionTrace:
-		tr := store.Trace.Get()
 		settingsGroupCard(tok, "用量与统计", func() {
-			ui.Text(fmt.Sprintf("总轮次：%d", tr.TotalTurns)).Style(s.FontSize(float32(tok.TextBody)), s.FontFeatures("tnum"), s.TextColor(tok.Text))
+			ui.Text(func() string {
+				return fmt.Sprintf("总轮次：%d", store.Trace.Get().TotalTurns)
+			}).Style(s.FontSize(float32(tok.TextBody)), s.FontFeatures("tnum"), s.TextColor(tok.Text))
 			components.HairlineDivider()
-			ui.Text(fmt.Sprintf("工具调用：%d（异常：%d）", tr.ToolCalls, tr.ToolErrors)).Style(s.FontSize(float32(tok.TextBody)), s.FontFeatures("tnum"), s.TextColor(tok.Text))
+			ui.Text(func() string {
+				tr := store.Trace.Get()
+				return fmt.Sprintf("工具调用：%d（异常：%d）", tr.ToolCalls, tr.ToolErrors)
+			}).Style(s.FontSize(float32(tok.TextBody)), s.FontFeatures("tnum"), s.TextColor(tok.Text))
 			components.HairlineDivider()
-			ui.Text(fmt.Sprintf("Prompt 缓存命中率：%.1f%%", tr.CacheHitRate*100)).Style(s.FontSize(float32(tok.TextBody)), s.FontFeatures("tnum"), s.TextColor(tok.Text))
+			ui.Text(func() string {
+				return fmt.Sprintf("Prompt 缓存命中率：%.1f%%", store.Trace.Get().CacheHitRate*100)
+			}).Style(s.FontSize(float32(tok.TextBody)), s.FontFeatures("tnum"), s.TextColor(tok.Text))
 		})
 	}
 }
@@ -487,11 +516,11 @@ func renderWriteOnlySecretFieldZH(
 				s.FontSize(float32(tok.TextBody)),
 				s.TextColor(tok.Text),
 			)
-			if configured != nil && configured.Get() {
+			ui.Show(func() bool { return configured != nil && configured.Get() }, func() {
 				components.Badge("已配置", components.BadgeSuccess)
-			} else {
+			}, func() {
 				components.Badge("未配置", components.BadgeNeutral)
-			}
+			})
 		})
 		ui.Row().Style(
 			s.Width(s.Fill),
@@ -520,7 +549,7 @@ func renderWriteOnlySecretFieldZH(
 					configured.Set(true)
 				}
 			})
-			if onClear != nil && configured != nil && configured.Get() {
+			ui.Show(func() bool { return onClear != nil && configured != nil && configured.Get() }, func() {
 				components.ButtonWith("清除", components.ButtonOptions{
 					Variant: components.ButtonGhost,
 				}).OnClick(func() {
@@ -528,7 +557,7 @@ func renderWriteOnlySecretFieldZH(
 					draft.Set("")
 					configured.Set(false)
 				})
-			}
+			})
 		})
 	})
 }

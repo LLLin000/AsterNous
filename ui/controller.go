@@ -369,15 +369,19 @@ func (c *LiveController) TestConnection(ctx context.Context, st SettingsState) (
 	key := c.effectiveAPIKey()
 	if key == "" && !isLocalModelEndpoint(st.BaseURL) {
 		err := errNoAPIKey
-		c.store.ConnStatus.Set("error")
-		c.store.ConnError.Set(err.Error())
+		c.postFn()(func() {
+			c.store.ConnStatus.Set("error")
+			c.store.ConnError.Set(err.Error())
+		})
 		return 0, err
 	}
 	base := strings.TrimRight(strings.TrimSpace(st.BaseURL), "/")
 	if base == "" {
 		err := errors.New("base URL is required")
-		c.store.ConnStatus.Set("error")
-		c.store.ConnError.Set(err.Error())
+		c.postFn()(func() {
+			c.store.ConnStatus.Set("error")
+			c.store.ConnError.Set(err.Error())
+		})
 		return 0, err
 	}
 	probeURL := base + "/models"
@@ -385,8 +389,10 @@ func (c *LiveController) TestConnection(ctx context.Context, st SettingsState) (
 	defer cancel()
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, probeURL, nil)
 	if err != nil {
-		c.store.ConnStatus.Set("error")
-		c.store.ConnError.Set(err.Error())
+		c.postFn()(func() {
+			c.store.ConnStatus.Set("error")
+			c.store.ConnError.Set(err.Error())
+		})
 		return 0, err
 	}
 	if key != "" {
@@ -404,20 +410,26 @@ func (c *LiveController) TestConnection(ctx context.Context, st SettingsState) (
 	resp, err := (&http.Client{Timeout: 10 * time.Second}).Do(req)
 	latency := time.Since(start).Milliseconds()
 	if err != nil {
-		c.store.ConnStatus.Set("error")
-		c.store.ConnError.Set(err.Error())
+		c.postFn()(func() {
+			c.store.ConnStatus.Set("error")
+			c.store.ConnError.Set(err.Error())
+		})
 		return latency, err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		err := fmt.Errorf("HTTP %d from %s", resp.StatusCode, probeURL)
-		c.store.ConnStatus.Set("error")
-		c.store.ConnError.Set(err.Error())
+		c.postFn()(func() {
+			c.store.ConnStatus.Set("error")
+			c.store.ConnError.Set(err.Error())
+		})
 		return latency, err
 	}
-	c.store.ConnStatus.Set("connected")
-	c.store.ConnLatencyMs.Set(latency)
-	c.store.ConnError.Set("")
+	c.postFn()(func() {
+		c.store.ConnStatus.Set("connected")
+		c.store.ConnLatencyMs.Set(latency)
+		c.store.ConnError.Set("")
+	})
 	return latency, nil
 }
 

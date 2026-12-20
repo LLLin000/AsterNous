@@ -14,6 +14,8 @@ import (
 	"github.com/eino-contrib/jsonschema"
 
 	"github.com/LLLin000/AsterCore/asterviz"
+	"github.com/LLLin000/AsterCore/asterviz/ir"
+	"github.com/LLLin000/AsterCore/asterviz/registry"
 	"github.com/LLLin000/AsterNous/pkg/asterml"
 	"github.com/LLLin000/AsterNous/pkg/compaction"
 	"github.com/LLLin000/AsterNous/pkg/control"
@@ -201,6 +203,7 @@ type ReadTool struct {
 	Router          *source.Router
 	Doc             *tx.LiveDocument
 	Docs            host.DocumentHost
+	Viz             host.VizHost
 	Workspace       host.WorkspaceHost
 	WorkspaceLedger *WorkspaceLedger
 	Skills          *skills.Registry
@@ -209,12 +212,31 @@ type ReadTool struct {
 	Telemetry       *toolTelemetry
 }
 
+func (t *ReadTool) sceneIRHost() (host.SceneIRHost, bool) {
+	if t.Viz != nil {
+		if sir, ok := t.Viz.(host.SceneIRHost); ok {
+			return sir, true
+		}
+	}
+	if t.Docs != nil {
+		if sir, ok := t.Docs.(host.SceneIRHost); ok {
+			return sir, true
+		}
+	}
+	if t.Workspace != nil {
+		if sir, ok := t.Workspace.(host.SceneIRHost); ok {
+			return sir, true
+		}
+	}
+	return nil, false
+}
+
 func (t *ReadTool) Info(context.Context) (*schema.ToolInfo, error) {
 	return &schema.ToolInfo{
 		Name: "read",
-		Desc: "Unified read over sources and workspace state. Valid URI formats: source://search/web?q=<query> (Exa web search), source://search/lit?q=<query> (PubMed/EuropePMC/OpenAlex), source://ref-xxx, skill://index, skill://<name>, ledger://current (or open_questions|decisions|evidence|constraints|facts), doi://<doi>, pmid://<pmid>, pmc://<pmcid>, vault://<relpath>, vault://index, asterml://current/{raw|objects|graph|schedule|assess}, cmd://list, calendar://..., pantry://..., vivarium://..., timer://active, mcp://..., rrid://..., pubchem://..., https://...",
+		Desc: "Unified read over sources and workspace state. Valid URI formats: source://search/web?q=<query> (Exa web search), source://search/lit?q=<query> (PubMed/EuropePMC/OpenAlex), source://ref-xxx, skill://index, skill://<name>, ledger://current (or open_questions|decisions|evidence|constraints|facts), doi://<doi>, pmid://<pmid>, pmc://<pmcid>, vault://<relpath>, vault://index, asterml://current/{raw|objects|graph|schedule|assess}, scene://<id>, viz://<id>, cmd://list, calendar://..., pantry://..., vivarium://..., timer://active, mcp://..., rrid://..., pubchem://..., https://...",
 		ParamsOneOf: schema.NewParamsOneOfByParams(map[string]*schema.ParameterInfo{
-			"uri":     {Type: schema.String, Required: true, Desc: "Valid URI formats: source://search/web?q=<query> (Exa web search), source://search/lit?q=<query> (PubMed/EuropePMC/OpenAlex), source://ref-xxx, skill://index, skill://<name>, ledger://{current|open_questions|decisions|evidence|constraints|facts}, doi://<doi>, pmid://<pmid>, pmc://<pmcid>, vault://<relpath>, vault://index, asterml://current/{raw|objects|graph|schedule|assess}, cmd://{list|describe/<id>}, calendar://{today|upcoming|date/YYYY-MM-DD|range|all}, pantry://{all|low|expiring|expired|matched|search?q=...}, vivarium://{all|cages|alerts}, timer://active, mcp://..., rrid://..., pubchem://..., https://..."},
+			"uri":     {Type: schema.String, Required: true, Desc: "Valid URI formats: source://search/web?q=<query> (Exa web search), source://search/lit?q=<query> (PubMed/EuropePMC/OpenAlex), source://ref-xxx, skill://index, skill://<name>, ledger://{current|open_questions|decisions|evidence|constraints|facts}, doi://<doi>, pmid://<pmid>, pmc://<pmcid>, vault://<relpath>, vault://index, asterml://current/{raw|objects|graph|schedule|assess}, scene://<id>, viz://<id>, cmd://{list|describe/<id>}, calendar://{today|upcoming|date/YYYY-MM-DD|range|all}, pantry://{all|low|expiring|expired|matched|search?q=...}, vivarium://{all|cages|alerts}, timer://active, mcp://..., rrid://..., pubchem://..., https://..."},
 			"section": {Type: schema.String, Desc: "Section heading to read within the resource"},
 			"offset":  {Type: schema.Integer, Desc: "Line/record offset"},
 			"limit":   {Type: schema.Integer, Desc: "Maximum lines/records to return"},
@@ -295,6 +317,39 @@ func (t *ReadTool) InvokableRun(ctx context.Context, argsJSON string, _ ...tool.
 			err = codedErr("WORKSPACE_UNAVAILABLE", "workspace host is not attached", "attach host.WorkspaceHost to read calendar/pantry/vivarium/timer/vault://index")
 		}
 		if err != nil {
+			return "", t.Telemetry.record("read", argsJSON, start, err)
+		}
+		if t.SpillMaxByte > 0 && len(out) > t.SpillMaxByte {
+			reduced, _, rerr := compaction.ReduceToolResult("read", out, t.SpillMaxByte, func(body string) (string, error) {
+				return req.URI, nil
+			})
+			if rerr == nil {
+				out = reduced
+			}
+		}
+		return out, t.Telemetry.record("read", argsJSON, start, nil)
+	}
+
+	if strings.HasPrefix(req.URI, "scene://") || strings.HasPrefix(req.URI, "viz://") {
+		var sceneID string
+		if strings.HasPrefix(req.URI, "scene://") {
+			sceneID = strings.TrimPrefix(req.URI, "scene://")
+		} else {
+			sceneID = strings.TrimPrefix(req.URI, "viz://")
+		}
+		sceneID = strings.Trim(strings.TrimSpace(sceneID), "/")
+		if sceneID == "" {
+			return "", t.Telemetry.record("read", argsJSON, start, codedErr("INVALID_URI", fmt.Sprintf("missing scene id in %q", req.URI), "use scene://<id> or viz://<id>"))
+		}
+		sir, ok := t.sceneIRHost()
+		if !ok {
+			return "", t.Telemetry.record("read", argsJSON, start, codedErr("SCENE_IR_UNAVAILABLE", "host does not implement SceneIRHost", "attach an astercore host implementing host.SceneIRHost"))
+		}
+		out, err := sir.GetSceneIR(sceneID)
+		if err != nil {
+			if strings.Contains(err.Error(), "unknown scene_id") {
+				return "", t.Telemetry.record("read", argsJSON, start, codedErr("UNKNOWN_SCENE", err.Error(), "compose the scene first with viz(action=\"compose\")"))
+			}
 			return "", t.Telemetry.record("read", argsJSON, start, err)
 		}
 		if t.SpillMaxByte > 0 && len(out) > t.SpillMaxByte {
@@ -581,16 +636,28 @@ func (t *VizTool) Info(context.Context) (*schema.ToolInfo, error) {
 		"properties": map[string]any{
 			"action": map[string]any{
 				"type":        "string",
-				"enum":        []string{"catalog", "schema", "compose", "patch", "compile_to"},
-				"description": "catalog=list components, schema=describe spec format, compose=create scene from spec, patch=set an input/state value, compile_to=project scene to asterml",
+				"enum":        []string{"catalog", "schema", "compose", "patch", "compile_to", "get", "patch_ir"},
+				"description": "catalog=list components, schema=describe spec format, compose=create scene from spec, patch=set an input/state value, compile_to=project scene to asterml, get=read canonical DocumentIR, patch_ir=apply ID-addressed IR patch_batch",
 			},
 			"scene_id": map[string]any{
 				"type":        "string",
-				"description": "Scene identifier (required for compose/patch/compile_to)",
+				"description": "Scene identifier (required for compose/patch/compile_to/get/patch_ir)",
 			},
 			"component": map[string]any{
 				"type":        "string",
 				"description": "Component name for catalog/schema queries, e.g. plate_grid, calculator",
+			},
+			"tier": map[string]any{
+				"type":        "string",
+				"description": "Optional catalog filter: L1, L2, L3, custom, generated, or all",
+			},
+			"include_advanced": map[string]any{
+				"type":        "boolean",
+				"description": "When true, catalog includes L1/L2 primitives in addition to default L3/custom/generated items",
+			},
+			"patch_batch": map[string]any{
+				"type":        "object",
+				"description": "ID-addressed ir.PatchBatch ({expect_rev, author, ops}) for patch_ir action",
 			},
 			"spec": specSchema,
 			"input_id": map[string]any{
@@ -617,7 +684,7 @@ func (t *VizTool) Info(context.Context) (*schema.ToolInfo, error) {
 	}
 	return &schema.ToolInfo{
 		Name:        "viz",
-		Desc:        "AsterViz v2 declarative scientific canvas (catalog, schema, compose, patch, compile_to)",
+		Desc:        "AsterViz v2 declarative scientific canvas (catalog, schema, compose, patch, compile_to, get, patch_ir)",
 		ParamsOneOf: schema.NewParamsOneOfByJSONSchema(&js),
 	}, nil
 }
@@ -627,18 +694,98 @@ func (t *VizTool) publishScene(sceneID, out string) {
 		sid, tid := t.Telemetry.activeTurn()
 		var meta struct {
 			Revision uint64 `json:"revision"`
+			Rev      uint64 `json:"rev"`
 		}
 		_ = json.Unmarshal([]byte(out), &meta)
+		rev := meta.Revision
+		if rev == 0 {
+			rev = meta.Rev
+		}
 		t.Telemetry.Bus.Publish(control.HarnessEvent{
 			Kind:          control.EventSceneUpdated,
 			SessionID:     sid,
 			TurnID:        tid,
 			ToolName:      "viz",
 			SceneID:       sceneID,
-			SceneRevision: meta.Revision,
+			SceneRevision: rev,
 			SceneJSON:     out,
 		})
 	}
+}
+
+func vizCatalogActions() []string {
+	return []string{"catalog", "schema", "compose", "patch", "compile_to", "get", "patch_ir"}
+}
+
+func filterRegistryItems(reg *registry.Registry, tier string, includeAdvanced bool) ([]*ir.ComponentDef, error) {
+	norm := strings.TrimSpace(tier)
+	if norm == "" {
+		return reg.PickerItems(includeAdvanced), nil
+	}
+	switch strings.ToUpper(norm) {
+	case "L1":
+		return reg.ListByTier(ir.TierL1), nil
+	case "L2":
+		return reg.ListByTier(ir.TierL2), nil
+	case "L3":
+		return reg.ListByTier(ir.TierL3), nil
+	case "CUSTOM":
+		return reg.ListByOrigin(ir.OriginCustom), nil
+	case "GENERATED":
+		return reg.ListByOrigin(ir.OriginGenerated), nil
+	case "ALL":
+		return reg.List(), nil
+	default:
+		return nil, codedErr("INVALID_ARGS", fmt.Sprintf("unsupported tier filter %q", tier), "use one of L1, L2, L3, custom, generated, all")
+	}
+}
+
+func compactRegistryCatalogItems(defs []*ir.ComponentDef) []map[string]any {
+	items := make([]map[string]any, 0, len(defs))
+	for _, d := range defs {
+		if d == nil {
+			continue
+		}
+		entry := map[string]any{
+			"id":       d.ID,
+			"version":  d.Version,
+			"origin":   d.Origin,
+			"tier":     d.Tier,
+			"category": d.Category,
+			"title":    d.Title,
+		}
+		if d.Subtitle != "" {
+			entry["subtitle"] = d.Subtitle
+		}
+		if len(d.Slots) > 0 {
+			names := make([]string, len(d.Slots))
+			for i, sl := range d.Slots {
+				names[i] = sl.Name
+			}
+			entry["slots"] = names
+		}
+		if len(d.LockedFields) > 0 {
+			entry["locked_fields"] = append([]string(nil), d.LockedFields...)
+		}
+		items = append(items, entry)
+	}
+	return items
+}
+
+func enrichCatalogWithRegistry(obj map[string]any, tier string, includeAdvanced bool) error {
+	reg := registry.DefaultRegistry()
+	defs, err := filterRegistryItems(reg, tier, includeAdvanced)
+	if err != nil {
+		return err
+	}
+	obj["actions"] = vizCatalogActions()
+	obj["catalog_summary"] = reg.CatalogPromptSummary()
+	obj["registry_items"] = compactRegistryCatalogItems(defs)
+	obj["include_advanced"] = includeAdvanced
+	if strings.TrimSpace(tier) != "" {
+		obj["tier_filter"] = strings.TrimSpace(tier)
+	}
+	return nil
 }
 
 func (t *VizTool) InvokableRun(_ context.Context, argsJSON string, _ ...tool.Option) (string, error) {
@@ -647,13 +794,16 @@ func (t *VizTool) InvokableRun(_ context.Context, argsJSON string, _ ...tool.Opt
 	}
 	start := time.Now()
 	var req struct {
-		Action    string             `json:"action"`
-		SceneID   string             `json:"scene_id"`
-		Component string             `json:"component"`
-		Spec      *scimath.SceneSpec `json:"spec"`
-		InputID   string             `json:"input_id"`
-		StateID   string             `json:"state_id"`
-		Value     any                `json:"value"`
+		Action          string             `json:"action"`
+		SceneID         string             `json:"scene_id"`
+		Component       string             `json:"component"`
+		Tier            string             `json:"tier"`
+		IncludeAdvanced bool               `json:"include_advanced"`
+		PatchBatch      json.RawMessage    `json:"patch_batch"`
+		Spec            *scimath.SceneSpec `json:"spec"`
+		InputID         string             `json:"input_id"`
+		StateID         string             `json:"state_id"`
+		Value           any                `json:"value"`
 	}
 	if err := json.Unmarshal([]byte(argsJSON), &req); err != nil {
 		return "", t.Telemetry.record("viz", argsJSON, start, codedErr("INVALID_ARGS", "malformed JSON arguments: "+err.Error(), `resend viz args as {"action":"catalog"}`))
@@ -689,32 +839,95 @@ func (t *VizTool) InvokableRun(_ context.Context, argsJSON string, _ ...tool.Opt
 						return nil
 					}
 					if it := findMatch("components"); it != nil {
-						b, _ := json.Marshal(map[string]any{"actions": []string{"catalog", "schema", "compose", "patch", "compile_to"}, "component": req.Component, "component_info": it})
+						b, _ := json.Marshal(map[string]any{"actions": vizCatalogActions(), "component": req.Component, "component_info": it})
 						return string(b), t.Telemetry.record("viz", argsJSON, start, nil)
 					}
 					if it := findMatch("doc_modules"); it != nil {
-						b, _ := json.Marshal(map[string]any{"actions": []string{"catalog", "schema", "compose", "patch", "compile_to"}, "component": req.Component, "component_info": it})
+						b, _ := json.Marshal(map[string]any{"actions": vizCatalogActions(), "component": req.Component, "component_info": it})
+						return string(b), t.Telemetry.record("viz", argsJSON, start, nil)
+					}
+					if def, ok := registry.DefaultRegistry().Get(req.Component); ok {
+						b, _ := json.Marshal(map[string]any{"actions": vizCatalogActions(), "component": req.Component, "component_info": def})
 						return string(b), t.Telemetry.record("viz", argsJSON, start, nil)
 					}
 					return "", t.Telemetry.record("viz", argsJSON, start, codedErr("UNKNOWN_COMPONENT", fmt.Sprintf("unknown component %q", req.Component), "call viz catalog without component for the full list"))
 				}
-				return raw, t.Telemetry.record("viz", argsJSON, start, nil)
+				if err := enrichCatalogWithRegistry(obj, req.Tier, req.IncludeAdvanced); err != nil {
+					return "", t.Telemetry.record("viz", argsJSON, start, err)
+				}
+				b, err := json.Marshal(obj)
+				if err != nil {
+					return "", t.Telemetry.record("viz", argsJSON, start, err)
+				}
+				return string(b), t.Telemetry.record("viz", argsJSON, start, nil)
 			}
 			if req.Component != "" {
 				var items []map[string]any
 				_ = json.Unmarshal([]byte(raw), &items)
 				for _, it := range items {
 					if name, _ := it["name"].(string); strings.EqualFold(name, req.Component) {
-						b, _ := json.Marshal(map[string]any{"actions": []string{"catalog", "schema", "compose", "patch", "compile_to"}, "component": req.Component, "component_info": it})
+						b, _ := json.Marshal(map[string]any{"actions": vizCatalogActions(), "component": req.Component, "component_info": it})
 						return string(b), t.Telemetry.record("viz", argsJSON, start, nil)
 					}
+				}
+				if def, ok := registry.DefaultRegistry().Get(req.Component); ok {
+					b, _ := json.Marshal(map[string]any{"actions": vizCatalogActions(), "component": req.Component, "component_info": def})
+					return string(b), t.Telemetry.record("viz", argsJSON, start, nil)
 				}
 				return "", t.Telemetry.record("viz", argsJSON, start, codedErr("UNKNOWN_COMPONENT", fmt.Sprintf("unknown component %q", req.Component), "call viz catalog without component for the full list"))
 			}
 			var items any
 			_ = json.Unmarshal([]byte(raw), &items)
-			b, _ := json.Marshal(map[string]any{"actions": []string{"catalog", "schema", "compose", "patch", "compile_to"}, "components": items})
+			respObj := map[string]any{"actions": vizCatalogActions(), "components": items}
+			if err := enrichCatalogWithRegistry(respObj, req.Tier, req.IncludeAdvanced); err != nil {
+				return "", t.Telemetry.record("viz", argsJSON, start, err)
+			}
+			b, _ := json.Marshal(respObj)
 			return string(b), t.Telemetry.record("viz", argsJSON, start, nil)
+		case "get":
+			if strings.TrimSpace(req.SceneID) == "" {
+				return "", t.Telemetry.record("viz", argsJSON, start, codedErr("INVALID_ARGS", "scene_id is required for get", "set scene_id to an existing scene identifier"))
+			}
+			sir, ok := t.Viz.(host.SceneIRHost)
+			if !ok {
+				return "", t.Telemetry.record("viz", argsJSON, start, codedErr("SCENE_IR_UNAVAILABLE", "host does not implement SceneIRHost", "attach an astercore host implementing host.SceneIRHost"))
+			}
+			out, err := sir.GetSceneIR(req.SceneID)
+			if err != nil {
+				if strings.Contains(err.Error(), "unknown scene_id") {
+					return "", t.Telemetry.record("viz", argsJSON, start, codedErr("UNKNOWN_SCENE", err.Error(), "compose the scene first with action compose"))
+				}
+				return "", t.Telemetry.record("viz", argsJSON, start, err)
+			}
+			return out, t.Telemetry.record("viz", argsJSON, start, nil)
+		case "patch_ir":
+			if strings.TrimSpace(req.SceneID) == "" {
+				return "", t.Telemetry.record("viz", argsJSON, start, codedErr("INVALID_ARGS", "scene_id is required for patch_ir", "set scene_id and patch_batch"))
+			}
+			batchStr := strings.TrimSpace(string(req.PatchBatch))
+			if batchStr == "" || batchStr == "null" {
+				return "", t.Telemetry.record("viz", argsJSON, start, codedErr("INVALID_ARGS", "patch_batch is required for patch_ir", "provide patch_batch as {expect_rev, author, ops}"))
+			}
+			sir, ok := t.Viz.(host.SceneIRHost)
+			if !ok {
+				return "", t.Telemetry.record("viz", argsJSON, start, codedErr("SCENE_IR_UNAVAILABLE", "host does not implement SceneIRHost", "attach an astercore host implementing host.SceneIRHost"))
+			}
+			out, err := sir.ApplyScenePatch(req.SceneID, batchStr)
+			if err != nil {
+				msg := err.Error()
+				switch {
+				case strings.Contains(msg, "unknown scene_id"):
+					return "", t.Telemetry.record("viz", argsJSON, start, codedErr("UNKNOWN_SCENE", msg, "compose the scene first with action compose"))
+				case strings.Contains(msg, "REV_CONFLICT"):
+					return "", t.Telemetry.record("viz", argsJSON, start, codedErr("REV_CONFLICT", msg, "re-read the scene IR via read scene://<id> or viz(action=\"get\") and retry with the current rev"))
+				case strings.Contains(msg, "scientific_locked"):
+					return "", t.Telemetry.record("viz", argsJSON, start, codedErr("SCIENTIFIC_LOCKED", msg, "do not mutate scientific_locked fields via patch_ir; inspect locked_fields returned by get"))
+				default:
+					return "", t.Telemetry.record("viz", argsJSON, start, codedErr("VIZ_PATCH_ERROR", msg, "fix patch_batch ops to match the component schema and re-read IR if needed"))
+				}
+			}
+			t.publishScene(req.SceneID, out)
+			return out, t.Telemetry.record("viz", argsJSON, start, nil)
 		case "schema":
 			raw, err := t.Viz.Schema(req.Component)
 			if err != nil {
@@ -796,7 +1009,7 @@ func (t *VizTool) InvokableRun(_ context.Context, argsJSON string, _ ...tool.Opt
 			b, _ := json.Marshal(map[string]any{"scene_id": req.SceneID, "asterml": aml})
 			return string(b), t.Telemetry.record("viz", argsJSON, start, nil)
 		default:
-			return "", t.Telemetry.record("viz", argsJSON, start, codedErr("INVALID_ARGS", fmt.Sprintf("unsupported viz action %q", req.Action), "use one of catalog, schema, compose, patch, compile_to"))
+			return "", t.Telemetry.record("viz", argsJSON, start, codedErr("INVALID_ARGS", fmt.Sprintf("unsupported viz action %q", req.Action), "use one of catalog, schema, compose, patch, compile_to, get, patch_ir"))
 		}
 	}
 
@@ -806,14 +1019,29 @@ func (t *VizTool) InvokableRun(_ context.Context, argsJSON string, _ ...tool.Opt
 		if req.Component != "" {
 			for _, c := range cat.Components {
 				if strings.EqualFold(c.Name, req.Component) {
-					b, _ := json.Marshal(map[string]any{"actions": []string{"catalog", "schema", "compose", "patch", "compile_to"}, "component": req.Component, "component_info": c})
+					b, _ := json.Marshal(map[string]any{"actions": vizCatalogActions(), "component": req.Component, "component_info": c})
 					return string(b), t.Telemetry.record("viz", argsJSON, start, nil)
 				}
 			}
+			if def, ok := registry.DefaultRegistry().Get(req.Component); ok {
+				b, _ := json.Marshal(map[string]any{"actions": vizCatalogActions(), "component": req.Component, "component_info": def})
+				return string(b), t.Telemetry.record("viz", argsJSON, start, nil)
+			}
 			return "", t.Telemetry.record("viz", argsJSON, start, codedErr("UNKNOWN_COMPONENT", fmt.Sprintf("unknown component %q", req.Component), "call viz catalog without component for the full list"))
 		}
-		b, _ := json.Marshal(cat)
+		catBytes, _ := json.Marshal(cat)
+		var obj map[string]any
+		_ = json.Unmarshal(catBytes, &obj)
+		if obj == nil {
+			obj = map[string]any{}
+		}
+		if err := enrichCatalogWithRegistry(obj, req.Tier, req.IncludeAdvanced); err != nil {
+			return "", t.Telemetry.record("viz", argsJSON, start, err)
+		}
+		b, _ := json.Marshal(obj)
 		return string(b), t.Telemetry.record("viz", argsJSON, start, nil)
+	case "get", "patch_ir":
+		return "", t.Telemetry.record("viz", argsJSON, start, codedErr("SCENE_IR_UNAVAILABLE", "host does not implement SceneIRHost", "attach an astercore host implementing host.SceneIRHost"))
 	case "schema":
 		if req.Component != "" {
 			b, err := asterviz.ComponentSchemaJSON(req.Component)

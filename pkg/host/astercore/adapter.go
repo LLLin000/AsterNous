@@ -5,16 +5,21 @@
 package astercore
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 
 	"github.com/LLLin000/AsterCore/astercmd"
 	"github.com/LLLin000/AsterCore/asterdoc"
 	"github.com/LLLin000/AsterCore/asterviz"
+	"github.com/LLLin000/AsterCore/asterviz/ir"
+	"github.com/LLLin000/AsterCore/asterviz/registry"
 	corescimath "github.com/LLLin000/AsterCore/scimath"
 
 	"github.com/LLLin000/AsterNous/pkg/asterml"
@@ -29,16 +34,18 @@ type coreHost struct {
 	fallback *host.Host
 	mu       sync.RWMutex
 	scenes   map[string]*asterviz.InteractiveScene
+	sceneIRs map[string]*ir.DocumentIR
 }
 
 var (
-	_ host.DocumentHost   = (*coreHost)(nil)
-	_ host.ComputeHost    = (*coreHost)(nil)
-	_ host.VizHost        = (*coreHost)(nil)
-	_ host.StateVizHost   = (*coreHost)(nil)
-	_ host.SceneStoreHost = (*coreHost)(nil)
+	_ host.DocumentHost    = (*coreHost)(nil)
+	_ host.ComputeHost     = (*coreHost)(nil)
+	_ host.VizHost         = (*coreHost)(nil)
+	_ host.StateVizHost    = (*coreHost)(nil)
+	_ host.SceneStoreHost  = (*coreHost)(nil)
 	_ host.SceneMutateHost = (*coreHost)(nil)
-	_ host.WorkspaceHost  = (*coreHost)(nil)
+	_ host.SceneIRHost     = (*coreHost)(nil)
+	_ host.WorkspaceHost   = (*coreHost)(nil)
 )
 
 func (h *coreHost) SnapshotScenes() ([]byte, error) {
@@ -71,12 +78,16 @@ func (h *coreHost) RestoreScenes(raw []byte) error {
 	if h.scenes == nil {
 		h.scenes = make(map[string]*asterviz.InteractiveScene)
 	}
+	if h.sceneIRs == nil {
+		h.sceneIRs = make(map[string]*ir.DocumentIR)
+	}
 	for id, spec := range m {
 		sc, err := asterviz.ComposeInteractiveScene(id, spec)
 		if err != nil {
 			return fmt.Errorf("restore scene %s: %w", id, err)
 		}
 		h.scenes[id] = sc
+		delete(h.sceneIRs, id)
 	}
 	return nil
 }
@@ -97,6 +108,7 @@ func NewHost(doc *tx.LiveDocument, gate *tx.HarnessGate) *host.Host {
 		gate:     gate,
 		fallback: standalone.NewHost(doc, gate),
 		scenes:   make(map[string]*asterviz.InteractiveScene),
+		sceneIRs: make(map[string]*ir.DocumentIR),
 	}
 	return &host.Host{Docs: h, Compute: h, Viz: h, Workspace: h}
 }
@@ -440,7 +452,11 @@ func (h *coreHost) ReplaceSceneSnapshot(sceneID string, snapshotJSON []byte) (st
 	if h.scenes == nil {
 		h.scenes = make(map[string]*asterviz.InteractiveScene)
 	}
+	if h.sceneIRs == nil {
+		h.sceneIRs = make(map[string]*ir.DocumentIR)
+	}
 	h.scenes[sceneID] = sc
+	delete(h.sceneIRs, sceneID)
 	h.mu.Unlock()
 	b, err := sc.SnapshotJSON()
 	if err != nil {
@@ -456,7 +472,11 @@ func (h *coreHost) Compose(sceneID string, specJSON json.RawMessage) (string, er
 	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	if h.sceneIRs == nil {
+		h.sceneIRs = make(map[string]*ir.DocumentIR)
+	}
 	h.scenes[sceneID] = sc
+	delete(h.sceneIRs, sceneID)
 	b, err := sc.SnapshotJSON()
 	return string(b), err
 }
@@ -468,6 +488,7 @@ func (h *coreHost) Patch(sceneID, inputID string, value float64) (string, error)
 		if err := sc.PatchInput(inputID, value); err != nil {
 			return "", err
 		}
+		h.syncSceneIRStateLocked(sceneID, inputID, value)
 		b, err := sc.SnapshotJSON()
 		return string(b), err
 	}
@@ -481,6 +502,7 @@ func (h *coreHost) PatchState(sceneID, stateID string, value any) (string, error
 		if err := sc.PatchState(stateID, value); err != nil {
 			return "", err
 		}
+		h.syncSceneIRStateLocked(sceneID, stateID, value)
 		b, err := sc.SnapshotJSON()
 		return string(b), err
 	}
@@ -497,4 +519,742 @@ func (h *coreHost) CompileToAsterML(sceneID string) (string, error) {
 		return sc.CompileToAsterML()
 	}
 	return h.fallback.Viz.CompileToAsterML(sceneID)
+}
+
+// --- SceneIRHost ---
+// Self-contained canonical DocumentIR validation and patch application using
+// AsterCore/asterviz/ir + registry.DefaultRegistry(). Can delegate to
+// AsterCore/asterviz/runtime.Runtime once that package lands.
+
+func (h *coreHost) GetSceneIR(sceneID string) (string, error) {
+	sceneID = strings.TrimSpace(sceneID)
+	if sceneID == "" {
+		return "", fmt.Errorf("scene_id is required")
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	doc, err := h.ensureSceneIRLocked(sceneID)
+	if err != nil {
+		return "", err
+	}
+	return formatSceneIRResponse(doc, registry.DefaultRegistry(), nil)
+}
+
+func (h *coreHost) ApplyScenePatch(sceneID string, patchBatchJSON string) (string, error) {
+	sceneID = strings.TrimSpace(sceneID)
+	if sceneID == "" {
+		return "", fmt.Errorf("scene_id is required")
+	}
+	var batch ir.PatchBatch
+	dec := json.NewDecoder(bytes.NewReader([]byte(patchBatchJSON)))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&batch); err != nil {
+		return "", fmt.Errorf("INVALID_PATCH_BATCH: %w", err)
+	}
+	if err := dec.Decode(&struct{}{}); err != io.EOF {
+		return "", fmt.Errorf("INVALID_PATCH_BATCH: unexpected trailing data")
+	}
+	if err := ir.ValidateBatchEnvelope(batch); err != nil {
+		return "", fmt.Errorf("INVALID_PATCH_BATCH: %w", err)
+	}
+
+	reg := registry.DefaultRegistry()
+
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	cur, err := h.ensureSceneIRLocked(sceneID)
+	if err != nil {
+		return "", err
+	}
+	if batch.ExpectRev != nil && *batch.ExpectRev != cur.Rev {
+		return "", fmt.Errorf("REV_CONFLICT: scene %q is at rev %d, expected %d", sceneID, cur.Rev, *batch.ExpectRev)
+	}
+
+	next := cur.Clone()
+	changedNodeSet := map[string]bool{}
+	changedFields := make([]string, 0, len(batch.Ops))
+
+	for i, op := range batch.Ops {
+		if err := validateAndApplyIROp(next, reg, batch.Author, op, changedNodeSet, &changedFields); err != nil {
+			return "", fmt.Errorf("op[%d] (%s): %w", i, op.Op, err)
+		}
+	}
+
+	rep := ir.ValidateDocumentIR(next, reg.Get)
+	if !rep.OK() {
+		return "", fmt.Errorf("IR_VALIDATION_FAILED: %s", rep.Error())
+	}
+
+	prevRev := cur.Rev
+	next.Rev = prevRev + 1
+	h.sceneIRs[sceneID] = next
+
+	changedNodes := make([]string, 0, len(changedNodeSet))
+	for id := range changedNodeSet {
+		changedNodes = append(changedNodes, id)
+	}
+	sort.Strings(changedNodes)
+
+	summary := map[string]any{
+		"applied_ops":    len(batch.Ops),
+		"author":         batch.Author,
+		"changed_fields": changedFields,
+		"changed_nodes":  changedNodes,
+		"prev_rev":       prevRev,
+		"rev":            next.Rev,
+	}
+	return formatSceneIRResponse(next, reg, summary)
+}
+
+func (h *coreHost) ensureSceneIRLocked(sceneID string) (*ir.DocumentIR, error) {
+	if h.sceneIRs == nil {
+		h.sceneIRs = make(map[string]*ir.DocumentIR)
+	}
+	if doc := h.sceneIRs[sceneID]; doc != nil {
+		return doc, nil
+	}
+	sc := h.scenes[sceneID]
+	if sc == nil {
+		return nil, fmt.Errorf("unknown scene_id %q", sceneID)
+	}
+	doc := liftInteractiveSceneToIR(sceneID, sc, registry.DefaultRegistry())
+	h.sceneIRs[sceneID] = doc
+	return doc, nil
+}
+
+func (h *coreHost) syncSceneIRStateLocked(sceneID, stateID string, value any) {
+	doc := h.sceneIRs[sceneID]
+	if doc == nil {
+		return
+	}
+	for i := range doc.StateDecls {
+		if doc.StateDecls[i].ID == stateID {
+			doc.StateDecls[i].Value = value
+			doc.Rev++
+			return
+		}
+	}
+}
+
+func liftInteractiveSceneToIR(sceneID string, sc *asterviz.InteractiveScene, reg *registry.Registry) *ir.DocumentIR {
+	rev := sc.Revision
+	if rev == 0 {
+		rev = 1
+	}
+	docID := safeIRID(sceneID, "scene")
+	doc := &ir.DocumentIR{
+		SchemaVersion: ir.SchemaVersionV1,
+		ID:            docID,
+		Title:         sc.Spec.Title,
+		Rev:           rev,
+		Nodes:         make(map[string]*ir.ComponentInstance),
+	}
+
+	seenState := map[string]bool{}
+	for _, st := range sc.Spec.State {
+		if !ir.IsValidID(st.ID) || seenState[st.ID] {
+			continue
+		}
+		seenState[st.ID] = true
+		decl := ir.StateDecl{
+			ID:        st.ID,
+			Label:     st.Label,
+			Type:      normalizeIRStateType(string(st.Type)),
+			Value:     st.Value,
+			Unit:      st.Unit,
+			Options:   append([]string(nil), st.Options...),
+			Ephemeral: st.Ephemeral,
+		}
+		if st.Min != 0 {
+			v := st.Min
+			decl.Min = &v
+		}
+		if st.Max != 0 {
+			v := st.Max
+			decl.Max = &v
+		}
+		if st.Step != 0 {
+			v := st.Step
+			decl.Step = &v
+		}
+		doc.StateDecls = append(doc.StateDecls, decl)
+	}
+	for _, in := range sc.Spec.Inputs {
+		if !ir.IsValidID(in.ID) || seenState[in.ID] {
+			continue
+		}
+		seenState[in.ID] = true
+		stType := ir.StateNumber
+		if in.Unit != "" {
+			stType = ir.StateQuantity
+		}
+		decl := ir.StateDecl{
+			ID:    in.ID,
+			Label: in.Label,
+			Type:  stType,
+			Value: in.Value,
+			Unit:  in.Unit,
+		}
+		if in.Min != 0 {
+			v := in.Min
+			decl.Min = &v
+		}
+		if in.Max != 0 {
+			v := in.Max
+			decl.Max = &v
+		}
+		if in.Step != 0 {
+			v := in.Step
+			decl.Step = &v
+		}
+		doc.StateDecls = append(doc.StateDecls, decl)
+	}
+
+	for _, d := range sc.Spec.Derived {
+		if !ir.IsValidID(d.ID) || strings.TrimSpace(d.Expr) == "" {
+			continue
+		}
+		doc.DerivedDecls = append(doc.DerivedDecls, ir.DerivedDecl{
+			ID:    d.ID,
+			Label: d.Label,
+			Expr:  d.Expr,
+			Unit:  d.Unit,
+		})
+	}
+
+	orderedIDs := make([]string, 0, len(sc.Spec.Components))
+	rawChildren := make(map[string][]string)
+	for i, c := range sc.Spec.Components {
+		id := strings.TrimSpace(c.ID)
+		if !ir.IsValidID(id) {
+			id = fmt.Sprintf("comp_%d", i+1)
+		}
+		if _, exists := doc.Nodes[id]; exists {
+			id = fmt.Sprintf("%s_%d", id, i+1)
+		}
+		node := &ir.ComponentInstance{
+			ID:     id,
+			DefID:  strings.TrimSpace(c.Type),
+			Origin: ir.OriginBuiltin,
+			Title:  c.Label,
+		}
+		if len(c.Props) > 0 {
+			node.Props = cloneAnyMap(c.Props)
+		}
+		if len(c.Bindings) > 0 {
+			node.Bindings = make(map[string]string, len(c.Bindings))
+			for k, v := range c.Bindings {
+				node.Bindings[k] = v
+			}
+		}
+		if c.Density != "" {
+			node.Layout.Density = ir.NormalizeDensity(string(c.Density))
+		}
+		if c.WidthMode != "" {
+			node.Layout.WidthMode = string(c.WidthMode)
+		}
+		if c.Columns > 0 {
+			node.Layout.ColSpan = c.Columns
+		}
+		if len(c.Children) > 0 {
+			rawChildren[id] = append([]string(nil), c.Children...)
+		}
+		doc.Nodes[id] = node
+		orderedIDs = append(orderedIDs, id)
+	}
+	for id, children := range rawChildren {
+		node := doc.Nodes[id]
+		if node == nil {
+			continue
+		}
+		slotName := defaultSlotForDef(reg, node.DefID)
+		valid := make([]string, 0, len(children))
+		for _, cid := range children {
+			if _, ok := doc.Nodes[cid]; ok {
+				valid = append(valid, cid)
+			}
+		}
+		if len(valid) > 0 {
+			if node.SlotChildren == nil {
+				node.SlotChildren = make(map[string][]string)
+			}
+			node.SlotChildren[slotName] = valid
+		}
+	}
+
+	if len(doc.Nodes) == 0 && len(sc.Nodes) > 0 {
+		for i, n := range sc.Nodes {
+			id := strings.TrimSpace(n.ID)
+			if !ir.IsValidID(id) {
+				id = fmt.Sprintf("node_%d", i+1)
+			}
+			if _, exists := doc.Nodes[id]; exists {
+				id = fmt.Sprintf("%s_%d", id, i+1)
+			}
+			node := &ir.ComponentInstance{
+				ID:     id,
+				DefID:  strings.TrimSpace(n.Kind),
+				Origin: ir.OriginBuiltin,
+				Title:  n.Label,
+			}
+			if len(n.Bindings) > 0 {
+				node.Bindings = make(map[string]string, len(n.Bindings))
+				for k, v := range n.Bindings {
+					node.Bindings[k] = v
+				}
+			}
+			doc.Nodes[id] = node
+			orderedIDs = append(orderedIDs, id)
+		}
+	}
+
+	if len(doc.Nodes) == 0 {
+		doc.Nodes["root"] = &ir.ComponentInstance{
+			ID:     "root",
+			DefID:  "column",
+			Origin: ir.OriginBuiltin,
+			Title:  sc.Spec.Title,
+		}
+		doc.Root = "root"
+	} else if sc.Spec.Root != "" && doc.Nodes[sc.Spec.Root] != nil {
+		doc.Root = sc.Spec.Root
+	} else {
+		doc.Root = orderedIDs[0]
+	}
+
+	return doc
+}
+
+func validateAndApplyIROp(
+	doc *ir.DocumentIR,
+	reg *registry.Registry,
+	author string,
+	op ir.PatchOp,
+	changedNodes map[string]bool,
+	changedFields *[]string,
+) error {
+	var def *ir.ComponentDef
+	switch op.Op {
+	case ir.OpAddNode:
+		if op.Node == nil {
+			return fmt.Errorf("add_node requires node payload")
+		}
+		if _, ok := reg.Get(op.Node.DefID); !ok {
+			return fmt.Errorf("unknown component definition %q", op.Node.DefID)
+		}
+		if op.ParentID != "" {
+			if parent := doc.Nodes[op.ParentID]; parent != nil {
+				def, _ = reg.Get(parent.DefID)
+			}
+		}
+	case ir.OpMoveInSlot:
+		if parent := doc.Nodes[op.ParentID]; parent != nil {
+			def, _ = reg.Get(parent.DefID)
+		}
+	case ir.OpSetProp, ir.OpRebind, ir.OpSetLayout, ir.OpRemoveNode, ir.OpUpgradeDef, ir.OpForkCustom:
+		node, ok := doc.Nodes[op.NodeID]
+		if !ok || node == nil {
+			return fmt.Errorf("node %q not found", op.NodeID)
+		}
+		def, _ = reg.Get(node.DefID)
+	}
+
+	if err := ir.ValidatePatchOp(op, doc, def); err != nil {
+		return err
+	}
+
+	switch op.Op {
+	case ir.OpSetProp:
+		node := doc.Nodes[op.NodeID]
+		if node.Props == nil {
+			node.Props = make(map[string]any)
+		}
+		node.Props[op.Field] = op.Value
+		node.UpdatedBy = author
+		changedNodes[op.NodeID] = true
+		*changedFields = append(*changedFields, op.NodeID+".props."+op.Field)
+
+	case ir.OpSetLayout:
+		node := doc.Nodes[op.NodeID]
+		if err := applyLayoutPatch(&node.Layout, op.Field, op.Value); err != nil {
+			return err
+		}
+		node.UpdatedBy = author
+		changedNodes[op.NodeID] = true
+		if op.Field != "" {
+			*changedFields = append(*changedFields, op.NodeID+".layout."+op.Field)
+		} else {
+			*changedFields = append(*changedFields, op.NodeID+".layout")
+		}
+
+	case ir.OpRebind:
+		node := doc.Nodes[op.NodeID]
+		if node.Bindings == nil {
+			node.Bindings = make(map[string]string)
+		}
+		node.Bindings[op.Field] = op.Value.(string)
+		node.UpdatedBy = author
+		changedNodes[op.NodeID] = true
+		*changedFields = append(*changedFields, op.NodeID+".bindings."+op.Field)
+
+	case ir.OpAddNode:
+		cp := op.Node.Clone()
+		if cp.Origin == "" {
+			cp.Origin = ir.OriginBuiltin
+		}
+		cp.UpdatedBy = author
+		doc.Nodes[cp.ID] = cp
+		if op.ParentID != "" {
+			parent := doc.Nodes[op.ParentID]
+			if parent.SlotChildren == nil {
+				parent.SlotChildren = make(map[string][]string)
+			}
+			children := parent.SlotChildren[op.Slot]
+			if op.Index >= 0 && op.Index < len(children) {
+				children = insertStringAt(children, op.Index, cp.ID)
+			} else {
+				children = append(children, cp.ID)
+			}
+			parent.SlotChildren[op.Slot] = children
+			parent.UpdatedBy = author
+			changedNodes[op.ParentID] = true
+		} else if doc.Root == "" {
+			doc.Root = cp.ID
+		}
+		changedNodes[cp.ID] = true
+		*changedFields = append(*changedFields, "nodes."+cp.ID)
+
+	case ir.OpRemoveNode:
+		delete(doc.Nodes, op.NodeID)
+		for pid, p := range doc.Nodes {
+			if p == nil || len(p.SlotChildren) == 0 {
+				continue
+			}
+			for slotName, children := range p.SlotChildren {
+				next := removeString(children, op.NodeID)
+				if len(next) != len(children) {
+					p.SlotChildren[slotName] = next
+					changedNodes[pid] = true
+				}
+			}
+		}
+		changedNodes[op.NodeID] = true
+		*changedFields = append(*changedFields, "remove:"+op.NodeID)
+
+	case ir.OpMoveInSlot:
+		for pid, p := range doc.Nodes {
+			if p == nil || len(p.SlotChildren) == 0 {
+				continue
+			}
+			for slotName, children := range p.SlotChildren {
+				next := removeString(children, op.NodeID)
+				if len(next) != len(children) {
+					p.SlotChildren[slotName] = next
+					changedNodes[pid] = true
+				}
+			}
+		}
+		parent := doc.Nodes[op.ParentID]
+		if parent.SlotChildren == nil {
+			parent.SlotChildren = make(map[string][]string)
+		}
+		children := parent.SlotChildren[op.Slot]
+		idx := op.Index
+		if idx > len(children) {
+			idx = len(children)
+		}
+		parent.SlotChildren[op.Slot] = insertStringAt(children, idx, op.NodeID)
+		parent.UpdatedBy = author
+		changedNodes[op.ParentID] = true
+		changedNodes[op.NodeID] = true
+		*changedFields = append(*changedFields, op.ParentID+".slot_children."+op.Slot)
+
+	case ir.OpSetStateDecl:
+		decl := op.StateDecl.Clone()
+		replaced := false
+		for i := range doc.StateDecls {
+			if doc.StateDecls[i].ID == decl.ID {
+				doc.StateDecls[i] = decl
+				replaced = true
+				break
+			}
+		}
+		if !replaced {
+			doc.StateDecls = append(doc.StateDecls, decl)
+		}
+		*changedFields = append(*changedFields, "state_decls."+decl.ID)
+
+	case ir.OpRemoveStateDecl:
+		target := op.NodeID
+		if target == "" {
+			target = op.Field
+		}
+		next := make([]ir.StateDecl, 0, len(doc.StateDecls))
+		removed := false
+		for _, st := range doc.StateDecls {
+			if st.ID == target {
+				removed = true
+				continue
+			}
+			next = append(next, st)
+		}
+		if !removed {
+			return fmt.Errorf("state_decl %q not found", target)
+		}
+		doc.StateDecls = next
+		*changedFields = append(*changedFields, "remove_state:"+target)
+
+	case ir.OpUpgradeDef:
+		if _, ok := reg.GetVersion(op.DefID, op.DefVersion); !ok {
+			return fmt.Errorf("component definition %s@%d not found", op.DefID, op.DefVersion)
+		}
+		node := doc.Nodes[op.NodeID]
+		node.DefID = op.DefID
+		node.DefVersion = op.DefVersion
+		node.UpdatedBy = author
+		changedNodes[op.NodeID] = true
+		*changedFields = append(*changedFields, op.NodeID+".def_id")
+
+	case ir.OpForkCustom:
+		node := doc.Nodes[op.NodeID]
+		node.DefID = op.DefID
+		node.Origin = ir.OriginCustom
+		node.UpdatedBy = author
+		changedNodes[op.NodeID] = true
+		*changedFields = append(*changedFields, op.NodeID+".def_id")
+	}
+	return nil
+}
+
+func applyLayoutPatch(layout *ir.LayoutOverride, field string, value any) error {
+	switch field {
+	case "", "layout":
+		if typed, ok := value.(ir.LayoutOverride); ok {
+			*layout = typed.Clone()
+			return nil
+		}
+		m, ok := value.(map[string]any)
+		if !ok {
+			return fmt.Errorf("set_layout expects LayoutOverride or map, got %T", value)
+		}
+		keys := make([]string, 0, len(m))
+		for k := range m {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			if err := applyLayoutPatch(layout, k, m[k]); err != nil {
+				return err
+			}
+		}
+		return nil
+	case "density":
+		s, ok := value.(string)
+		if !ok || !ir.DensityLevel(s).Valid() {
+			return fmt.Errorf("invalid layout.density %v", value)
+		}
+		layout.Density = ir.DensityLevel(s)
+	case "width_mode":
+		s, ok := value.(string)
+		if !ok {
+			return fmt.Errorf("layout.width_mode must be string, got %T", value)
+		}
+		layout.WidthMode = s
+	case "col_span":
+		f, ok := value.(float64)
+		if !ok {
+			return fmt.Errorf("layout.col_span must be numeric, got %T", value)
+		}
+		layout.ColSpan = int(f)
+	case "order":
+		f, ok := value.(float64)
+		if !ok {
+			return fmt.Errorf("layout.order must be numeric, got %T", value)
+		}
+		layout.Order = int(f)
+	case "collapsed":
+		b, ok := value.(bool)
+		if !ok {
+			return fmt.Errorf("layout.collapsed must be bool, got %T", value)
+		}
+		layout.Collapsed = b
+	case "hidden":
+		b, ok := value.(bool)
+		if !ok {
+			return fmt.Errorf("layout.hidden must be bool, got %T", value)
+		}
+		layout.Hidden = b
+	case "extra":
+		m, ok := value.(map[string]any)
+		if !ok {
+			return fmt.Errorf("layout.extra must be map[string]any, got %T", value)
+		}
+		layout.Extra = cloneAnyMap(m)
+	default:
+		return fmt.Errorf("unknown layout field %q", field)
+	}
+	return nil
+}
+
+func formatSceneIRResponse(doc *ir.DocumentIR, reg *registry.Registry, summary map[string]any) (string, error) {
+	canon, err := doc.CanonicalJSON()
+	if err != nil {
+		return "", err
+	}
+	var payload map[string]any
+	dec := json.NewDecoder(bytes.NewReader(canon))
+	dec.UseNumber()
+	if err := dec.Decode(&payload); err != nil {
+		return "", err
+	}
+	lockedHints := collectLockedFieldHints(doc, reg)
+	if len(lockedHints) > 0 {
+		payload["locked_fields"] = lockedHints
+	}
+	if len(summary) > 0 {
+		payload["summary"] = summary
+	}
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(payload); err != nil {
+		return "", err
+	}
+	return string(bytes.TrimSuffix(buf.Bytes(), []byte("\n"))), nil
+}
+
+func collectLockedFieldHints(doc *ir.DocumentIR, reg *registry.Registry) map[string][]string {
+	if doc == nil || reg == nil {
+		return nil
+	}
+	hints := map[string][]string{}
+	for id, node := range doc.Nodes {
+		if node == nil {
+			continue
+		}
+		def, ok := reg.Get(node.DefID)
+		if !ok || def == nil {
+			continue
+		}
+		seen := map[string]bool{}
+		var fields []string
+		for _, f := range def.LockedFields {
+			if f != "" && !seen[f] {
+				seen[f] = true
+				fields = append(fields, f)
+			}
+		}
+		for _, ps := range def.PropsSchema {
+			if ps.Mutability == ir.MutabilityScientificLocked && ps.Name != "" && !seen[ps.Name] {
+				seen[ps.Name] = true
+				fields = append(fields, ps.Name)
+			}
+		}
+		for _, bs := range def.Bindings {
+			if bs.ScientificLocked && bs.Name != "" && !seen[bs.Name] {
+				seen[bs.Name] = true
+				fields = append(fields, bs.Name)
+			}
+		}
+		if len(fields) > 0 {
+			sort.Strings(fields)
+			hints[id] = fields
+		}
+	}
+	if len(hints) == 0 {
+		return nil
+	}
+	return hints
+}
+
+func defaultSlotForDef(reg *registry.Registry, defID string) string {
+	if reg != nil {
+		if def, ok := reg.Get(defID); ok && def != nil && len(def.Slots) > 0 {
+			for _, sl := range def.Slots {
+				if sl.Name == "children" {
+					return "children"
+				}
+			}
+			return def.Slots[0].Name
+		}
+	}
+	return "children"
+}
+
+func normalizeIRStateType(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case ir.StateNumber, ir.StateQuantity, ir.StateBool, ir.StateEnum, ir.StateSelection, ir.StateCollection:
+		return strings.ToLower(strings.TrimSpace(raw))
+	default:
+		return ir.StateNumber
+	}
+}
+
+func safeIRID(raw, fallback string) string {
+	trimmed := strings.TrimSpace(raw)
+	if ir.IsValidID(trimmed) {
+		return trimmed
+	}
+	var b strings.Builder
+	for i, r := range trimmed {
+		isAlpha := (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z')
+		isDigit := r >= '0' && r <= '9'
+		isSym := r == '.' || r == '_' || r == '-'
+		if i == 0 && !isAlpha {
+			b.WriteByte('s')
+		}
+		if isAlpha || isDigit || isSym {
+			b.WriteRune(r)
+		} else {
+			b.WriteByte('_')
+		}
+		if b.Len() >= 64 {
+			break
+		}
+	}
+	out := b.String()
+	if ir.IsValidID(out) {
+		return out
+	}
+	return fallback
+}
+
+func cloneAnyMap(m map[string]any) map[string]any {
+	if m == nil {
+		return nil
+	}
+	raw, err := json.Marshal(m)
+	if err != nil {
+		cp := make(map[string]any, len(m))
+		for k, v := range m {
+			cp[k] = v
+		}
+		return cp
+	}
+	var cp map[string]any
+	if err := json.Unmarshal(raw, &cp); err != nil {
+		cp = make(map[string]any, len(m))
+		for k, v := range m {
+			cp[k] = v
+		}
+	}
+	return cp
+}
+
+func insertStringAt(slice []string, idx int, item string) []string {
+	out := make([]string, 0, len(slice)+1)
+	out = append(out, slice[:idx]...)
+	out = append(out, item)
+	out = append(out, slice[idx:]...)
+	return out
+}
+
+func removeString(slice []string, target string) []string {
+	out := make([]string, 0, len(slice))
+	for _, s := range slice {
+		if s != target {
+			out = append(out, s)
+		}
+	}
+	return out
 }

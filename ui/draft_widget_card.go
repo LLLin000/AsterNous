@@ -38,9 +38,11 @@ type DraftWidgetCardState struct {
 	Expanded  *ui.Signal[bool]
 	Copied    *ui.Signal[bool]
 	DebugMode *ui.Signal[bool]
-	OnPatch   func(draftID string, patch map[string]any) (*asternous.DraftWidget, error)
-	OnCommit  func(draftID string) (asternous.ACIResponse, error)
-	OnCopy    func(summary string)
+	OnPatch      func(draftID string, patch map[string]any) (*asternous.DraftWidget, error)
+	OnCommit     func(draftID string) (asternous.ACIResponse, error)
+	OnCopy       func(summary string)
+	OnSaveCustom func()
+	OnAskAI      func()
 
 	syncing     bool
 	cellSeeding *vizui.CellSeedingBlockState
@@ -483,6 +485,8 @@ func RenderDraftWidgetCard(tok tokens.Tokens, st *DraftWidgetCardState, mobile b
 				st.stdCurve.Title = cleanedTitle
 			case st.doseResp != nil:
 				st.doseResp.Title = cleanedTitle
+			case st.heatmap != nil:
+				st.heatmap.PlateTitle = cleanedTitle
 			}
 		}
 		canCommit := !w.Committed && w.Status != aci.StatusDraftWaitingInput && w.Status != "invalid" && st.OnCommit != nil && supportsExplicitCommit(w.Component)
@@ -767,6 +771,50 @@ func renderDraftCardFooter(tok tokens.Tokens, st *DraftWidgetCardState, w *aster
 					}
 					st.Copied.Set(true)
 				})
+
+			renderSoftAction := func(label string, icon *ui.SVG, onClick func()) {
+				ui.ButtonBase().
+					Label(label).
+					Style(
+						motion.TactilePress(),
+						ui.Animate(&ui.Transition{Animation: motion.Effective(motion.Micro), Colors: true}),
+						s.Direction(s.Horizontal),
+						s.Align(s.Center),
+						s.Justify(s.Center),
+						s.Gap(float32(tok.Spacing4)),
+						s.MinHeight(touchH),
+						s.Padding(0, float32(tok.Spacing12)),
+						s.Radius(float32(tok.ControlRadius)),
+						s.Background(s.Transparent),
+						s.Hover(s.Background(tok.GhostHover)),
+						s.Pressed(s.Background(tok.GhostActive)),
+						s.FocusVisible(s.BorderWidth(1), s.BorderColor(tok.InfoText)),
+						s.Cursor(s.CursorPointer),
+						s.NoShrink(true),
+					).
+					Children(func() {
+						ui.Icon(icon).Style(
+							s.Width(float32(tok.IconSm)),
+							s.Height(float32(tok.IconSm)),
+							s.TextColor(tok.TextMuted),
+							s.NoShrink(true),
+						)
+						ui.Text(label).Style(
+							s.FontSize(float32(tok.TextMeta)),
+							s.FontWeight(s.Medium),
+							s.TextColor(tok.TextMuted),
+							s.SingleLine(true),
+						)
+					}).
+					OnClick(onClick)
+			}
+
+			if st.OnSaveCustom != nil {
+				renderSoftAction("保存为组件", lucide.Bookmark(), st.OnSaveCustom)
+			}
+			if st.OnAskAI != nil {
+				renderSoftAction("让 AI 修改", lucide.Sparkles(), st.OnAskAI)
+			}
 		})
 	}
 

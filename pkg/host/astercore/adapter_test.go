@@ -92,6 +92,11 @@ title: IF 17 Samples
 		t.Fatalf("Viz.Catalog failed: err=%v cat=%s", err, cat)
 	}
 
+	undeclaredBindJSON := json.RawMessage(`{"id":"d_bad","title":"Dilution","groups":["Ctrl"],"nodes":[{"id":"n1","kind":"vessel","role":"primary","label":"Total","bind":"undeclared_tot"}],"inputs":[{"id":"v","label":"Vol","value":100,"unit":"uL"}],"derived":[{"id":"tot","label":"Tot","expr":"2 * v","unit":"uL"}]}`)
+	if _, err := h.Viz.Compose("d_bad", undeclaredBindJSON); err == nil || !strings.Contains(err.Error(), "not declared") {
+		t.Fatalf("expected undeclared bind error, got: %v", err)
+	}
+
 	specJSON := json.RawMessage(`{"id":"d1","title":"Dilution","groups":["Ctrl"],"nodes":[{"id":"n1","kind":"vessel","role":"primary","label":"Total","bind":"tot"}],"inputs":[{"id":"v","label":"Vol","value":100,"unit":"uL"}],"derived":[{"id":"tot","label":"Tot","expr":"2 * v","unit":"uL"}],"constraints":[{"id":"positive","label":"Positive","expr":"v > 0 uL"}]}`)
 	out, err := h.Viz.Compose("d1", specJSON)
 	if err != nil || !strings.Contains(out, `"formatted": "200 uL"`) {

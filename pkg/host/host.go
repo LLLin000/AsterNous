@@ -76,6 +76,13 @@ type SceneMutateHost interface {
 	ReplaceSceneSnapshot(sceneID string, snapshotJSON []byte) (string, error)
 }
 
+// SceneIRHost is an optional VizHost extension providing canonical DocumentIR
+// readback and optimistic-concurrency ID-addressed patch application.
+type SceneIRHost interface {
+	GetSceneIR(sceneID string) (string, error)
+	ApplyScenePatch(sceneID string, patchBatchJSON string) (string, error)
+}
+
 // WorkspaceHost provides read-only access to built-in laboratory workspace
 // subsystems (calendar, pantry/reagents, vivarium, active timers, vault index)
 // and in-process astercmd command discovery (cmd://).

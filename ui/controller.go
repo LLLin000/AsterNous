@@ -124,11 +124,83 @@ func (c *LiveController) session() *asternous.Session {
 	return c.sess
 }
 
+// LiveContext holds mutable host context refreshed from the embedding app
+// (VaultRoot, active document ID/path, and currently focused selection).
+type LiveContext struct {
+	VaultRoot       string
+	DocID           string
+	DocPath         string
+	ActiveSelection string
+}
+
+// UpdateContext updates the controller's live Vault/document/selection context.
+// When VaultRoot, DocID, or DocPath changes while a session is open, the open
+// session is closed so the next turn re-opens against the new Vault/document.
+// ActiveSelection updates are propagated immediately to any active ACI service.
+func (c *LiveController) UpdateContext(ctx LiveContext) {
+	if c == nil {
+		return
+	}
+	vaultRoot := strings.TrimSpace(ctx.VaultRoot)
+	if vaultRoot == "" {
+		vaultRoot = "."
+	}
+	docID := strings.TrimSpace(ctx.DocID)
+	docPath := strings.TrimSpace(ctx.DocPath)
+	activeSel := strings.TrimSpace(ctx.ActiveSelection)
+
+	c.mu.Lock()
+	vaultChanged := c.cfg.VaultRoot != vaultRoot
+	docChanged := c.cfg.DocID != docID
+	docPathChanged := c.cfg.DocPath != docPath
+	c.cfg.VaultRoot = vaultRoot
+	c.cfg.DocID = docID
+	c.cfg.DocPath = docPath
+	c.cfg.ActiveSelection = activeSel
+
+	var oldSess *asternous.Session
+	var oldUnsub func()
+	if c.sess != nil {
+		if vaultChanged || docChanged || docPathChanged {
+			oldSess, oldUnsub = c.sess, c.unsub
+			c.sess, c.unsub = nil, nil
+		} else {
+			c.sess.Config.ActiveSelection = activeSel
+			if c.sess.Harness != nil && c.sess.Harness.ACI != nil {
+				c.sess.Harness.ACI.SetActiveSelection(activeSel)
+			}
+		}
+	}
+	c.mu.Unlock()
+
+	if oldUnsub != nil {
+		oldUnsub()
+	}
+	if oldSess != nil {
+		oldSess.Close()
+	}
+}
+
+// Context returns a snapshot of the controller's current live Vault/document/selection context.
+func (c *LiveController) Context() LiveContext {
+	if c == nil {
+		return LiveContext{}
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return LiveContext{
+		VaultRoot:       c.cfg.VaultRoot,
+		DocID:           c.cfg.DocID,
+		DocPath:         c.cfg.DocPath,
+		ActiveSelection: c.cfg.ActiveSelection,
+	}
+}
+
 func (c *LiveController) effectiveAPIKey() string {
 	if k := c.store.APIKey(); k != "" {
 		return k
 	}
-	for _, envName := range []string{"ASTERNOUS_API_KEY", "DEEPSEEK_API_KEY", "OPENAI_API_KEY", "OPENROUTER_API_KEY"} {
+	for _, envName := range []string{"ASTERNOUS_API_KEY", "ASTERNOUS_LIVE_API_KEY", "DEEPSEEK_API_KEY", "OPENAI_API_KEY", "OPENROUTER_API_KEY"} {
 		if v := strings.TrimSpace(os.Getenv(envName)); v != "" {
 			return v
 		}
@@ -142,11 +214,27 @@ func (c *LiveController) ApplySettings(ctx context.Context, st SettingsState) er
 	if ctx == nil {
 		ctx = c.ctx
 	}
+	c.mu.Lock()
+	cfg := c.cfg
+	c.mu.Unlock()
+
 	apiKey := c.effectiveAPIKey()
 	if apiKey == "" && !isLocalModelEndpoint(st.BaseURL) {
-		// Still persist settings so the UI reflects the save; opening is
-		// deferred until a key exists (Send reports an informative error).
+		// Close any previously open session so a cleared key cannot remain active,
+		// while still persisting non-secret settings so the UI reflects the save.
+		c.mu.Lock()
+		oldSess, oldUnsub := c.sess, c.unsub
+		c.sess, c.unsub = nil, nil
+		c.mu.Unlock()
+		if oldUnsub != nil {
+			oldUnsub()
+		}
+		if oldSess != nil {
+			oldSess.Close()
+		}
 		c.store.Settings.Set(st)
+		c.store.SelectedModel.Set(st.ModelID)
+		_ = SaveSettingsFile(cfg.VaultRoot, st)
 		return errNoAPIKey
 	}
 	primary, err := asternous.NewModel(asternous.ModelConfig{
@@ -155,7 +243,7 @@ func (c *LiveController) ApplySettings(ctx context.Context, st SettingsState) er
 		APIKey:             apiKey,
 		Model:              st.ModelID,
 		EnablePromptCache:  true,
-		PromptCacheKey:     c.cfg.SessionID,
+		PromptCacheKey:     cfg.SessionID,
 		StreamIncludeUsage: true,
 	})
 	if err != nil {
@@ -169,7 +257,7 @@ func (c *LiveController) ApplySettings(ctx context.Context, st SettingsState) er
 			APIKey:             apiKey,
 			Model:              st.FailoverModel,
 			EnablePromptCache:  true,
-			PromptCacheKey:     c.cfg.SessionID,
+			PromptCacheKey:     cfg.SessionID,
 			StreamIncludeUsage: true,
 		})
 		if err != nil {
@@ -178,30 +266,30 @@ func (c *LiveController) ApplySettings(ctx context.Context, st SettingsState) er
 		model = asternous.NewFailoverModel(model, asternous.NewRetryingModel(fb, asternous.RetryConfig{}))
 	}
 
-	routerCfg := asternous.SourceConfig{VaultRoot: c.cfg.VaultRoot}
+	routerCfg := asternous.SourceConfig{VaultRoot: cfg.VaultRoot}
 	if st.SearchProvider == "exa" && c.store.ExaKey() != "" {
 		routerCfg.SearchProvider = &asternous.ExaProvider{APIKey: c.store.ExaKey()}
 	}
 
-	host := c.cfg.Host
+	host := cfg.Host
 	var doc *asternous.LiveDocument
 	var gate *asternous.HarnessGate
-	if host == nil && c.cfg.DocPath != "" {
-		d, err := asternous.OpenLiveDocument(c.cfg.DocPath)
+	if host == nil && cfg.DocPath != "" {
+		d, err := asternous.OpenLiveDocument(cfg.DocPath)
 		if err != nil {
 			return fmt.Errorf("open document: %w", err)
 		}
-		g := asternous.NewHarnessGate(c.cfg.VaultRoot, nil)
+		g := asternous.NewHarnessGate(cfg.VaultRoot, nil)
 		doc, gate = d, g
 		host = asternous.NewAsterCoreHost(doc, gate)
 	}
 
 	prof := asternous.DefaultModelProfile(st.Dialect, st.ModelID)
 	sess, err := asternous.OpenSession(ctx, asternous.SessionConfig{
-		VaultRoot:                c.cfg.VaultRoot,
-		SessionID:                c.cfg.SessionID,
-		DocID:                    c.cfg.DocID,
-		Goal:                     c.cfg.Goal,
+		VaultRoot:                cfg.VaultRoot,
+		SessionID:                cfg.SessionID,
+		DocID:                    cfg.DocID,
+		Goal:                     cfg.Goal,
 		Model:                    model,
 		Host:                     host,
 		Doc:                      doc,
@@ -211,9 +299,9 @@ func (c *LiveController) ApplySettings(ctx context.Context, st SettingsState) er
 		MaxMessagesBeforeCompact: st.CompactAfterMsgs,
 		MaxToolSteps:             st.MaxToolSteps,
 		MaxSessionTokens:         st.MaxSessionTokens,
-		ACIMode:                  c.cfg.ACIMode,
-		Advisor:                  c.cfg.Advisor,
-		ActiveSelection:          c.cfg.ActiveSelection,
+		ACIMode:                  cfg.ACIMode,
+		Advisor:                  cfg.Advisor,
+		ActiveSelection:          cfg.ActiveSelection,
 		AlwaysAskEdit:            st.AlwaysAskEdit,
 		AutoApproveEdit:          !st.AlwaysAskEdit,
 		ModelProfile:             &prof,
@@ -240,7 +328,7 @@ func (c *LiveController) ApplySettings(ctx context.Context, st SettingsState) er
 
 	c.store.Settings.Set(st)
 	c.store.SelectedModel.Set(st.ModelID)
-	_ = SaveSettingsFile(c.cfg.VaultRoot, st)
+	_ = SaveSettingsFile(cfg.VaultRoot, st)
 	c.postFn()(func() {
 		unsub := c.store.BindBus(sess.Harness.Bus, c.postFn())
 		c.store.HydratePending(sess.PendingApproval())

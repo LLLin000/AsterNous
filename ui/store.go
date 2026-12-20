@@ -354,6 +354,29 @@ func (s *ChatStore) SetExaKey(raw string) {
 	}
 }
 
+// ClearExaKey removes the stored Exa search credential.
+func (s *ChatStore) ClearExaKey() {
+	s.mu.Lock()
+	s.exaKey = ""
+	draft := s.settingsDraft
+	s.mu.Unlock()
+	st := s.Settings.Peek()
+	st.ExaKeySet = false
+	st.ExaKeyMasked = ""
+	s.Settings.Set(st)
+	if draft != nil {
+		draft.ExaKeySet.Set(false)
+	}
+}
+
+// SetComposerDraft updates the composer input text signal.
+func (s *ChatStore) SetComposerDraft(draft string) {
+	if s == nil || s.Input == nil {
+		return
+	}
+	s.Input.Set(draft)
+}
+
 // BeginUserTurn appends a user bubble and an empty streaming assistant turn,
 // folding any previous turn when CollapseTiming == CollapseOnNextInput.
 func (s *ChatStore) BeginUserTurn(prompt, assistantTurnID string) *agent.TurnModel {

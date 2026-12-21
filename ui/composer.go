@@ -6,7 +6,6 @@ import (
 
 	"github.com/LLLin000/AsterUI/agent"
 	"github.com/LLLin000/AsterUI/components"
-	"github.com/LLLin000/AsterUI/craft"
 	"github.com/LLLin000/AsterUI/icons/lucide"
 	"github.com/LLLin000/AsterUI/motion"
 	"github.com/LLLin000/AsterUI/tokens"
@@ -61,8 +60,7 @@ func renderComposer(tok tokens.Tokens, store *ChatStore, cb ChatCallbacks, mobil
 		store.Input.Set("")
 	}
 
-	composerBox := ui.Column().Style(
-		craft.ElevationStyle(tok, craft.LevelFloating),
+	composerBox := tokens.ApplyComposerFrost(ui.Column(), tok).Style(
 		s.Width(s.Fill),
 		s.NoShrink(true),
 		s.FocusWithin(s.BorderColor(tok.InfoText)),

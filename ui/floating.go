@@ -3,7 +3,6 @@ package ui
 import (
 	"github.com/LLLin000/AsterUI/agent"
 	"github.com/LLLin000/AsterUI/components"
-	"github.com/LLLin000/AsterUI/craft"
 	"github.com/LLLin000/AsterUI/icons/lucide"
 	"github.com/LLLin000/AsterUI/motion"
 	"github.com/LLLin000/AsterUI/tokens"
@@ -73,13 +72,16 @@ func RenderFloatingAssistant(store *ChatStore, opts FloatingOptions) ui.Element 
 		})
 
 		ui.DynamicOn(orbState, func(st agent.OrbState) {
-			agent.FloatingOrbButton(tok, agent.OrbOptions{
+			orbBtn := agent.FloatingOrbButton(tok, agent.OrbOptions{
 				Size:   44,
 				State:  st,
 				Static: opts.StaticOrb,
 			}, func() {
 				open.Set(!open.Peek())
 			})
+			if st != agent.OrbOpen {
+				tokens.ApplyCapsuleGlass(orbBtn.Style(s.Radius(float32(tok.PillRadius))), tok, true)
+			}
 		})
 	})
 }
@@ -93,9 +95,8 @@ func renderFloatingPanel(
 	rightOffset float32,
 	containerSize ui.Reader[ui.Size],
 ) {
-	ui.Column().Style(
+	tokens.ApplyComposerFrost(ui.Column(), tok).Style(
 		motion.DialogSurfaceTransition(),
-		craft.ElevationStyle(tok, craft.LevelFloating),
 		s.Dynamic(func() s.Attr {
 			panelW := float32(420)
 			panelH := float32(600)
@@ -107,7 +108,6 @@ func renderFloatingPanel(
 			}
 			return s.Of(s.Width(panelW), s.Height(panelH))
 		}),
-		s.Background(tok.Canvas),
 		s.Overflow(s.Clip),
 	).Children(func() {
 		ui.Row().Style(
@@ -115,7 +115,7 @@ func renderFloatingPanel(
 			s.Align(s.Center),
 			s.Justify(s.SpaceBetween),
 			s.Padding(float32(tok.Spacing8), float32(tok.Spacing12)),
-			s.Background(tok.Surface),
+			s.Background(tok.Fill1),
 		).Children(func() {
 			ui.Row().Style(s.Align(s.Center), s.Gap(float32(tok.Spacing8))).Children(func() {
 				agent.AsterOrb(tok, agent.OrbOptions{Size: 22, State: agent.OrbOpen, Static: opts.StaticOrb})

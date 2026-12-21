@@ -219,39 +219,62 @@ func renderWelcomeHeroZH(tok tokens.Tokens, starters []agent.StarterPrompt, stat
 			s.Gap(float32(tok.Spacing4)),
 		).Children(func() {
 			ui.Text("AsterNous").Style(
-				s.FontSize(float32(tok.TextPage)),
+				s.FontSize(float32(tok.TextSection)),
 				s.FontWeight(s.Semibold),
 				s.TextColor(tok.Text),
 			)
-			ui.Text("实验设计、精准配液与文献检索助手").Style(
-				s.FontSize(float32(tok.TextBody)),
+			ui.Text("实验设计 · 配液 · 文献检索").Style(
+				s.FontSize(float32(tok.TextMeta)),
 				s.TextColor(tok.TextMuted),
 			)
 		})
 		if len(starters) > 0 {
-			ui.Row().Style(
-				s.MaxWidth(640),
-				s.Wrap(true),
-				s.Justify(s.Center),
-				s.Gap(float32(tok.Spacing8)),
+			ui.Column().Style(
+				s.Width(s.Fill),
+				s.MaxWidth(360),
+				s.Gap(0),
 			).Children(func() {
-				for _, st := range starters {
+				for i, st := range starters {
+					if i > 0 {
+						components.HairlineDivider()
+					}
 					item := st
-					components.ButtonWith(item.Title, components.ButtonOptions{
-						Variant: components.ButtonSecondary,
-					}).Style(
-						motion.TactilePress(),
-						ui.Animate(&ui.Transition{Animation: motion.Effective(motion.Micro), Colors: true}),
-						s.Radius(float32(tok.PillRadius)),
-						s.Background(tok.Surface),
-						s.BorderColor(tok.BorderSubtle),
-						s.Hover(s.Background(tok.InfoBg), s.BorderColor(tok.InfoText.Alpha(0.4))),
-						s.FocusVisible(s.BorderColor(tok.InfoText)),
-					).OnClick(func() {
-						if onSelect != nil {
-							onSelect(item.Prompt)
-						}
-					})
+					ui.ButtonBase().
+						Label(item.Title).
+						Style(
+							motion.TactilePress(),
+							ui.Animate(&ui.Transition{Animation: motion.Effective(motion.Micro), Colors: true}),
+							s.Width(s.Fill),
+							s.Direction(s.Horizontal),
+							s.Align(s.Center),
+							s.Justify(s.SpaceBetween),
+							s.Gap(float32(tok.Spacing12)),
+							s.Padding(float32(tok.Spacing8), float32(tok.Spacing12)),
+							s.Radius(float32(tok.ControlRadius)),
+							s.Background(s.Transparent),
+							s.BorderWidth(0),
+							s.Hover(s.Background(tok.Fill1)),
+							s.FocusVisible(s.BorderWidth(1), s.BorderColor(tok.InfoText)),
+							s.Cursor(s.CursorPointer),
+						).
+						Children(func() {
+							ui.Text(item.Title).Style(
+								s.FontSize(float32(tok.TextData)),
+								s.FontWeight(s.Medium),
+								s.TextColor(tok.Text),
+								s.SingleLine(true),
+							)
+							ui.Text("→").Style(
+								s.FontSize(float32(tok.TextMeta)),
+								s.TextColor(tok.TextMuted),
+								s.NoShrink(true),
+							)
+						}).
+						OnClick(func() {
+							if onSelect != nil {
+								onSelect(item.Prompt)
+							}
+						})
 				}
 			})
 		}
@@ -560,24 +583,33 @@ func renderToolDisclosureZH(
 				s.Align(s.Center),
 				s.AlignSelf(s.Start),
 				s.Gap(float32(tok.Spacing8)),
-				s.Padding(float32(tok.Spacing4), float32(tok.Spacing12)),
-				s.Radius(float32(tok.PillRadius)),
-				s.Background(tok.Elevated),
+				s.Padding(float32(tok.Spacing4), float32(tok.Spacing8)),
+				s.Radius(float32(tok.ControlRadius)),
+				s.Background(s.Transparent),
 				s.BorderWidth(0),
-				s.Hover(s.Background(tok.SelectedRow)),
+				s.Hover(s.Background(tok.GhostHover)),
 				s.FocusVisible(s.BorderWidth(1), s.BorderColor(tok.InfoText)),
 				s.Cursor(s.CursorPointer),
 			).Children(func() {
+				ui.Show(expanded, func() {
+					components.IconBoxSized(lucide.ChevronDown(), tok.IconSm, tok.TextMuted)
+				}, func() {
+					components.IconBoxSized(lucide.ChevronRight(), tok.IconSm, tok.TextMuted)
+				})
 				ui.DynamicOn(headerIconKind, func(kind int) {
-					icon := lucide.Sparkles()
-					iconCol := tok.InfoText
+					dotCol := tok.Success
 					if kind == 1 {
-						icon = lucide.Loader()
+						dotCol = tok.InfoText
 					} else if kind == 2 {
-						icon = lucide.CircleAlert()
-						iconCol = tok.Danger
+						dotCol = tok.Danger
 					}
-					components.IconBoxSized(icon, tok.IconSm, iconCol)
+					ui.Box().Style(
+						s.Width(6),
+						s.Height(6),
+						s.Radius(float32(tok.PillRadius)),
+						s.Background(dotCol),
+						s.NoShrink(true),
+					)
 				})
 				ui.Text(headerLabel).Style(
 					s.FontSize(float32(tok.TextMeta)),
@@ -586,11 +618,6 @@ func renderToolDisclosureZH(
 					s.TextColor(tok.TextMuted),
 					s.SingleLine(true),
 				)
-				ui.Show(expanded, func() {
-					components.IconBoxSized(lucide.ChevronDown(), tok.IconSm, tok.TextMuted)
-				}, func() {
-					components.IconBoxSized(lucide.ChevronRight(), tok.IconSm, tok.TextMuted)
-				})
 			})
 
 			ui.Show(expanded, func() {
@@ -719,10 +746,6 @@ func activityIconZH(tok tokens.Tokens, st agent.ActivityStatus) (*ui.SVG, s.Colo
 }
 
 func renderApprovalCardZH(tok tokens.Tokens, spec agent.ApprovalSpec, mobile *ui.Signal[bool], onApprove, onDecline func()) {
-	shortHash := spec.ExpectedHash
-	if len(shortHash) > 8 {
-		shortHash = shortHash[:8]
-	}
 	touchHeightAttr := s.Dynamic(func() s.Attr {
 		touchH := float32(tok.ButtonHeight)
 		if mobile != nil && mobile.Get() && float32(tok.Spacing48)-float32(tok.Spacing4) > touchH {
@@ -740,28 +763,23 @@ func renderApprovalCardZH(tok tokens.Tokens, spec agent.ApprovalSpec, mobile *ui
 		ui.Row().Style(
 			s.Width(s.Fill),
 			s.Align(s.Center),
-			s.Justify(s.SpaceBetween),
+			s.Justify(s.Start),
 			s.Gap(float32(tok.Spacing8)),
 		).Children(func() {
-			ui.Row().Style(s.Align(s.Center), s.Gap(float32(tok.Spacing8)), s.Grow(1), s.MinWidth(0)).Children(func() {
-				components.IconBoxSized(lucide.FileDiff(), tok.IconSm, tok.InfoText)
-				ui.Text("文档修改确认").Style(
-					s.FontSize(float32(tok.TextBody)),
-					s.FontWeight(s.Semibold),
-					s.TextColor(tok.Text),
+			components.IconBoxSized(lucide.FileDiff(), tok.IconSm, tok.InfoText)
+			ui.Text("文档修改确认").Style(
+				s.FontSize(float32(tok.TextBody)),
+				s.FontWeight(s.Semibold),
+				s.TextColor(tok.Text),
+				s.SingleLine(true),
+			)
+			if spec.URI != "" {
+				ui.Text(spec.URI).Style(
+					s.FontSize(float32(tok.TextMeta)),
+					s.TextColor(tok.TextMuted),
 					s.SingleLine(true),
+					s.Ellipsis("…"),
 				)
-				if spec.URI != "" {
-					ui.Text(spec.URI).Style(
-						s.FontSize(float32(tok.TextMeta)),
-						s.TextColor(tok.TextMuted),
-						s.SingleLine(true),
-						s.Ellipsis("…"),
-					)
-				}
-			})
-			if shortHash != "" {
-				components.Badge(shortHash, components.BadgeNeutral)
 			}
 		})
 
@@ -932,7 +950,7 @@ func renderSessionStrip(tok tokens.Tokens, store *ChatStore, cb ChatCallbacks) {
 						ui.Animate(&ui.Transition{Animation: motion.Effective(motion.Micro), Colors: true}),
 						s.Position(s.Relative),
 						s.Padding(float32(tok.Spacing4), float32(tok.Spacing8)),
-						s.Radius(float32(tok.PillRadius)),
+						s.Radius(float32(tok.ControlRadius)),
 						s.Background(s.Transparent),
 						s.BorderWidth(0),
 						s.Hover(s.Background(tok.GhostHover)),
@@ -947,7 +965,7 @@ func renderSessionStrip(tok tokens.Tokens, store *ChatStore, cb ChatCallbacks) {
 								ui.Box().IgnoreInput(true).Style(
 									s.Position(s.Absolute),
 									s.Top(0), s.Right(0), s.Bottom(0), s.Left(0),
-									s.Radius(float32(tok.PillRadius)),
+									s.Radius(float32(tok.ControlRadius)),
 									s.Background(tok.InfoBg),
 									motion.SharedPillTransition("asternous-session-pill"),
 								)
@@ -1000,22 +1018,22 @@ var ledgerStripKinds = []ledgerKindSpec{
 	{asternous.StateOpenQuestion, "待决问题"},
 }
 
-func ledgerPillColors(tok tokens.Tokens, kind asternous.InfoStateKind) (s.Color, s.Color) {
+func ledgerDotColor(tok tokens.Tokens, kind asternous.InfoStateKind) s.Color {
 	switch kind {
 	case asternous.StateConfirmedFact:
-		return tok.NeutralBg, tok.NeutralText
+		return tok.TextMuted
 	case asternous.StateUserConstraint:
-		return tok.Elevated, tok.Text
+		return tok.Text
 	case asternous.StateConfirmedDecision:
-		return tok.SuccessBg, tok.SuccessText
+		return tok.Success
 	case asternous.StateEvidenceRef:
-		return tok.InfoBg, tok.InfoText
+		return tok.InfoText
 	case asternous.StateCandidateOption:
-		return tok.SelectedRow, tok.Text
+		return tok.Warning
 	case asternous.StateOpenQuestion:
-		return tok.ElementBg, tok.TextMuted
+		return tok.BorderStrong
 	default:
-		return tok.ElementBg, tok.TextMuted
+		return tok.TextMuted
 	}
 }
 
@@ -1082,39 +1100,74 @@ func renderDesignLedgerStrip(tok tokens.Tokens, store *ChatStore) {
 		ui.Show(store.LedgerExpanded, func() {
 			ui.Dynamic(func() {
 				entries := store.Ledger.Get()
-				ui.Row().Style(
+				ui.Column().Style(
 					motion.AccordionTransition(),
 					s.Width(s.Fill),
-					s.Wrap(true),
-					s.Gap(float32(tok.Spacing4)),
+					s.Gap(0),
 				).Children(func() {
+					rowIdx := 0
 					for _, spec := range ledgerStripKinds {
 						for _, item := range entries {
 							if item.Kind != spec.kind {
 								continue
 							}
+							if rowIdx > 0 {
+								components.HairlineDivider()
+							}
+							rowIdx++
 							entry := item
-							bg, fg := ledgerPillColors(tok, entry.Kind)
-							pillText := fmt.Sprintf("%s：%s", spec.label, entry.Summary)
+							dotCol := ledgerDotColor(tok, entry.Kind)
 							if entry.Kind == asternous.StateCandidateOption {
 								btn := ui.ButtonBase().
 									Label("采纳 " + entry.Summary).
 									Style(
 										motion.TactilePress(),
 										ui.Animate(&ui.Transition{Animation: motion.Effective(motion.Micro), Colors: true}),
+										s.Width(s.Fill),
+										s.Direction(s.Horizontal),
+										s.Align(s.Center),
+										s.Justify(s.SpaceBetween),
+										s.Gap(float32(tok.Spacing12)),
 										s.Padding(float32(tok.Spacing4), float32(tok.Spacing8)),
-										s.Radius(float32(tok.PillRadius)),
-										s.Background(bg),
+										s.Radius(float32(tok.ControlRadius)),
+										s.Background(s.Transparent),
 										s.BorderWidth(0),
-										s.Hover(s.Background(tok.ElementHover)),
+										s.Hover(s.Background(tok.GhostHover)),
 										s.Cursor(s.CursorPointer),
 									).
 									Children(func() {
-										ui.Text(pillText).Style(
+										ui.Row().Style(
+											s.Align(s.Center),
+											s.Gap(float32(tok.Spacing8)),
+											s.Grow(1),
+											s.MinWidth(0),
+										).Children(func() {
+											ui.Box().Style(
+												s.Width(6),
+												s.Height(6),
+												s.Radius(float32(tok.PillRadius)),
+												s.Background(dotCol),
+												s.NoShrink(true),
+											)
+											ui.Text(spec.label).Style(
+												s.FontSize(float32(tok.TextMeta)),
+												s.TextColor(tok.TextMuted),
+												s.SingleLine(true),
+												s.NoShrink(true),
+											)
+											ui.Text(entry.Summary).Style(
+												s.FontSize(float32(tok.TextData)),
+												s.FontWeight(s.Medium),
+												s.TextColor(tok.Text),
+												s.SingleLine(true),
+												s.Ellipsis("…"),
+											)
+										})
+										ui.Text("采纳 →").Style(
 											s.FontSize(float32(tok.TextMeta)),
-											s.FontWeight(s.Medium),
-											s.TextColor(fg),
+											s.TextColor(tok.InfoText),
 											s.SingleLine(true),
+											s.NoShrink(true),
 										)
 									})
 								btn.OnClick(func() {
@@ -1128,15 +1181,29 @@ func renderDesignLedgerStrip(tok tokens.Tokens, store *ChatStore) {
 								continue
 							}
 							ui.Row().Style(
+								s.Width(s.Fill),
+								s.Align(s.Center),
+								s.Gap(float32(tok.Spacing8)),
 								s.Padding(float32(tok.Spacing4), float32(tok.Spacing8)),
-								s.Radius(float32(tok.PillRadius)),
-								s.Background(bg),
-								s.BorderWidth(0),
 							).Children(func() {
-								ui.Text(pillText).Style(
+								ui.Box().Style(
+									s.Width(6),
+									s.Height(6),
+									s.Radius(float32(tok.PillRadius)),
+									s.Background(dotCol),
+									s.NoShrink(true),
+								)
+								ui.Text(spec.label).Style(
 									s.FontSize(float32(tok.TextMeta)),
-									s.TextColor(fg),
+									s.TextColor(tok.TextMuted),
 									s.SingleLine(true),
+									s.NoShrink(true),
+								)
+								ui.Text(entry.Summary).Style(
+									s.FontSize(float32(tok.TextData)),
+									s.TextColor(tok.Text),
+									s.SingleLine(true),
+									s.Ellipsis("…"),
 								)
 							})
 						}

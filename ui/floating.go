@@ -117,15 +117,23 @@ func renderFloatingPanel(
 			s.Padding(float32(tok.Spacing8), float32(tok.Spacing12)),
 			s.Background(tok.Fill1),
 		).Children(func() {
-			ui.Row().Style(s.Align(s.Center), s.Gap(float32(tok.Spacing8))).Children(func() {
+			ui.Row().Style(s.Align(s.Center), s.Gap(float32(tok.Spacing8)), s.Grow(1), s.MinWidth(0)).Children(func() {
 				agent.AsterOrb(tok, agent.OrbOptions{Size: 22, State: agent.OrbOpen, Static: opts.StaticOrb})
 				ui.Text("AsterNous").Style(
 					s.FontSize(float32(tok.TextBody)),
 					s.FontWeight(s.Semibold),
 					s.TextColor(tok.Text),
+					s.SingleLine(true),
+					s.NoShrink(true),
 				)
 				if opts.DocLabel != "" {
-					components.Badge(opts.DocLabel, components.BadgeNeutral)
+					ui.Text(opts.DocLabel).Style(
+						s.FontSize(float32(tok.TextMeta)),
+						s.TextColor(tok.TextMuted),
+						s.SingleLine(true),
+						s.Ellipsis("…"),
+						s.MinWidth(0),
+					)
 				}
 			})
 

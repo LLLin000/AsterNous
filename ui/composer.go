@@ -448,12 +448,20 @@ func renderComposerModelStrip(tok tokens.Tokens, store *ChatStore, models []agen
 				label = mod.ID
 			}
 			isActive := func() bool { return store.SelectedModel.Get() == mod.ID }
-			ctxTagFn := func() string {
+			metaTextFn := func() string {
 				prof := asternous.DefaultModelProfile(store.Settings.Get().Dialect, mod.ID)
+				ctxTag := fmt.Sprintf("%dk", prof.ContextWindow/1000)
 				if prof.ContextWindow >= 1000000 {
-					return "1M"
+					ctxTag = "1M"
 				}
-				return fmt.Sprintf("%dk", prof.ContextWindow/1000)
+				parts := []string{ctxTag}
+				if mod.SupportsVision {
+					parts = append(parts, "视觉")
+				}
+				if mod.SupportsThinking {
+					parts = append(parts, "推理")
+				}
+				return strings.Join(parts, " · ")
 			}
 			ui.ButtonBase().
 				Label("选择模型 " + label).
@@ -463,9 +471,9 @@ func renderComposerModelStrip(tok tokens.Tokens, store *ChatStore, models []agen
 					s.Direction(s.Horizontal),
 					s.Align(s.Center),
 					minHAttr,
-					s.Gap(float32(tok.Spacing4)),
+					s.Gap(float32(tok.Spacing8)),
 					s.Padding(0, float32(tok.Spacing8)),
-					s.Radius(float32(tok.PillRadius)),
+					s.Radius(float32(tok.ControlRadius)),
 					s.BorderWidth(1),
 					s.Dynamic(func() s.Attr {
 						if isActive() {
@@ -484,17 +492,16 @@ func renderComposerModelStrip(tok tokens.Tokens, store *ChatStore, models []agen
 							if isActive() {
 								return s.TextColor(tok.InfoText)
 							}
-							return s.TextColor(tok.TextMuted)
+							return s.TextColor(tok.Text)
 						}),
 						s.SingleLine(true),
 					)
-					components.Badge(ctxTagFn, components.BadgeNeutral)
-					if mod.SupportsVision {
-						components.Badge("视觉", components.BadgeNeutral)
-					}
-					if mod.SupportsThinking {
-						components.Badge("推理", components.BadgeNeutral)
-					}
+					ui.Text(metaTextFn).Style(
+						s.FontSize(float32(tok.TextMeta)),
+						s.FontFeatures("tnum"),
+						s.TextColor(tok.TextMuted),
+						s.SingleLine(true),
+					)
 				}).
 				OnClick(func() {
 					store.SelectModel(mod.ID)

@@ -306,17 +306,18 @@ func renderSectionBody(tok tokens.Tokens, store *ChatStore, sec SettingsSection,
 			})
 			components.HairlineDivider()
 			labeledField(tok, "上下文规格", func() {
-				ui.Row().Style(s.Wrap(true), s.Align(s.Center), s.Gap(float32(tok.Spacing4))).Children(func() {
-					components.Badge(func() string {
+				ui.Row().Style(s.Wrap(true), s.Align(s.Center), s.Gap(float32(tok.Spacing12))).Children(func() {
+					ui.Text(func() string {
 						prof := asternous.DefaultModelProfile(asternous.ModelDialect(d.Dialect.Get()), d.ModelID.Get())
-						return fmt.Sprintf("%dk 上下文", prof.ContextWindow/1000)
-					}, components.BadgeNeutral)
-					components.Badge(func() string {
-						prof := asternous.DefaultModelProfile(asternous.ModelDialect(d.Dialect.Get()), d.ModelID.Get())
-						return fmt.Sprintf("压缩阈值 %.0f%%", prof.CompactThresholdRatio*100)
-					}, components.BadgeNeutral)
+						return fmt.Sprintf("%dk 上下文 · %.0f%%", prof.ContextWindow/1000, prof.CompactThresholdRatio*100)
+					}).Style(
+						s.FontSize(float32(tok.TextMeta)),
+						s.FontFeatures("tnum"),
+						s.TextColor(tok.TextMuted),
+						s.SingleLine(true),
+					)
 					ui.Show(func() bool { return isLocalModelEndpoint(d.BaseURL.Get()) }, func() {
-						components.Badge("本地免密可用", components.BadgeSuccess)
+						statusDotText(tok, tok.Success, "本地免密可用")
 					})
 				})
 			})
@@ -349,19 +350,19 @@ func renderSectionBody(tok tokens.Tokens, store *ChatStore, sec SettingsSection,
 				ui.DynamicOn(store.ConnStatus.Get, func(status string) {
 					switch status {
 					case "connected":
-						components.Badge(func() string {
+						statusDotText(tok, tok.Success, func() string {
 							return fmt.Sprintf("已连接 · %d ms", store.ConnLatencyMs.Get())
-						}, components.BadgeSuccess)
+						})
 					case "testing":
-						components.Badge("正在测试…", components.BadgeNeutral)
+						statusDotText(tok, tok.TextMuted, "正在测试…")
 					case "error":
-						components.Badge(func() string {
+						statusDotText(tok, tok.Warning, func() string {
 							msg := store.ConnError.Get()
 							if msg == "" {
 								return "连接失败"
 							}
 							return msg
-						}, components.BadgeWarning)
+						})
 					}
 				})
 			})
@@ -517,9 +518,9 @@ func renderWriteOnlySecretFieldZH(
 				s.TextColor(tok.Text),
 			)
 			ui.Show(func() bool { return configured != nil && configured.Get() }, func() {
-				components.Badge("已配置", components.BadgeSuccess)
+				statusDotText(tok, tok.Success, "已配置")
 			}, func() {
-				components.Badge("未配置", components.BadgeNeutral)
+				statusDotText(tok, tok.BorderStrong, "未配置")
 			})
 		})
 		ui.Row().Style(
@@ -559,6 +560,28 @@ func renderWriteOnlySecretFieldZH(
 				})
 			})
 		})
+	})
+}
+
+func statusDotText[V ui.StringValue](tok tokens.Tokens, dotColor s.Color, text V) {
+	ui.Row().Style(
+		s.Align(s.Center),
+		s.Gap(float32(tok.Spacing8)),
+		s.NoShrink(true),
+	).Children(func() {
+		ui.Box().Style(
+			s.Width(6),
+			s.Height(6),
+			s.Radius(float32(tok.PillRadius)),
+			s.Background(dotColor),
+			s.NoShrink(true),
+		)
+		ui.Text(text).Style(
+			s.FontSize(float32(tok.TextMeta)),
+			s.FontFeatures("tnum"),
+			s.TextColor(tok.TextMuted),
+			s.SingleLine(true),
+		)
 	})
 }
 

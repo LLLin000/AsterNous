@@ -633,7 +633,7 @@ func RenderDraftWidgetCard(tok tokens.Tokens, st *DraftWidgetCardState, mobile b
 			ui.Box().Style(s.Width(s.Fill), s.Height(1), s.Background(tok.HairlineDivider))
 			ui.Row().Style(s.Width(s.Fill), s.Wrap(true), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(float32(tok.Spacing8))).Children(func() {
 				ui.Row().Style(s.Align(s.Center), s.Gap(float32(tok.Spacing8)), s.Wrap(true)).Children(func() {
-					renderCalmExpandToggle(tok, st.Expanded, "展开热图 ▾", "收起热图 ▴", "展开或收起孔板热图", mobile)
+					renderCalmExpandToggle(tok, st.Expanded, "展开视图 ▾", "收起视图 ▴", "切换视图密度", mobile)
 					headerExtraFn()
 				})
 				footerFn()
@@ -756,17 +756,17 @@ func renderDraftCardFooter(tok tokens.Tokens, st *DraftWidgetCardState, w *aster
 					})
 			}
 
-			ui.ButtonBase().
-				Label("复制结果").
+			moreBtn := ui.ButtonBase().
+				Label("更多操作").
 				Style(
 					motion.TactilePress(),
 					ui.Animate(&ui.Transition{Animation: motion.Effective(motion.Micro), Colors: true}),
 					s.Direction(s.Horizontal),
 					s.Align(s.Center),
 					s.Justify(s.Center),
-					s.Gap(float32(tok.Spacing4)),
 					s.MinHeight(touchH),
-					s.Padding(0, float32(tok.Spacing12)),
+					s.MinWidth(touchH),
+					s.Padding(0, float32(tok.Spacing8)),
 					s.Radius(float32(tok.ControlRadius)),
 					s.Background(s.Transparent),
 					s.Hover(s.Background(tok.GhostHover)),
@@ -776,39 +776,37 @@ func renderDraftCardFooter(tok tokens.Tokens, st *DraftWidgetCardState, w *aster
 					s.NoShrink(true),
 				).
 				Children(func() {
-					ui.Show(st.Copied, func() {
-						ui.Icon(lucide.Check()).Style(
-							s.Width(float32(tok.IconSm)),
-							s.Height(float32(tok.IconSm)),
-							s.TextColor(tok.SuccessText),
-							s.NoShrink(true),
-						)
-					}, func() {
-						ui.Icon(lucide.Copy()).Style(
-							s.Width(float32(tok.IconSm)),
-							s.Height(float32(tok.IconSm)),
-							s.TextColor(tok.TextMuted),
-							s.NoShrink(true),
-						)
-					})
-					ui.Text(func() string {
-						if st.Copied.Get() {
-							return "已复制"
-						}
-						return "复制结果"
-					}).Style(
-						s.FontSize(float32(tok.TextMeta)),
-						s.FontWeight(s.Medium),
-						s.Dynamic(func() s.Attr {
-							if st.Copied.Get() {
-								return s.TextColor(tok.SuccessText)
-							}
-							return s.TextColor(tok.TextMuted)
-						}),
-						s.SingleLine(true),
+					ui.Icon(lucide.Ellipsis()).Style(
+						s.Width(float32(tok.IconSm)),
+						s.Height(float32(tok.IconSm)),
+						s.TextColor(tok.TextMuted),
+						s.NoShrink(true),
 					)
-				}).
-				OnClick(func() {
+				})
+			moreBtn.PopoverMenuButton(func(m *ui.Menu) {
+				m.Style(
+					motion.AnchoredPopoverTransition(),
+					s.Background(tok.Surface),
+					tokens.TopLitBorder(tok, 1),
+					s.Radius(float32(tok.PanelRadius)),
+					s.Padding(float32(tok.Spacing4)),
+					s.TextColor(tok.Text),
+				)
+				m.ItemStyle(
+					s.Padding(float32(tok.Spacing4), float32(tok.Spacing8)),
+					s.Radius(tok.InnerPanelRadius(tok.Spacing4)),
+					s.FontSize(float32(tok.TextData)),
+				)
+				m.SeparatorStyle(
+					s.Height(1),
+					s.Margin(float32(tok.Spacing4), float32(tok.Spacing8)),
+					s.Background(tok.HairlineDivider),
+				)
+				copyLabel := "复制结果"
+				if st.Copied.Peek() {
+					copyLabel = "已复制"
+				}
+				m.Item(copyLabel).OnClick(func() {
 					summary := FormatDraftSummary(st, w)
 					if c := ui.Current(); c != nil {
 						c.WriteClipboard(summary)
@@ -818,50 +816,16 @@ func renderDraftCardFooter(tok tokens.Tokens, st *DraftWidgetCardState, w *aster
 					}
 					st.Copied.Set(true)
 				})
-
-			renderSoftAction := func(label string, icon *ui.SVG, onClick func()) {
-				ui.ButtonBase().
-					Label(label).
-					Style(
-						motion.TactilePress(),
-						ui.Animate(&ui.Transition{Animation: motion.Effective(motion.Micro), Colors: true}),
-						s.Direction(s.Horizontal),
-						s.Align(s.Center),
-						s.Justify(s.Center),
-						s.Gap(float32(tok.Spacing4)),
-						s.MinHeight(touchH),
-						s.Padding(0, float32(tok.Spacing12)),
-						s.Radius(float32(tok.ControlRadius)),
-						s.Background(s.Transparent),
-						s.Hover(s.Background(tok.GhostHover)),
-						s.Pressed(s.Background(tok.GhostActive)),
-						s.FocusVisible(s.BorderWidth(1), s.BorderColor(tok.InfoText)),
-						s.Cursor(s.CursorPointer),
-						s.NoShrink(true),
-					).
-					Children(func() {
-						ui.Icon(icon).Style(
-							s.Width(float32(tok.IconSm)),
-							s.Height(float32(tok.IconSm)),
-							s.TextColor(tok.TextMuted),
-							s.NoShrink(true),
-						)
-						ui.Text(label).Style(
-							s.FontSize(float32(tok.TextMeta)),
-							s.FontWeight(s.Medium),
-							s.TextColor(tok.TextMuted),
-							s.SingleLine(true),
-						)
-					}).
-					OnClick(onClick)
-			}
-
-			if st.OnSaveCustom != nil {
-				renderSoftAction("保存为组件", lucide.Bookmark(), st.OnSaveCustom)
-			}
-			if st.OnAskAI != nil {
-				renderSoftAction("让 AI 修改", lucide.Sparkles(), st.OnAskAI)
-			}
+				if st.OnSaveCustom != nil || st.OnAskAI != nil {
+					m.Separator()
+				}
+				if st.OnSaveCustom != nil {
+					m.Item("保存为组件").OnClick(st.OnSaveCustom)
+				}
+				if st.OnAskAI != nil {
+					m.Item("让 AI 修改").OnClick(st.OnAskAI)
+				}
+			})
 		})
 	}
 

@@ -541,11 +541,22 @@ func plateHasExternalRecords(doc *asterdoc.Document, plateID string) bool {
 	if doc == nil {
 		return false
 	}
-	for _, m := range flattenModules(doc.Modules) {
+	mods := flattenModules(doc.Modules)
+	plateCount := 0
+	for _, m := range mods {
+		if m.Kind == "plate" {
+			plateCount++
+		}
+	}
+	for _, m := range mods {
 		switch m.Kind {
 		case "data_table":
 			ref := strings.TrimSpace(firstNonEmptyStr(fmtString(m.Data["container_ref"]), fmtString(m.Data["plate_id"])))
-			if ref != "" && ref != plateID {
+			if ref != "" {
+				if ref != plateID {
+					continue
+				}
+			} else if plateCount != 1 {
 				continue
 			}
 			if rows, ok := m.Data["rows"].([]any); ok {

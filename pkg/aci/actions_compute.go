@@ -108,7 +108,7 @@ func buildOperationTargetRef(plateID, targetScope string, groupIDs, explicitWell
 		case len(explicitWells) > 0:
 			scope = string(asterdoc.ScopeExplicitSelection)
 		default:
-			scope = string(asterdoc.ScopeAllOccupiedWells)
+			scope = string(asterdoc.ScopeCellSeededWells)
 		}
 	}
 	return &asterdoc.OperationTargetRef{

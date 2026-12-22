@@ -193,8 +193,8 @@ func TestSC24PlateHeatmapDefaultsCompactAndToggles(t *testing.T) {
 		t.Fatal("SC-24 must default to Compact (Expanded=false) in Chat")
 	}
 	textsCompact := strings.Join(tt.Texts(), "\n")
-	if !strings.Contains(textsCompact, "展开热图 ▾") {
-		t.Fatalf("SC-24 compact state missing '展开热图 ▾':\n%s", textsCompact)
+	if !strings.Contains(textsCompact, "展开视图 ▾") {
+		t.Fatalf("SC-24 compact state missing '展开视图 ▾':\n%s", textsCompact)
 	}
 	if !strings.Contains(textsCompact, "ok 2") {
 		t.Fatalf("SC-24 compact summary missing count 'ok 2':\n%s", textsCompact)
@@ -204,15 +204,15 @@ func TestSC24PlateHeatmapDefaultsCompactAndToggles(t *testing.T) {
 		t.Fatalf("SC-24 compact view must not render full expanded heatmap controls:\n%s", textsCompact)
 	}
 
-	if err := tt.Click("展开热图 ▾"); err != nil {
-		t.Fatalf("failed to click 展开热图 ▾: %v", err)
+	if err := tt.Click("展开视图 ▾"); err != nil {
+		t.Fatalf("failed to click 展开视图 ▾: %v", err)
 	}
 	tt.Frame()
 	if !card.Expanded.Get() {
-		t.Fatal("expected SC-24 Expanded=true after clicking 展开热图 ▾")
+		t.Fatal("expected SC-24 Expanded=true after clicking 展开视图 ▾")
 	}
 	textsExpanded := strings.Join(tt.Texts(), "\n")
-	if !strings.Contains(textsExpanded, "收起热图 ▴") || !strings.Contains(textsExpanded, "读数热图") {
+	if !strings.Contains(textsExpanded, "收起视图 ▴") || !strings.Contains(textsExpanded, "读数热图") {
 		t.Fatalf("SC-24 expanded view missing toggle or full heatmap controls:\n%s", textsExpanded)
 	}
 }

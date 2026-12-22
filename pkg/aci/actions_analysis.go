@@ -285,7 +285,17 @@ func (s *Service) AnalyzeReadout(_ context.Context, req AnalyzeReadoutReq) Respo
 	// Load cells either inline or from document data_table.
 	cells, plateExcluded, tableRef, err := s.resolveAnalysisCells(req)
 	if err != nil {
-		return errorResp("analyze_readout", "DATA_LOAD_ERROR", err.Error(), "pass valid cells or an existing data_table_id")
+		code := "DATA_LOAD_ERROR"
+		hint := "pass valid cells or an existing data_table_id"
+		switch {
+		case strings.HasPrefix(err.Error(), "AMBIGUOUS_DATA_TABLE"):
+			code = "AMBIGUOUS_DATA_TABLE"
+			hint = "specify data_table_id explicitly from the candidate list"
+		case strings.HasPrefix(err.Error(), "AMBIGUOUS_VALUE_COLUMN"):
+			code = "AMBIGUOUS_VALUE_COLUMN"
+			hint = "specify value_column explicitly from the candidate list"
+		}
+		return errorResp("analyze_readout", code, err.Error(), hint)
 	}
 
 	switch kind {
@@ -436,20 +446,24 @@ func (s *Service) resolveAnalysisCells(req AnalyzeReadoutReq) ([]analysis.Cell, 
 	if err != nil && doc == nil {
 		return nil, nil, "", err
 	}
-	var dtMod *asterdoc.Module
+	var matchingDTs []asterdoc.Module
+	var allDTIDs []string
 	for _, m := range flattenModules(doc.Modules) {
 		if m.Kind != "data_table" {
 			continue
 		}
+		allDTIDs = append(allDTIDs, m.ID)
 		if req.DataTableID == "" || strings.EqualFold(m.ID, req.DataTableID) {
-			cp := m
-			dtMod = &cp
-			break
+			matchingDTs = append(matchingDTs, m)
 		}
 	}
-	if dtMod == nil {
+	if req.DataTableID == "" && len(matchingDTs) > 1 {
+		return nil, nil, "", fmt.Errorf("AMBIGUOUS_DATA_TABLE: multiple data_table modules exist (%s); specify data_table_id explicitly", strings.Join(allDTIDs, ", "))
+	}
+	if len(matchingDTs) == 0 {
 		return nil, nil, "", fmt.Errorf("data_table %q not found", req.DataTableID)
 	}
+	dtMod := &matchingDTs[0]
 
 	plateID := firstNonEmptyStr(req.PlateID, fmtString(dtMod.Data["container_ref"]))
 	excludedSet := map[string]bool{}
@@ -468,18 +482,24 @@ func (s *Service) resolveAnalysisCells(req AnalyzeReadoutReq) ([]analysis.Cell, 
 
 	valCol := strings.TrimSpace(req.ValueColumn)
 	if valCol == "" {
+		var numCols []string
 		if cols, ok := dtMod.Data["columns"].([]any); ok {
 			for _, rawC := range cols {
 				if cm, ok := rawC.(map[string]any); ok {
 					vk, _ := cm["value_kind"].(string)
 					if vk == "number" {
 						if k, _ := cm["key"].(string); k != "" {
-							valCol = k
-							break
+							numCols = append(numCols, k)
 						}
 					}
 				}
 			}
+		}
+		if len(numCols) > 1 {
+			return nil, nil, "", fmt.Errorf("AMBIGUOUS_VALUE_COLUMN: multiple numeric columns in data_table %q (%s); specify value_column explicitly", dtMod.ID, strings.Join(numCols, ", "))
+		}
+		if len(numCols) == 1 {
+			valCol = numCols[0]
 		}
 	}
 	if valCol == "" {

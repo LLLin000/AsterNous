@@ -384,3 +384,120 @@ Treatment showed statistically significant effect (p < 0.05, n=3).
 }
 
 func ptrFloat(v float64) *float64 { return &v }
+
+func TestAnalyzeReadoutRejectsAmbiguousTableAndColumn(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("ambiguous_data_table", func(t *testing.T) {
+		doc := `---
+asterml: "2.1"
+kind: experiment
+id: amb-dt
+title: Ambiguous DT
+---
+` + "```asterlab" + `
+kind: data_table
+id: dt-alpha
+schema: 1
+columns:
+  - {key: group, label: Group, value_kind: text}
+  - {key: od450, label: OD450, value_kind: number}
+rows:
+  - {group: ctrl, od450: 1.0}
+` + "```" + `
+` + "```asterlab" + `
+kind: data_table
+id: dt-beta
+schema: 1
+columns:
+  - {key: group, label: Group, value_kind: text}
+  - {key: od450, label: OD450, value_kind: number}
+rows:
+  - {group: ctrl, od450: 0.8}
+` + "```" + `
+`
+		svc, _, _ := openTestService(t, doc, false)
+		resp := svc.AnalyzeReadout(ctx, AnalyzeReadoutReq{Kind: "cck8", ControlGroup: "ctrl"})
+		if resp.OK || resp.Error == nil || resp.Error.Code != "AMBIGUOUS_DATA_TABLE" {
+			t.Fatalf("expected AMBIGUOUS_DATA_TABLE, got %+v", resp)
+		}
+		if !strings.Contains(resp.Error.Message, "dt-alpha") || !strings.Contains(resp.Error.Message, "dt-beta") {
+			t.Fatalf("expected candidate table IDs in error message, got %q", resp.Error.Message)
+		}
+	})
+
+	t.Run("ambiguous_value_column", func(t *testing.T) {
+		doc := `---
+asterml: "2.1"
+kind: experiment
+id: amb-col
+title: Ambiguous Col
+---
+` + "```asterlab" + `
+kind: data_table
+id: dt-only
+schema: 1
+columns:
+  - {key: group, label: Group, value_kind: text}
+  - {key: od450, label: OD450, value_kind: number}
+  - {key: od600, label: OD600, value_kind: number}
+rows:
+  - {group: ctrl, od450: 1.0, od600: 0.5}
+` + "```" + `
+`
+		svc, _, _ := openTestService(t, doc, false)
+		resp := svc.AnalyzeReadout(ctx, AnalyzeReadoutReq{Kind: "cck8", ControlGroup: "ctrl"})
+		if resp.OK || resp.Error == nil || resp.Error.Code != "AMBIGUOUS_VALUE_COLUMN" {
+			t.Fatalf("expected AMBIGUOUS_VALUE_COLUMN, got %+v", resp)
+		}
+		if !strings.Contains(resp.Error.Message, "od450") || !strings.Contains(resp.Error.Message, "od600") {
+			t.Fatalf("expected candidate column keys in error message, got %q", resp.Error.Message)
+		}
+	})
+
+	t.Run("multi_plate_unlinked_dt_not_locking_plate", func(t *testing.T) {
+		docSrc := `---
+asterml: "2.1"
+title: Multi Plate Unlinked
+---
+` + "```asterlab" + `
+kind: group_table
+id: gt-u
+schema: 1
+rows:
+  - {id: g1, name: G1, role: treatment}
+` + "```" + `
+` + "```asterlab" + `
+kind: plate
+id: p1
+schema: 1
+format: 12
+groups: {g1: [A1]}
+` + "```" + `
+` + "```asterlab" + `
+kind: plate
+id: p2
+schema: 1
+format: 12
+groups: {g1: [B1]}
+` + "```" + `
+` + "```asterlab" + `
+kind: data_table
+id: dt-unlinked
+schema: 1
+columns:
+  - {key: well, label: Well, value_kind: text}
+  - {key: value, label: Value, value_kind: number}
+rows:
+  - {well: A1, value: 1.0}
+` + "```" + `
+`
+		parsed, err := asterdoc.Parse(docSrc)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if plateHasExternalRecords(parsed, "p1") || plateHasExternalRecords(parsed, "p2") {
+			t.Fatalf("unlinked data_table in multi-plate doc must NOT falsely mark plates as having external records")
+		}
+	})
+}

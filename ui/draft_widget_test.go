@@ -235,20 +235,21 @@ func TestDraftWidgetCardRenderPatchAndCommit(t *testing.T) {
 	if !tt.HasText("调整参数 ▾") {
 		t.Fatalf("expected compact footer adjust toggle in Chat render, texts=%v", tt.Texts())
 	}
-	if !tt.HasText("复制结果") {
-		t.Fatalf("expected compact footer copy button in Chat render, texts=%v", tt.Texts())
-	}
 	if !tt.HasText("确认写入文档") {
 		t.Fatalf("expected commit CTA in Chat render, texts=%v", tt.Texts())
 	}
 
-	// Verify Copy button produces clean plain-text scientific summary without raw SC-*/blk-* tags.
+	// Verify overflow menu Copy action produces clean plain-text scientific summary without raw SC-*/blk-* tags.
 	var copiedSummary string
 	store.mu.Lock()
 	if card := store.draftCards[rSeed.DraftWidget.DraftID]; card != nil {
 		card.OnCopy = func(sum string) { copiedSummary = sum }
 	}
 	store.mu.Unlock()
+	if err := tt.Click("更多操作"); err != nil {
+		t.Fatalf("click 更多操作 failed: %v", err)
+	}
+	tt.Frame()
 	if err := tt.Click("复制结果"); err != nil {
 		t.Fatalf("click 复制结果 failed: %v", err)
 	}

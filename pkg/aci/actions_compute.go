@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"sort"
 	"strings"
 
 	"github.com/LLLin000/AsterCore/asterdoc"
@@ -648,8 +649,21 @@ func (s *Service) PrepareSolution(ctx context.Context, req PrepareSolutionReq) R
 		}
 		if req.Commit {
 			var targetCountVal any = req.TargetCount
-			if targetRef != nil && len(req.GroupIDs) == 0 && len(req.ExplicitWells) == 0 && targetRef.Scope == asterdoc.ScopeCellSeededWells {
-				targetCountVal = fmt.Sprintf("@plate.%s.sample_wells", targetRef.ContainerID)
+			if targetRef != nil && len(req.ExplicitWells) == 0 {
+				if len(req.GroupIDs) > 0 {
+					cleanGroups := make([]string, 0, len(req.GroupIDs))
+					for _, g := range req.GroupIDs {
+						if tg := strings.TrimSpace(g); tg != "" {
+							cleanGroups = append(cleanGroups, tg)
+						}
+					}
+					if len(cleanGroups) > 0 {
+						sort.Strings(cleanGroups)
+						targetCountVal = fmt.Sprintf("@plate.%s.group_wells(%s)", targetRef.ContainerID, strings.Join(cleanGroups, ","))
+					}
+				} else if targetRef.Scope == asterdoc.ScopeCellSeededWells {
+					targetCountVal = fmt.Sprintf("@plate.%s.sample_wells", targetRef.ContainerID)
+				}
 			}
 			props := map[string]any{
 				"mode": "ratio_dilution",

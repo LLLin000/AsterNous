@@ -46,6 +46,7 @@ type DraftWidgetCardState struct {
 	OnAskAI      func()
 
 	syncing     bool
+	docIR       *DocumentIRCardState
 	cellSeeding *vizui.CellSeedingBlockState
 	ratioPrep   *vizui.RatioPrepBlockState
 	serialDil   *vizui.SerialDilutionBlockState
@@ -113,6 +114,19 @@ func (st *DraftWidgetCardState) hydrateFromWidget(w *asternous.DraftWidget) {
 		return
 	}
 	st.ensureSignals()
+	// Route compiled ir.DocumentIR payloads live through asterviz_atoms BEFORE legacy SC-* switch.
+	if docIR := ExtractDocumentIR(w); docIR != nil {
+		dbg := st.DebugMode != nil && st.DebugMode.Peek()
+		cleanTitle := stripDraftDebugTags(w.Title, dbg)
+		if st.docIR == nil {
+			st.docIR = NewDocumentIRCardState(w.DraftID, cleanTitle, docIR)
+			st.docIR.Expanded = st.Expanded
+		} else {
+			st.docIR.Expanded = st.Expanded
+			st.docIR.SyncDoc(cleanTitle, docIR)
+		}
+		return
+	}
 	switch w.Component {
 	case "SC-14":
 		var stored struct {
@@ -477,6 +491,8 @@ func RenderDraftWidgetCard(tok tokens.Tokens, st *DraftWidgetCardState, mobile b
 		if !debugOn && w.Title != "" {
 			cleanedTitle := stripDraftDebugTags(w.Title, false)
 			switch {
+			case st.docIR != nil:
+				st.docIR.Title = cleanedTitle
 			case st.cellSeeding != nil:
 				st.cellSeeding.Title = cleanedTitle
 			case st.ratioPrep != nil:
@@ -555,6 +571,14 @@ func RenderDraftWidgetCard(tok tokens.Tokens, st *DraftWidgetCardState, mobile b
 		}
 
 		switch {
+		case st.docIR != nil:
+			st.docIR.Expanded = st.Expanded
+			RenderDocumentIRBody(tok, st.docIR, mobile, headerExtraFn)
+			ui.Box().Style(s.Width(s.Fill), s.Height(1), s.Background(tok.HairlineDivider))
+			ui.Row().Style(s.Width(s.Fill), s.Wrap(true), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(float32(tok.Spacing8))).Children(func() {
+				renderCalmExpandToggle(tok, st.Expanded, "展开视图 ▾", "收起视图 ▴", "切换视图密度", mobile)
+				footerFn()
+			})
 		case st.cellSeeding != nil:
 			st.cellSeeding.Compact = true
 			st.cellSeeding.HideHeaderToggle = true
@@ -601,10 +625,17 @@ func RenderDraftWidgetCard(tok tokens.Tokens, st *DraftWidgetCardState, mobile b
 			st.doseResp.CompactFooter = footerFn
 			stripInnerCardChrome(vizui.RenderDoseResponseBlock(tok, st.doseResp, mobile))
 		case st.heatmap != nil:
-			stripInnerCardChrome(vizui.RenderPlateHeatmap(tok, st.heatmap, mobile))
+			if st.Expanded.Get() {
+				stripInnerCardChrome(vizui.RenderPlateHeatmap(tok, st.heatmap, mobile))
+			} else {
+				renderCompactHeatmapSummary(tok, st.heatmap)
+			}
 			ui.Box().Style(s.Width(s.Fill), s.Height(1), s.Background(tok.HairlineDivider))
 			ui.Row().Style(s.Width(s.Fill), s.Wrap(true), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(float32(tok.Spacing8))).Children(func() {
-				ui.Row().Style(s.Align(s.Center), s.Gap(float32(tok.Spacing8)), s.Wrap(true)).Children(headerExtraFn)
+				ui.Row().Style(s.Align(s.Center), s.Gap(float32(tok.Spacing8)), s.Wrap(true)).Children(func() {
+					renderCalmExpandToggle(tok, st.Expanded, "展开热图 ▾", "收起热图 ▴", "展开或收起孔板热图", mobile)
+					headerExtraFn()
+				})
 				footerFn()
 			})
 		default:
@@ -1033,6 +1064,87 @@ func FormatDraftSummary(st *DraftWidgetCardState, w *asternous.DraftWidget) stri
 	}
 
 	return strings.Join(lines, "\n")
+}
+
+func renderCompactHeatmapSummary(tok tokens.Tokens, hm *vizui.PlateHeatmapState) {
+	if hm == nil {
+		return
+	}
+	okCnt, missingCnt, overflowCnt, excludedCnt := hm.Counts()
+	title := strings.TrimSpace(hm.PlateTitle)
+	if title == "" {
+		title = fmt.Sprintf("%d 孔板热图", hm.Format)
+	}
+	var lo, hi float64
+	hasRange := false
+	for _, w := range hm.Wells {
+		if w.Status == "ok" && w.Value != nil {
+			v := *w.Value
+			if !hasRange || v < lo {
+				lo = v
+			}
+			if !hasRange || v > hi {
+				hi = v
+			}
+			hasRange = true
+		}
+	}
+	ui.Column().Key("sc24-compact-summary").Style(
+		s.Width(s.Fill),
+		s.Gap(float32(tok.Spacing8)),
+	).Children(func() {
+		ui.Row().Style(s.Width(s.Fill), s.Wrap(true), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(float32(tok.Spacing8))).Children(func() {
+			ui.Text(title).Style(
+				s.FontSize(float32(tok.TextData)),
+				s.FontWeight(s.Semibold),
+				s.TextColor(tok.Text),
+				s.SingleLine(true),
+				s.Ellipsis("…"),
+			)
+			if hm.Metric != "" {
+				lbl := hm.Metric
+				if hm.Unit != "" {
+					lbl += " (" + hm.Unit + ")"
+				}
+				ui.Text(lbl).Style(
+					s.FontSize(float32(tok.TextMeta)),
+					s.FontFeatures("tnum"),
+					s.TextColor(tok.TextMuted),
+					s.SingleLine(true),
+				)
+			}
+		})
+		ui.Row().Style(s.Width(s.Fill), s.Wrap(true), s.Align(s.Center), s.Gap(float32(tok.Spacing12))).Children(func() {
+			renderStatusCount := func(state geo.StatusState, label string, fg s.Color, done bool) {
+				opts := []geo.StatusOption{geo.WithStatusSize(float32(tok.IconSm) - float32(tok.Spacing4)), geo.WithStatusLabel(label)}
+				if done {
+					opts = append(opts, geo.WithSignalDone())
+				}
+				ui.Row().Style(s.Align(s.Center), s.Gap(float32(tok.Spacing4)), s.NoShrink(true)).Children(func() {
+					geo.StatusGlyph(tok, state, opts...)
+					ui.Text(label).Style(
+						s.FontSize(float32(tok.TextMeta)),
+						s.FontFeatures("tnum"),
+						s.TextColor(fg),
+						s.SingleLine(true),
+					)
+				})
+			}
+			renderStatusCount(geo.StatusDone, fmt.Sprintf("ok %d", okCnt), tok.SuccessText, true)
+			renderStatusCount(geo.StatusPlanned, fmt.Sprintf("missing %d", missingCnt), tok.NeutralText, false)
+			renderStatusCount(geo.StatusBlocked, fmt.Sprintf("overflow %d", overflowCnt), tok.DangerText, false)
+			renderStatusCount(geo.StatusExcluded, fmt.Sprintf("excluded %d", excludedCnt), tok.WarningText, false)
+			ui.Spacer()
+			if hasRange {
+				ui.Text(fmt.Sprintf("%.3g – %.3g", lo, hi)).Style(
+					s.FontSize(float32(tok.TextMeta)),
+					s.FontFeatures("tnum"),
+					s.TextColor(tok.TextMuted),
+					s.SingleLine(true),
+				)
+			}
+		})
+	})
 }
 
 func renderDraftFallbackSummary(tok tokens.Tokens, w *asternous.DraftWidget, debugOn bool, headerExtra func()) {

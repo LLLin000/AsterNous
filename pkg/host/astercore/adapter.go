@@ -20,6 +20,7 @@ import (
 	"github.com/LLLin000/AsterCore/asterviz"
 	"github.com/LLLin000/AsterCore/asterviz/ir"
 	"github.com/LLLin000/AsterCore/asterviz/registry"
+	"github.com/LLLin000/AsterCore/docengine"
 	corescimath "github.com/LLLin000/AsterCore/scimath"
 
 	"github.com/LLLin000/AsterNous/pkg/asterml"
@@ -240,6 +241,19 @@ func ApplyOpsWithMeta(src string, ops []tx.EditOp, modeLab bool) (tx.ApplyResult
 		NextSource: src,
 		CreatedIDs: map[string]string{},
 	}
+	// Stratum-3 seal guard: Agent cannot apply Design edits onto a sealed document.
+	if !modeLab {
+		if env, envErr := asterdoc.ParseEnvelope(src); envErr == nil && env != nil && env.Frontmatter.Seal != nil {
+			if strings.TrimSpace(env.Frontmatter.Seal.DesignSHA256) != "" || strings.TrimSpace(env.Frontmatter.Seal.ExecutionSHA256) != "" {
+				return tx.ApplyResult{}, &docengine.ErrSealedDesign{Target: "agent_edit"}
+			}
+		}
+		if eng, engErr := docengine.New(src); engErr == nil && eng.IsSealed() {
+			return tx.ApplyResult{}, &docengine.ErrSealedDesign{Target: "agent_edit"}
+		}
+	}
+	// Capture pre-edit pinned wells so Agent mutations enforce docengine.PolicyAbortOnPinned.
+	beforePinnedPlates := snapshotPinnedPlates(src)
 	affectedSeen := map[string]bool{}
 	working := src
 	mode := astercmd.ModeEdit
@@ -295,8 +309,355 @@ func ApplyOpsWithMeta(src string, ops []tx.EditOp, modeLab bool) (tx.ApplyResult
 		}
 		i++
 	}
+	// Enforce PolicyAbortOnPinned against pre-edit human-pinned wells.
+	if len(beforePinnedPlates) > 0 {
+		if conflictErr := detectAgentPinnedConflicts(beforePinnedPlates, working); conflictErr != nil {
+			return tx.ApplyResult{}, conflictErr
+		}
+	}
+	// Re-materialize Stratum-1 FillOps + CacheMeta.SolverDigest on affected/stale plates.
+	rematSrc, rematErr := rematerializeFillOpPlates(working, affectedSeen)
+	if rematErr == nil && rematSrc != "" {
+		working = rematSrc
+	}
 	out.NextSource = working
 	return out, nil
+}
+
+type pinnedPlateSnapshot struct {
+	plate     *asterdoc.Plate
+	pinnedSet map[string]bool
+	fillOps   map[string]string
+}
+
+func snapshotPinnedPlates(src string) []pinnedPlateSnapshot {
+	doc, err := asterdoc.Parse(src)
+	if err != nil || doc == nil {
+		return nil
+	}
+	var out []pinnedPlateSnapshot
+	visit := func(m asterdoc.Module) {
+		if m.Kind != "plate" {
+			return
+		}
+		p := modulePlate(m)
+		if p == nil || p.ID == "" {
+			return
+		}
+		pinned := p.EffectivePinnedWellSet()
+		if len(pinned) == 0 {
+			return
+		}
+		opsSig := make(map[string]string, len(p.FillOps))
+		for _, op := range p.FillOps {
+			b, _ := json.Marshal(op)
+			opsSig[op.ID] = string(b)
+		}
+		out = append(out, pinnedPlateSnapshot{plate: p, pinnedSet: pinned, fillOps: opsSig})
+	}
+	for _, m := range doc.Modules {
+		visit(m)
+		if m.Kind == "step" && m.Data != nil {
+			if blks, ok := m.Data["blocks"].([]any); ok {
+				for _, rb := range blks {
+					if bm, ok := rb.(map[string]any); ok {
+						id, _ := bm["id"].(string)
+						kind, _ := bm["kind"].(string)
+						visit(asterdoc.Module{Kind: kind, ID: id, Data: bm})
+					}
+				}
+			}
+		}
+	}
+	return out
+}
+
+func modulePlate(m asterdoc.Module) *asterdoc.Plate {
+	if m.Plate != nil {
+		return m.Plate
+	}
+	if m.Data != nil {
+		if raw, err := json.Marshal(m.Data); err == nil {
+			var p asterdoc.Plate
+			if json.Unmarshal(raw, &p) == nil && p.ID != "" {
+				return &p
+			}
+		}
+	}
+	return nil
+}
+
+func detectAgentPinnedConflicts(before []pinnedPlateSnapshot, afterSrc string) error {
+	afterDoc, err := asterdoc.Parse(afterSrc)
+	if err != nil || afterDoc == nil {
+		return nil
+	}
+	afterPlates := map[string]*asterdoc.Plate{}
+	visit := func(m asterdoc.Module) {
+		if m.Kind == "plate" {
+			if p := modulePlate(m); p != nil && p.ID != "" {
+				afterPlates[p.ID] = p
+			}
+		}
+	}
+	for _, m := range afterDoc.Modules {
+		visit(m)
+		if m.Kind == "step" && m.Data != nil {
+			if blks, ok := m.Data["blocks"].([]any); ok {
+				for _, rb := range blks {
+					if bm, ok := rb.(map[string]any); ok {
+						id, _ := bm["id"].(string)
+						kind, _ := bm["kind"].(string)
+						visit(asterdoc.Module{Kind: kind, ID: id, Data: bm})
+					}
+				}
+			}
+		}
+	}
+	for _, snap := range before {
+		ap := afterPlates[snap.plate.ID]
+		conflicts := map[string]bool{}
+		if ap == nil {
+			for uw := range snap.pinnedSet {
+				conflicts[uw] = true
+			}
+		} else {
+			afterPinned := ap.EffectivePinnedWellSet()
+			bpGroups := snap.plate.WellGroups()
+			apGroups := ap.WellGroups()
+			for uw := range snap.pinnedSet {
+				if !afterPinned[uw] {
+					conflicts[uw] = true
+					continue
+				}
+				if bpGroups[uw] != apGroups[uw] ||
+					snap.plate.Roles[uw] != ap.Roles[uw] ||
+					snap.plate.Samples[uw] != ap.Samples[uw] ||
+					snap.plate.Replicates[uw] != ap.Replicates[uw] {
+					conflicts[uw] = true
+					continue
+				}
+				for layer, lm := range snap.plate.Layers {
+					afterVal := ""
+					if ap.Layers != nil && ap.Layers[layer] != nil {
+						afterVal = ap.Layers[layer][uw]
+					}
+					if lm[uw] != afterVal {
+						conflicts[uw] = true
+						break
+					}
+				}
+				for layer, lm := range ap.Layers {
+					beforeVal := ""
+					if snap.plate.Layers != nil && snap.plate.Layers[layer] != nil {
+						beforeVal = snap.plate.Layers[layer][uw]
+					}
+					if lm[uw] != beforeVal {
+						conflicts[uw] = true
+						break
+					}
+				}
+			}
+			// Also detect any pinned override that was removed, unpinned, or altered.
+			afterOvByKey := make(map[string]asterdoc.CellOverride, len(ap.Overrides))
+			for _, ov := range ap.Overrides {
+				k := strings.ToUpper(strings.TrimSpace(ov.Well)) + "\x00" + strings.ToLower(strings.TrimSpace(ov.Layer))
+				afterOvByKey[k] = ov
+			}
+			for _, ov := range snap.plate.Overrides {
+				if !ov.Pinned {
+					continue
+				}
+				uw := strings.ToUpper(strings.TrimSpace(ov.Well))
+				k := uw + "\x00" + strings.ToLower(strings.TrimSpace(ov.Layer))
+				aov, ok := afterOvByKey[k]
+				if !ok || !aov.Pinned || aov.Value != ov.Value {
+					conflicts[uw] = true
+				}
+			}
+			// Also detect any new/modified FillOp whose wells intersect human-pinned wells.
+			for _, op := range ap.FillOps {
+				if !op.IsEnabled() {
+					continue
+				}
+				b, _ := json.Marshal(op)
+				if prevSig, existed := snap.fillOps[op.ID]; existed && prevSig == string(b) {
+					continue
+				}
+				for _, tok := range op.Wells {
+					for _, w := range expandWellTokenUpper(tok) {
+						if snap.pinnedSet[w] {
+							conflicts[w] = true
+						}
+					}
+				}
+			}
+		}
+		if len(conflicts) > 0 {
+			wells := make([]string, 0, len(conflicts))
+			for uw := range conflicts {
+				wells = append(wells, uw)
+			}
+			sort.Strings(wells)
+			return &docengine.ErrPinnedWellConflict{PlateID: snap.plate.ID, Wells: wells}
+		}
+	}
+	return nil
+}
+
+func expandWellTokenUpper(token string) []string {
+	t := strings.ToUpper(strings.TrimSpace(token))
+	if t == "" {
+		return nil
+	}
+	if !strings.Contains(t, ":") {
+		return []string{t}
+	}
+	parts := strings.SplitN(t, ":", 2)
+	if len(parts[0]) < 2 || len(parts[1]) < 2 {
+		return []string{t}
+	}
+	r1 := int(parts[0][0] - 'A')
+	r2 := int(parts[1][0] - 'A')
+	var c1, c2 int
+	if _, err := fmt.Sscanf(parts[0][1:], "%d", &c1); err != nil {
+		return []string{t}
+	}
+	if _, err := fmt.Sscanf(parts[1][1:], "%d", &c2); err != nil {
+		return []string{t}
+	}
+	if r1 > r2 {
+		r1, r2 = r2, r1
+	}
+	if c1 > c2 {
+		c1, c2 = c2, c1
+	}
+	var out []string
+	for r := r1; r <= r2; r++ {
+		for c := c1; c <= c2; c++ {
+			out = append(out, fmt.Sprintf("%c%d", 'A'+r, c))
+		}
+	}
+	return out
+}
+
+func rematerializeFillOpPlates(src string, affected map[string]bool) (string, error) {
+	doc, err := asterdoc.Parse(src)
+	if err != nil || doc == nil {
+		return src, err
+	}
+	params := map[string]asterdoc.QuantityVal{}
+	type plateRef struct {
+		plate *asterdoc.Plate
+		owner string
+	}
+	var plates []plateRef
+	visit := func(m asterdoc.Module, owner string) {
+		switch m.Kind {
+		case "param_table":
+			rows, _ := m.Data["rows"].([]any)
+			for _, raw := range rows {
+				rm, ok := raw.(map[string]any)
+				if !ok {
+					continue
+				}
+				k := strings.TrimSpace(fmt.Sprint(rm["key"]))
+				if k == "" || k == "<nil>" {
+					continue
+				}
+				unit, _ := rm["unit"].(string)
+				if n, ok := asterdoc.NumericValue(rm["value"]); ok {
+					params[k] = asterdoc.QuantityVal{Value: n, Unit: strings.TrimSpace(unit)}
+				}
+				if act, ok := asterdoc.NumericValue(rm["actual"]); ok {
+					params[k] = asterdoc.QuantityVal{Value: act, Unit: strings.TrimSpace(unit)}
+				}
+			}
+		case "plate":
+			if p := modulePlate(m); p != nil && p.ID != "" && len(p.FillOps) > 0 {
+				plates = append(plates, plateRef{plate: p, owner: owner})
+			}
+		}
+	}
+	for _, m := range doc.Modules {
+		visit(m, "")
+		if m.Kind == "step" && m.Data != nil {
+			if blks, ok := m.Data["blocks"].([]any); ok {
+				for _, rb := range blks {
+					if bm, ok := rb.(map[string]any); ok {
+						id, _ := bm["id"].(string)
+						kind, _ := bm["kind"].(string)
+						visit(asterdoc.Module{Kind: kind, ID: id, Data: bm}, m.ID)
+					}
+				}
+			}
+		}
+	}
+	if len(plates) == 0 {
+		return src, nil
+	}
+	working := src
+	for _, pr := range plates {
+		mp, mErr := docengine.MaterializePlate(pr.plate, params, docengine.EngineVersion)
+		if mErr != nil {
+			return working, mErr
+		}
+		if !affected[pr.plate.ID] && pr.plate.CacheMeta != nil && pr.plate.CacheMeta.SolverDigest == mp.SolverDigest {
+			continue
+		}
+		p := mp.Plate
+		props := map[string]any{
+			"groups": p.Groups,
+		}
+		if len(p.Roles) > 0 {
+			props["roles"] = p.Roles
+		} else {
+			props["roles"] = nil
+		}
+		if len(p.Samples) > 0 {
+			props["samples"] = p.Samples
+		}
+		if len(p.Replicates) > 0 {
+			props["replicates"] = p.Replicates
+		}
+		if len(p.Layers) > 0 {
+			props["layers"] = p.Layers
+		} else {
+			props["layers"] = nil
+		}
+		if len(p.PinnedWells) > 0 {
+			props["pinned_wells"] = p.PinnedWells
+		} else {
+			props["pinned_wells"] = nil
+		}
+		if len(p.FillOps) > 0 {
+			props["fill_ops"] = p.FillOps
+		} else {
+			props["fill_ops"] = nil
+		}
+		if len(p.Overrides) > 0 {
+			props["overrides"] = p.Overrides
+		} else {
+			props["overrides"] = nil
+		}
+		if p.CacheMeta != nil {
+			props["cache_meta"] = p.CacheMeta
+		}
+		var uErr error
+		if pr.owner != "" {
+			working, uErr = asterdoc.UpdateStepBlockInSource(working, pr.owner, pr.plate.ID, props)
+		} else {
+			working, uErr = doc.UpdateModule(pr.plate.ID, props)
+		}
+		if uErr != nil {
+			return working, uErr
+		}
+		doc, uErr = asterdoc.Parse(working)
+		if uErr != nil {
+			return working, uErr
+		}
+	}
+	return working, nil
 }
 
 func (h *coreHost) vaultRoot() string {

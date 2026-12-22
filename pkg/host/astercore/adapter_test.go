@@ -1,13 +1,16 @@
 package astercore
 
 import (
+	"errors"
 	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/LLLin000/AsterCore/asterdoc"
 	"github.com/LLLin000/AsterCore/asterviz"
+	"github.com/LLLin000/AsterCore/docengine"
 	"github.com/LLLin000/AsterNous/pkg/host"
 	"github.com/LLLin000/AsterNous/pkg/tx"
 )
@@ -112,5 +115,117 @@ title: IF 17 Samples
 	}
 	if _, ok := interface{}(asterviz.InteractiveScene{}).(asterviz.InteractiveScene); !ok {
 		t.Fatal("unreachable")
+	}
+}
+
+func TestAgentApplyOpsRespectsPolicyAbortOnPinnedAndRematerializesFillOps(t *testing.T) {
+	src := `---
+asterml: "2.1"
+id: exp-pin-guard
+title: Agent Pin Guard Test
+---
+
+` + "```asterlab" + `
+kind: param_table
+id: drug_params
+schema: 1
+rows:
+  - key: top_conc
+    label: Top Conc
+    value: 100
+    unit: uM
+` + "```" + `
+
+` + "```asterlab" + `
+kind: plate
+id: p_dose
+schema: 1
+format: 96
+groups: {}
+pinned_wells: [A4]
+fill_ops:
+  - id: op_grad
+    kind: serial_dilution
+    wells: [A1:A6]
+    layer: concentration
+    top_ref: "$param.top_conc"
+    factor: 2
+    unit: uM
+overrides:
+  - well: A4
+    layer: concentration
+    value: "15 uM"
+    pinned: true
+    reason: "human anchor"
+layers:
+  concentration:
+    A1: "100 uM"
+    A4: "15 uM"
+` + "```" + `
+`
+
+	if _, err := asterdoc.Parse(src); err != nil {
+		t.Fatalf("fixture must parse cleanly: %v", err)
+	}
+	findAnchor := func(s, needle string) (string, string) {
+		lines := strings.Split(s, "\n")
+		for i, line := range lines {
+			if strings.Contains(line, needle) {
+				return tx.HashlineTag(i+1, line), line
+			}
+		}
+		t.Fatalf("line containing %q not found", needle)
+		return "", ""
+	}
+
+	// 1. Agent mutation attempting to overwrite human-pinned A4 via hybrid edit MUST abort with ErrPinnedWellConflict.
+	a4Anchor, a4Line := findAnchor(src, `A4: "15 uM"`)
+	_, err := ApplyOpsWithMeta(src, []tx.EditOp{{
+		Anchor:      a4Anchor,
+		Replacement: strings.Replace(a4Line, `"15 uM"`, `"999 uM"`, 1),
+	}}, false)
+	var pinErr *docengine.ErrPinnedWellConflict
+	if !errors.As(err, &pinErr) {
+		t.Fatalf("expected ErrPinnedWellConflict when Agent edits pinned well A4, got %v", err)
+	}
+
+	// 2. Agent mutation changing param_table top_conc (without touching pinned A4) succeeds,
+	// re-materializes A1..A6, preserves A4=15 uM, and stamps fresh CacheMeta.SolverDigest.
+	valAnchor, valLine := findAnchor(src, "value: 100")
+	res, err := ApplyOpsWithMeta(src, []tx.EditOp{{
+		Anchor:      valAnchor,
+		Replacement: strings.Replace(valLine, "100", "200", 1),
+	}}, false)
+	if err != nil {
+		t.Fatalf("expected param_table edit preserving pin to succeed, got %v", err)
+	}
+	parsed, pErr := asterdoc.Parse(res.NextSource)
+	if pErr != nil {
+		t.Fatalf("parse rematerialized source: %v", pErr)
+	}
+	pl, ok := parsed.PlateByID("p_dose")
+	if !ok || pl == nil {
+		t.Fatalf("plate p_dose missing after ApplyOpsWithMeta")
+	}
+	if pl.Layers["concentration"]["A1"] != "200 uM" {
+		t.Fatalf("expected A1 rematerialized to 200 uM, got %q", pl.Layers["concentration"]["A1"])
+	}
+	if pl.Layers["concentration"]["A4"] != "15 uM" {
+		t.Fatalf("expected pinned A4 preserved at 15 uM, got %q", pl.Layers["concentration"]["A4"])
+	}
+	if pl.CacheMeta == nil || !strings.HasPrefix(pl.CacheMeta.SolverDigest, "sha256:") {
+		t.Fatalf("expected fresh CacheMeta.SolverDigest stamped on FillOp plate, got %+v", pl.CacheMeta)
+	}
+
+	// 3. Stratum-3 sealed document blocks Design edits.
+	sealedSrc := strings.Replace(src, `title: Agent Pin Guard Test`, "title: Sealed Doc\nseal:\n  design_sha256: \"abc123\"", 1)
+	sValAnchor, sValLine := findAnchor(sealedSrc, "value: 100")
+	_, err = ApplyOpsWithMeta(sealedSrc, []tx.EditOp{{
+		Anchor:      sValAnchor,
+		Replacement: strings.Replace(sValLine, "100", "50", 1),
+	}}, false)
+	var sealErr *docengine.ErrSealedDesign
+	if !errors.As(err, &sealErr) {
+		t.Fatalf("expected ErrSealedDesign on sealed doc, got %v", err)
 	}
 }

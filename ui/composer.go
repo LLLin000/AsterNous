@@ -6,6 +6,7 @@ import (
 
 	"github.com/LLLin000/AsterUI/agent"
 	"github.com/LLLin000/AsterUI/components"
+	"github.com/LLLin000/AsterUI/geo"
 	"github.com/LLLin000/AsterUI/icons/lucide"
 	"github.com/LLLin000/AsterUI/motion"
 	"github.com/LLLin000/AsterUI/tokens"
@@ -261,12 +262,41 @@ func renderComposerUsage(tok tokens.Tokens, usage *ui.Signal[agent.UsageSnapshot
 	if usage == nil {
 		return
 	}
+	usageFrac := ui.NewMemo(func() float32 {
+		u := usage.Get()
+		var frac float32
+		if u.MaxToolSteps > 0 && u.ToolSteps > 0 {
+			frac = float32(u.ToolSteps) / float32(u.MaxToolSteps)
+		} else if total := u.InputTokens + u.OutputTokens; total > 0 {
+			frac = float32(total) / 128000.0
+			if frac < 0.04 {
+				frac = 0.04
+			}
+		}
+		if u.BudgetWarning && frac < 0.85 {
+			frac = 0.85
+		}
+		if frac > 1 {
+			frac = 1
+		}
+		return frac
+	})
 	ui.Row().Style(
 		s.Align(s.Center),
 		s.Gap(float32(tok.Spacing8)),
 		s.Shrink(1),
 		s.MinWidth(0),
 	).Children(func() {
+		ui.DynamicOn(usageFrac.Get, func(frac float32) {
+			geo.ProgressRing(
+				tok,
+				frac,
+				geo.WithProgressStyle(geo.StyleRing),
+				geo.WithProgressSize(13),
+				geo.WithCountdownWarn(frac >= 0.85),
+				geo.WithProgressLabel("上下文与步数用量"),
+			)
+		})
 		ui.Text(func() string {
 			u := usage.Get()
 			mode := agent.UsageCompact

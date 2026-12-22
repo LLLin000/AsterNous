@@ -8,6 +8,7 @@ import (
 	"github.com/LLLin000/AsterUI/agent"
 	"github.com/LLLin000/AsterUI/components"
 	"github.com/LLLin000/AsterUI/craft"
+	"github.com/LLLin000/AsterUI/geo"
 	"github.com/LLLin000/AsterUI/icons/lucide"
 	"github.com/LLLin000/AsterUI/motion"
 	"github.com/LLLin000/AsterUI/tokens"
@@ -597,19 +598,21 @@ func renderToolDisclosureZH(
 					components.IconBoxSized(lucide.ChevronRight(), tok.IconSm, tok.TextMuted)
 				})
 				ui.DynamicOn(headerIconKind, func(kind int) {
-					dotCol := tok.Success
-					if kind == 1 {
-						dotCol = tok.InfoText
-					} else if kind == 2 {
-						dotCol = tok.Danger
+					switch kind {
+					case 1:
+						geo.ProgressRing(
+							tok,
+							0.65,
+							geo.WithProgressStyle(geo.StyleRing),
+							geo.WithProgressSize(float32(tok.Spacing12)),
+							geo.WithProgressColor(tok.InfoText),
+							geo.WithProgressLabel("正在执行"),
+						)
+					case 2:
+						geo.StatusGlyph(tok, geo.StatusDanger, geo.WithStatusSize(float32(tok.Spacing12)), geo.WithStatusLabel("执行异常"))
+					default:
+						geo.StatusGlyph(tok, geo.StatusDone, geo.WithSignalDone(), geo.WithStatusSize(float32(tok.Spacing12)), geo.WithStatusLabel("已完成"))
 					}
-					ui.Box().Style(
-						s.Width(6),
-						s.Height(6),
-						s.Radius(float32(tok.PillRadius)),
-						s.Background(dotCol),
-						s.NoShrink(true),
-					)
 				})
 				ui.Text(headerLabel).Style(
 					s.FontSize(float32(tok.TextMeta)),
@@ -679,8 +682,7 @@ func renderTimelineRowZH(tok tokens.Tokens, act agent.ActivityItem, showOutput, 
 				s.Grow(1),
 				s.MinWidth(0),
 			).Children(func() {
-				icon, col := activityIconZH(tok, act.Status)
-				components.IconBoxSized(icon, tok.IconSm, col)
+				renderActivityGlyphZH(tok, act.Status)
 				label := humanToolLabelZH(act.ToolName, debugOn)
 				if act.Action != "" {
 					label = act.Action
@@ -730,18 +732,28 @@ func renderTimelineRowZH(tok tokens.Tokens, act agent.ActivityItem, showOutput, 
 	})
 }
 
-func activityIconZH(tok tokens.Tokens, st agent.ActivityStatus) (*ui.SVG, s.Color) {
+func renderActivityGlyphZH(tok tokens.Tokens, st agent.ActivityStatus) {
+	boxSz := float32(tok.IconSm)
 	switch st {
 	case agent.StatusRunning:
-		return lucide.Loader(), tok.InfoText
+		ui.Box().Style(s.Width(boxSz), s.Height(boxSz), s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true)).Children(func() {
+			geo.ProgressRing(
+				tok,
+				0.65,
+				geo.WithProgressStyle(geo.StyleRing),
+				geo.WithProgressSize(float32(tok.Spacing12)),
+				geo.WithProgressColor(tok.InfoText),
+				geo.WithProgressLabel("执行中"),
+			)
+		})
 	case agent.StatusCompleted:
-		return lucide.Check(), tok.Success
+		geo.StatusGlyph(tok, geo.StatusDone, geo.WithSignalDone(), geo.WithStatusBoxSize(boxSz), geo.WithStatusLabel("已完成"))
 	case agent.StatusFailed:
-		return lucide.CircleAlert(), tok.Danger
+		geo.StatusGlyph(tok, geo.StatusDanger, geo.WithStatusBoxSize(boxSz), geo.WithStatusLabel("失败"))
 	case agent.StatusWaiting:
-		return lucide.Clock(), tok.InfoText
+		geo.StatusGlyph(tok, geo.StatusPlanned, geo.WithStatusColor(tok.InfoText), geo.WithStatusBoxSize(boxSz), geo.WithStatusLabel("等待中"))
 	default:
-		return lucide.Circle(), tok.TextMuted
+		geo.StatusGlyph(tok, geo.StatusDraft, geo.WithStatusBoxSize(boxSz), geo.WithStatusLabel("就绪"))
 	}
 }
 
@@ -757,6 +769,9 @@ func renderApprovalCardZH(tok tokens.Tokens, spec agent.ApprovalSpec, mobile *ui
 		craft.ElevationStyle(tok, craft.LevelCard),
 		s.Width(s.Fill),
 		s.NoShrink(true),
+		s.Radius(float32(tok.ControlRadius)),
+		s.BorderWidth(1),
+		s.BorderColor(tok.BorderSubtle),
 		s.Padding(float32(tok.Spacing12)),
 		s.Gap(float32(tok.Spacing8)),
 	).Children(func() {
@@ -971,16 +986,31 @@ func renderSessionStrip(tok tokens.Tokens, store *ChatStore, cb ChatCallbacks) {
 								)
 							})
 						})
-						ui.Text(sess.Title).Style(
-							s.FontSize(float32(tok.TextMeta)),
-							s.SingleLine(true),
-							s.Dynamic(func() s.Attr {
-								if isActive() {
-									return s.Of(s.FontWeight(s.Semibold), s.TextColor(tok.InfoText))
+						ui.Row().Style(
+							s.Align(s.Center),
+							s.Gap(float32(tok.Spacing4)),
+						).Children(func() {
+							ui.DynamicOn(isActive, func(active bool) {
+								switch {
+								case active:
+									geo.StatusGlyph(tok, geo.StatusActive, geo.WithStatusSize(float32(tok.Spacing12)), geo.WithStatusProgress(0.6), geo.WithStatusColor(tok.InfoText), geo.WithStatusLabel("当前会话"))
+								case sess.TurnCount > 0:
+									geo.StatusGlyph(tok, geo.StatusDone, geo.WithStatusSize(float32(tok.Spacing12)), geo.WithStatusLabel("已有对话"))
+								default:
+									geo.StatusGlyph(tok, geo.StatusPlanned, geo.WithStatusSize(float32(tok.Spacing12)), geo.WithStatusLabel("空白会话"))
 								}
-								return s.Of(s.FontWeight(s.Medium), s.TextColor(tok.TextMuted))
-							}),
-						)
+							})
+							ui.Text(sess.Title).Style(
+								s.FontSize(float32(tok.TextMeta)),
+								s.SingleLine(true),
+								s.Dynamic(func() s.Attr {
+									if isActive() {
+										return s.Of(s.FontWeight(s.Semibold), s.TextColor(tok.InfoText))
+									}
+									return s.Of(s.FontWeight(s.Medium), s.TextColor(tok.TextMuted))
+								}),
+							)
+						})
 					})
 				btn.OnClick(func() {
 					store.SwitchSession(sess.ID)
@@ -1018,22 +1048,23 @@ var ledgerStripKinds = []ledgerKindSpec{
 	{asternous.StateOpenQuestion, "待决问题"},
 }
 
-func ledgerDotColor(tok tokens.Tokens, kind asternous.InfoStateKind) s.Color {
+func renderLedgerStatusGlyph(tok tokens.Tokens, kind asternous.InfoStateKind, label string) {
+	sz := float32(tok.Spacing12)
 	switch kind {
 	case asternous.StateConfirmedFact:
-		return tok.TextMuted
+		geo.StatusGlyph(tok, geo.StatusDone, geo.WithStatusSize(sz), geo.WithStatusLabel(label))
 	case asternous.StateUserConstraint:
-		return tok.Text
+		geo.StatusGlyph(tok, geo.StatusLocked, geo.WithStatusSize(sz), geo.WithStatusLabel(label))
 	case asternous.StateConfirmedDecision:
-		return tok.Success
+		geo.StatusGlyph(tok, geo.StatusDone, geo.WithSignalDone(), geo.WithStatusSize(sz), geo.WithStatusLabel(label))
 	case asternous.StateEvidenceRef:
-		return tok.InfoText
+		geo.StatusGlyph(tok, geo.StatusActive, geo.WithStatusSize(sz), geo.WithStatusProgress(1), geo.WithStatusColor(tok.InfoText), geo.WithStatusLabel(label))
 	case asternous.StateCandidateOption:
-		return tok.Warning
+		geo.StatusGlyph(tok, geo.StatusBlocked, geo.WithStatusSize(sz), geo.WithStatusLabel(label))
 	case asternous.StateOpenQuestion:
-		return tok.BorderStrong
+		geo.StatusGlyph(tok, geo.StatusPlanned, geo.WithStatusSize(sz), geo.WithStatusLabel(label))
 	default:
-		return tok.TextMuted
+		geo.StatusGlyph(tok, geo.StatusDraft, geo.WithStatusSize(sz), geo.WithStatusLabel(label))
 	}
 }
 
@@ -1116,7 +1147,6 @@ func renderDesignLedgerStrip(tok tokens.Tokens, store *ChatStore) {
 							}
 							rowIdx++
 							entry := item
-							dotCol := ledgerDotColor(tok, entry.Kind)
 							if entry.Kind == asternous.StateCandidateOption {
 								btn := ui.ButtonBase().
 									Label("采纳 " + entry.Summary).
@@ -1142,13 +1172,7 @@ func renderDesignLedgerStrip(tok tokens.Tokens, store *ChatStore) {
 											s.Grow(1),
 											s.MinWidth(0),
 										).Children(func() {
-											ui.Box().Style(
-												s.Width(6),
-												s.Height(6),
-												s.Radius(float32(tok.PillRadius)),
-												s.Background(dotCol),
-												s.NoShrink(true),
-											)
+											renderLedgerStatusGlyph(tok, entry.Kind, spec.label)
 											ui.Text(spec.label).Style(
 												s.FontSize(float32(tok.TextMeta)),
 												s.TextColor(tok.TextMuted),
@@ -1186,13 +1210,7 @@ func renderDesignLedgerStrip(tok tokens.Tokens, store *ChatStore) {
 								s.Gap(float32(tok.Spacing8)),
 								s.Padding(float32(tok.Spacing4), float32(tok.Spacing8)),
 							).Children(func() {
-								ui.Box().Style(
-									s.Width(6),
-									s.Height(6),
-									s.Radius(float32(tok.PillRadius)),
-									s.Background(dotCol),
-									s.NoShrink(true),
-								)
+								renderLedgerStatusGlyph(tok, entry.Kind, spec.label)
 								ui.Text(spec.label).Style(
 									s.FontSize(float32(tok.TextMeta)),
 									s.TextColor(tok.TextMuted),

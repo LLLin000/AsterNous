@@ -12,6 +12,7 @@ import (
 	"github.com/LLLin000/AsterCore/vizui"
 	"github.com/LLLin000/AsterUI/components"
 	"github.com/LLLin000/AsterUI/craft"
+	"github.com/LLLin000/AsterUI/geo"
 	"github.com/LLLin000/AsterUI/icons/lucide"
 	"github.com/LLLin000/AsterUI/motion"
 	"github.com/LLLin000/AsterUI/tokens"
@@ -616,43 +617,42 @@ func RenderDraftWidgetCard(tok tokens.Tokens, st *DraftWidgetCardState, mobile b
 }
 
 func renderDraftStatusPill(tok tokens.Tokens, w *asternous.DraftWidget) {
-	badgeText := "试算草案"
-	badgeBg := tok.InfoBg
-	badgeFg := tok.InfoText
-	var icon *ui.SVG
+	label := "试算草案"
+	fg := tok.TextMuted
+	state := geo.StatusDraft
+	opts := []geo.StatusOption{
+		geo.WithStatusBoxSize(float32(tok.IconSm)),
+		geo.WithStatusLabel(label),
+	}
 	if w.Committed {
-		badgeText = "已写入文档"
-		badgeBg = tok.Success.Alpha(0.11)
-		badgeFg = tok.Success
-		icon = lucide.Check()
+		label = "已写入文档"
+		fg = tok.SuccessText
+		state = geo.StatusDone
+		opts = []geo.StatusOption{
+			geo.WithStatusBoxSize(float32(tok.IconSm)),
+			geo.WithSignalDone(),
+			geo.WithStatusLabel(label),
+		}
 	} else if w.Status == aci.StatusDraftWaitingInput {
-		badgeText = "待补实测"
-		badgeBg = tok.Elevated
-		badgeFg = tok.InfoText
-		icon = lucide.Clock()
+		label = "待补实测"
+		fg = tok.InfoText
+		state = geo.StatusPlanned
+		opts = []geo.StatusOption{
+			geo.WithStatusBoxSize(float32(tok.IconSm)),
+			geo.WithStatusLabel(label),
+		}
 	}
 	ui.Row().Style(
 		s.Align(s.Center),
 		s.AlignSelf(s.Center),
 		s.Gap(float32(tok.Spacing4)),
-		s.Padding(0, float32(tok.Spacing8)),
 		s.MinHeight(float32(tok.Spacing24)),
-		s.Radius(float32(tok.PillRadius)),
-		s.Background(badgeBg),
-		s.BorderWidth(0),
 	).Children(func() {
-		if icon != nil {
-			ui.Icon(icon).Style(
-				s.Width(float32(tok.IconSm)),
-				s.Height(float32(tok.IconSm)),
-				s.TextColor(badgeFg),
-				s.NoShrink(true),
-			)
-		}
-		ui.Text(badgeText).Style(
+		geo.StatusGlyph(tok, state, opts...)
+		ui.Text(label).Style(
 			s.FontSize(float32(tok.TextMeta)),
 			s.FontWeight(s.Medium),
-			s.TextColor(badgeFg),
+			s.TextColor(fg),
 			s.SingleLine(true),
 		)
 	})

@@ -212,7 +212,9 @@ func RenderChat(store *ChatStore, cb ChatCallbacks) ui.Element {
 		})
 
 		// Tern-OMP Overlay Sheet dispatcher (/login, /logout, /model, sessions, /skills, /mcp, /usage).
-		renderOverlayDispatcher(tok, store, cb)
+		if !store.RootOverlayMounted {
+			renderOverlayDispatcher(tok, store, cb)
+		}
 	})
 }
 

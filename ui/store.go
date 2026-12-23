@@ -307,6 +307,14 @@ type ChatStore struct {
 	ConnLatencyMs        *ui.Signal[int64]
 	ConnError            *ui.Signal[string]
 
+	// RootOverlayMounted is set by host apps (e.g. AsterLab) that mount
+	// RenderRootOverlays at the root window layer so RenderChat and
+	// RenderSettings do not render duplicate or nested overlays.
+	RootOverlayMounted bool
+	// OnRequestCloseHostSettings is invoked before opening a root overlay from
+	// Settings so modals like /login float standalone without Settings behind them.
+	OnRequestCloseHostSettings func()
+
 	// Callbacks
 	Hooks               SessionHooks
 	OnInsertAsterML     func(string)
@@ -486,6 +494,9 @@ func (s *ChatStore) OpenOverlay(kind OverlayKind, targetID ...string) {
 // specific host surface ("" for chat, "settings" for SettingsView) so concurrent
 // mounted surfaces never render duplicate overlays.
 func (s *ChatStore) OpenOverlayFrom(host string, kind OverlayKind, targetID ...string) {
+	if s.RootOverlayMounted {
+		host = ""
+	}
 	if s.OverlayHost != nil {
 		s.OverlayHost.Set(host)
 	}

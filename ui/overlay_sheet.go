@@ -88,9 +88,24 @@ func renderOverlaySheet(tok tokens.Tokens, opts OverlaySheetOptions) ui.Element 
 	)
 
 	backdrop.Children(func() {
+		if opts.OnClose != nil {
+			ui.ButtonBase().
+				Label("关闭弹窗").
+				Style(
+					s.Position(s.Absolute),
+					s.Top(0), s.Right(0), s.Bottom(0), s.Left(0),
+					s.ZIndex(0),
+					s.Background(s.Transparent),
+					s.BorderWidth(0),
+					s.Radius(0),
+				).
+				OnClick(opts.OnClose)
+		}
+
 		sheet := ui.Column().Style(
 			craft.ElevationStyle(tok, craft.LevelModal),
 			motion.DialogSurfaceTransition(),
+			s.ZIndex(1),
 			s.Width(s.Fill),
 			s.Dynamic(func() s.Attr {
 				if isMobile() {
@@ -110,6 +125,9 @@ func renderOverlaySheet(tok tokens.Tokens, opts OverlaySheetOptions) ui.Element 
 			s.BorderColor(tok.Line2),
 			s.Overflow(s.Clip),
 		)
+		if opts.OnClose != nil {
+			sheet.OnShortcut(0, ui.KeyEscape, opts.OnClose)
+		}
 
 		sheet.Children(func() {
 			// Mobile grabber indicator (pill strictly on grabber, never text buttons).
@@ -486,6 +504,34 @@ func itoa(n int) string {
 		buf[i] = '-'
 	}
 	return string(buf[i:])
+}
+
+// RenderRootOverlays mounts the single standalone Tern-OMP overlay dispatcher
+// across the full root viewport (native window overlay layer with click-outside
+// scrim and centered 576px card on desktop / full-width bottom sheet on mobile)
+// so /login, /logout, /model, /sessions, /skills, /mcp, and /usage never
+// squeeze inside a narrow drawer or stack over Settings.
+func RenderRootOverlays(store *ChatStore, cb ChatCallbacks) ui.Element {
+	tok := components.Tokens()
+	if store == nil || store.Overlay == nil {
+		return ui.Element{}
+	}
+	return ui.Box().IgnoreInput(true).Style(
+		s.Position(s.Absolute),
+		s.Top(0), s.Right(0), s.Bottom(0), s.Left(0),
+	).Children(func() {
+		ui.Show(func() bool {
+			activeHost := ""
+			if store.OverlayHost != nil {
+				activeHost = store.OverlayHost.Get()
+			}
+			return store.Overlay.Get() != OverlayNone && activeHost == ""
+		}, func() {
+			ui.Overlay(func() {
+				renderOverlayDispatcherFor("", tok, store, cb)
+			})
+		})
+	})
 }
 
 // renderOverlayDispatcher mounts whichever Tern-OMP overlay sheet is active for the given host.

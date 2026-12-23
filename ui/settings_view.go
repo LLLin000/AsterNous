@@ -46,8 +46,24 @@ func RenderSettings(store *ChatStore, compact bool, onSave func(SettingsState)) 
 		} else {
 			renderDesktopSettings(tok, store, onSave)
 		}
-		renderOverlayDispatcherFor("settings", tok, store, ChatCallbacks{})
+		if !store.RootOverlayMounted {
+			renderOverlayDispatcherFor("settings", tok, store, ChatCallbacks{})
+		}
 	})
+}
+
+func openSettingsOverlay(store *ChatStore, kind OverlayKind) {
+	if store == nil {
+		return
+	}
+	if store.RootOverlayMounted {
+		if store.OnRequestCloseHostSettings != nil {
+			store.OnRequestCloseHostSettings()
+		}
+		store.OpenOverlay(kind)
+		return
+	}
+	store.OpenOverlayFrom("settings", kind)
 }
 
 func renderDesktopSettings(tok tokens.Tokens, store *ChatStore, onSave func(SettingsState)) ui.Element {
@@ -244,7 +260,7 @@ func renderSectionBody(tok tokens.Tokens, store *ChatStore, sec SettingsSection,
 					motion.TactilePress(),
 					s.Radius(float32(tok.ControlRadius)),
 				).OnClick(func() {
-					store.OpenOverlayFrom("settings", OverlayLogin)
+					openSettingsOverlay(store, OverlayLogin)
 				})
 			})
 			components.HairlineDivider()
@@ -263,7 +279,7 @@ func renderSectionBody(tok tokens.Tokens, store *ChatStore, sec SettingsSection,
 				components.ButtonWith("选择模型 /model", components.ButtonOptions{
 					Variant: components.ButtonGhost,
 				}).Style(s.Radius(float32(tok.ControlRadius))).OnClick(func() {
-					store.OpenOverlayFrom("settings", OverlayModel)
+					openSettingsOverlay(store, OverlayModel)
 				})
 			})
 			components.HairlineDivider()
@@ -280,10 +296,10 @@ func renderSectionBody(tok tokens.Tokens, store *ChatStore, sec SettingsSection,
 				ui.Row().Style(s.Align(s.Center), s.Gap(float32(tok.Spacing4))).Children(func() {
 					components.ButtonWith("/skills", components.ButtonOptions{Variant: components.ButtonGhost}).
 						Style(s.Radius(float32(tok.ControlRadius))).
-						OnClick(func() { store.OpenOverlayFrom("settings", OverlaySkills) })
+						OnClick(func() { openSettingsOverlay(store, OverlaySkills) })
 					components.ButtonWith("/mcp", components.ButtonOptions{Variant: components.ButtonGhost}).
 						Style(s.Radius(float32(tok.ControlRadius))).
-						OnClick(func() { store.OpenOverlayFrom("settings", OverlayMCP) })
+						OnClick(func() { openSettingsOverlay(store, OverlayMCP) })
 				})
 			})
 		})

@@ -163,7 +163,7 @@ func TestMyGo10ReactivityHygiene_RevealedGatingAndDiffView(t *testing.T) {
 		DiffPreview: "--- exp-if.asterml\n+++ exp-if.asterml\n@@ -12,1 +12,1 @@\n-replicates: 3\n+replicates: 4\n",
 	})
 	tt.Advance(100 * time.Millisecond)
-	if !tt.HasText("文档修改确认") || !tt.HasText("批准写入") {
+	if !tt.HasText("文档修改确认") || !tt.HasText("批准一次") {
 		t.Fatalf("expected approval card with DiffView rendered, texts=%v", tt.Texts())
 	}
 
@@ -233,12 +233,10 @@ func TestMyGo10ReactivityHygiene_SettingsAndFloating(t *testing.T) {
 		ttDesktop.Frame()
 	}
 	store.SettingsPage.Set(SectionModels)
-	store.ConnStatus.Set("connected")
-	store.ConnLatencyMs.Set(42)
 	store.SetAPIKey("sk-test-1234")
 	ttDesktop.Frame()
-	if !ttDesktop.HasText("已连接 · 42 ms") || !ttDesktop.HasText("已配置") {
-		t.Fatalf("expected reactive connection & secret badges in settings, texts=%v", ttDesktop.Texts())
+	if !ttDesktop.HasText("模型账号 · 已连接 1 个") || !ttDesktop.HasText("管理登录 /login") {
+		t.Fatalf("expected ultra-thin connected account summary in settings, texts=%v", ttDesktop.Texts())
 	}
 	assertNoUntracked(t, "desktop settings", ttDesktop)
 

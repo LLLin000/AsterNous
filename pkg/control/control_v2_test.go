@@ -68,3 +68,49 @@ drainLoop:
 		}
 	}
 }
+
+func TestSteeringAndFollowUpQueues(t *testing.T) {
+	sq := NewSteeringQueue()
+	sq.Push("steer-1")
+	sq.Push("steer-2")
+	sq.Push("steer-3")
+	if sq.Len() != 3 {
+		t.Fatalf("SteeringQueue Len = %d, want 3", sq.Len())
+	}
+	if got := sq.PeekAll(); len(got) != 3 || got[1] != "steer-2" {
+		t.Fatalf("SteeringQueue PeekAll = %v", got)
+	}
+	if rm, ok := sq.Remove(1); !ok || rm != "steer-2" {
+		t.Fatalf("SteeringQueue Remove(1) = (%q, %v)", rm, ok)
+	}
+	if drained := sq.Drain(); len(drained) != 2 || drained[0] != "steer-1" || drained[1] != "steer-3" {
+		t.Fatalf("SteeringQueue Drain = %v", drained)
+	}
+	if sq.HasPending() {
+		t.Fatal("SteeringQueue should be empty after Drain")
+	}
+
+	fq := NewFollowUpQueue()
+	fq.Push("   ") // ignored
+	fq.Push("follow-1")
+	fq.Push("follow-2")
+	fq.Push("follow-3")
+	if fq.Len() != 3 {
+		t.Fatalf("FollowUpQueue Len = %d, want 3", fq.Len())
+	}
+	if peek := fq.PeekAll(); len(peek) != 3 || peek[0] != "follow-1" {
+		t.Fatalf("FollowUpQueue PeekAll = %v", peek)
+	}
+	if popped, ok := fq.Pop(); !ok || popped != "follow-1" {
+		t.Fatalf("FollowUpQueue Pop = (%q, %v)", popped, ok)
+	}
+	if rm, ok := fq.Remove(1); !ok || rm != "follow-3" {
+		t.Fatalf("FollowUpQueue Remove(1) = (%q, %v)", rm, ok)
+	}
+	if drained := fq.Drain(); len(drained) != 1 || drained[0] != "follow-2" {
+		t.Fatalf("FollowUpQueue Drain = %v", drained)
+	}
+	if fq.HasPending() {
+		t.Fatal("FollowUpQueue should be empty after Drain")
+	}
+}

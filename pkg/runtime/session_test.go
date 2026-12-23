@@ -79,7 +79,7 @@ func TestSession_SendApprovalResumeBranchRewindSteerTrace(t *testing.T) {
 
 	sess, err := OpenSession(ctx, SessionConfig{
 		VaultRoot: vault, SessionID: "s-session-1", DocID: "exp-01", Goal: "优化复孔",
-		Model: llm, Doc: doc, Gate: gate, Router: router,
+		Model: llm, Doc: doc, Gate: gate, Router: router, AlwaysAskEdit: true,
 	})
 	if err != nil {
 		t.Fatalf("OpenSession: %v", err)
@@ -305,7 +305,7 @@ func TestCrossProcessApprovalRecovery(t *testing.T) {
 	}}
 	sess1, err := OpenSession(ctx, SessionConfig{
 		VaultRoot: vault, SessionID: "s-xproc", DocID: "exp-01", Goal: "优化复孔",
-		Model: llm1, Doc: doc, Gate: gate, Router: router,
+		Model: llm1, Doc: doc, Gate: gate, Router: router, AlwaysAskEdit: true,
 	})
 	if err != nil {
 		t.Fatalf("OpenSession#1: %v", err)

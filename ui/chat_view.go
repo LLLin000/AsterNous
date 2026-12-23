@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/LLLin000/AsterUI/agent"
 	"github.com/LLLin000/AsterUI/components"
@@ -50,10 +51,11 @@ var defaultStarters = []agent.StarterPrompt{
 	},
 }
 
-// RenderChat renders the full Scientific Harness conversation canvas:
-// WelcomeHero when empty, ScrollView conversation feed (UserBubble +
-// AssistantTurn with 3D AsterOrb, human-readable tool disclosure, Markdown,
-// Citations, semantic ApprovalCard), and elevated floating Composer capsule.
+// RenderChat renders the calm Tern-OMP Scientific Harness conversation canvas:
+// crisp session header + ModeLab badge, Ledger strip, ScrollView feed with
+// ThinkingPill, Work Fold, GroupedReadRow, ActionReceiptRow, SubagentCard (cap 4),
+// Compaction Divider, DraftWidget cards, 500ms-armed ApprovalCard, Floating
+// Composer Island, and active Overlay Sheet dispatcher.
 func RenderChat(store *ChatStore, cb ChatCallbacks) ui.Element {
 	tok := components.Tokens()
 	if cb.OnInsertAsterML != nil {
@@ -64,140 +66,153 @@ func RenderChat(store *ChatStore, cb ChatCallbacks) ui.Element {
 		ShareSelection: true,
 	}
 
-	return ui.Column().Style(
+	return ui.Box().Style(
+		s.Position(s.Relative),
 		s.Width(s.Fill),
 		s.Height(s.Fill),
 		s.Background(tok.Canvas),
 	).Children(func() {
-		ui.Show(func() bool { return len(store.Sessions.Get()) > 0 || cb.OnNewSession != nil }, func() {
-			renderSessionStrip(tok, store, cb)
-		})
-		ui.Show(func() bool { return len(store.Ledger.Get()) > 0 }, func() {
-			renderDesignLedgerStrip(tok, store)
-		})
 		ui.Column().Style(
-			s.Position(s.Relative),
 			s.Width(s.Fill),
-			s.Grow(1),
-			s.MinHeight(0),
-			s.Align(s.Center),
+			s.Height(s.Fill),
 		).Children(func() {
-			ui.Show(func() bool { return len(store.Turns.Get()) == 0 }, func() {
-				renderWelcomeHeroZH(tok, defaultStarters, cb.StaticOrb, cb.OnSend)
-			}, func() {
-				ui.Column().Style(
-					s.Position(s.Relative),
-					s.Width(s.Fill),
-					s.Grow(1),
-					s.MinHeight(0),
-					s.Align(s.Center),
-				).Children(func() {
-					list := ui.List(store.Turns, func(t *agent.TurnModel) string {
-						if t == nil {
-							return ""
-						}
-						return t.ID
-					}, func(t *agent.TurnModel, _ ui.ListRow) {
-						if t == nil {
-							return
-						}
-						ui.Column().Style(
-							s.Width(s.Fill),
-							s.Align(s.Center),
-						).Children(func() {
+			renderCompactSessionHeader(tok, store, cb)
+
+			ui.Show(func() bool { return len(store.Ledger.Get()) > 0 }, func() {
+				renderDesignLedgerStrip(tok, store)
+			})
+
+			ui.Column().Style(
+				s.Position(s.Relative),
+				s.Width(s.Fill),
+				s.Grow(1),
+				s.MinHeight(0),
+				s.Align(s.Center),
+			).Children(func() {
+				ui.Show(func() bool { return len(store.Turns.Get()) == 0 }, func() {
+					renderWelcomeHeroZH(tok, defaultStarters, cb.StaticOrb, cb.OnSend)
+				}, func() {
+					ui.Column().Style(
+						s.Position(s.Relative),
+						s.Width(s.Fill),
+						s.Grow(1),
+						s.MinHeight(0),
+						s.Align(s.Center),
+					).Children(func() {
+						list := ui.List(store.Turns, func(t *agent.TurnModel) string {
+							if t == nil {
+								return ""
+							}
+							return t.ID
+						}, func(t *agent.TurnModel, _ ui.ListRow) {
+							if t == nil {
+								return
+							}
 							ui.Column().Style(
 								s.Width(s.Fill),
-								s.MaxWidth(760),
+								s.Align(s.Center),
 							).Children(func() {
-								if t.Mine {
-									renderUserBubbleZH(tok, t.Text)
-									return
-								}
-								renderAssistantTurnZH(tok, t, store, agent.TurnOptions{
-									Markdown:       mdOpts,
-									StaticOrb:      cb.StaticOrb,
-									OnOpenCitation: cb.OnOpenCitation,
-									OnApprove: func(sp agent.ApprovalSpec) {
-										if cb.OnApprove != nil {
-											cb.OnApprove(sp.InterruptID, true)
-										}
-										store.ClearApproval(sp.InterruptID)
-									},
-									OnDecline: func(sp agent.ApprovalSpec) {
-										if cb.OnApprove != nil {
-											cb.OnApprove(sp.InterruptID, false)
-										}
-										store.ClearApproval(sp.InterruptID)
-									},
+								ui.Column().Style(
+									s.Width(s.Fill),
+									s.MaxWidth(760),
+									s.Gap(float32(tok.Spacing4)),
+								).Children(func() {
+									ext := store.TurnExtOf(t.ID)
+									if t.Mine {
+										renderUserBubbleZH(tok, t, ext, store)
+										return
+									}
+									renderAssistantTurnZH(tok, t, ext, store, agent.TurnOptions{
+										Markdown:       mdOpts,
+										StaticOrb:      cb.StaticOrb,
+										OnOpenCitation: cb.OnOpenCitation,
+										OnApprove: func(sp agent.ApprovalSpec) {
+											if !store.IsApprovalArmed(sp.InterruptID, time.Now()) {
+												return
+											}
+											if cb.OnApprove != nil {
+												cb.OnApprove(sp.InterruptID, true)
+											}
+											store.ClearApproval(sp.InterruptID)
+										},
+										OnDecline: func(sp agent.ApprovalSpec) {
+											if cb.OnApprove != nil {
+												cb.OnApprove(sp.InterruptID, false)
+											}
+											store.ClearApproval(sp.InterruptID)
+										},
+									})
 								})
 							})
-						})
-					}).
-						FollowEnd().
-						FollowAnimation(ui.Smooth).
-						RowStyle(s.Of(s.Radius(0), s.Background(s.Transparent))).
-						Style(
-							s.Width(s.Fill),
-							s.Height(s.Fill),
-							s.Padding(float32(tok.Spacing12), float32(tok.Spacing16), float32(tok.Spacing48), float32(tok.Spacing16)),
-							s.Gap(float32(tok.Spacing12)),
-						)
-					list.Element.Selectable().CopyData(markdown.CopyData)
-					motion.EdgeFadeY(list.Element, false, true)
-
-					ui.Show(func() bool {
-						return !list.AtEnd() && len(store.Turns.Get()) > 0
-					}, func() {
-						ui.ButtonBase().
-							Label("跳至最新").
+						}).
+							FollowEnd().
+							FollowAnimation(ui.Smooth).
+							RowStyle(s.Of(s.Radius(0), s.Background(s.Transparent))).
 							Style(
-								motion.TactilePress(),
-								ui.Animate(&ui.Transition{Animation: motion.Snappy, Opacity: true, Pose: true, Colors: true}),
-								craft.ElevationStyle(tok, craft.LevelFloating),
-								s.Position(s.Absolute),
-								s.Bottom(float32(tok.Spacing12)),
-								s.AlignSelf(s.Center),
-								s.ZIndex(20),
-								s.Direction(s.Horizontal),
-								s.Align(s.Center),
-								s.Justify(s.Center),
-								s.Gap(float32(tok.Spacing4)),
-								s.Padding(float32(tok.Spacing4), float32(tok.Spacing12)),
-								s.MinHeight(float32(tok.Spacing32)),
-								s.Radius(float32(tok.PillRadius)),
-								s.Background(tok.Surface),
-								s.BorderWidth(1),
-								s.BorderColor(tok.BorderSubtle),
-								s.Hover(s.Background(tok.Elevated), s.BorderColor(tok.BorderStrong)),
-								s.FocusVisible(s.BorderColor(tok.InfoText)),
-								s.Cursor(s.CursorPointer),
-							).
-							Children(func() {
-								ui.Text("跳至最新 ↓").Style(
-									s.FontSize(float32(tok.TextMeta)),
-									s.FontWeight(s.Medium),
-									s.TextColor(tok.Text),
-									s.SingleLine(true),
-								)
-							}).
-							OnClick(func() {
-								list.ScrollToEnd()
-							})
+								s.Width(s.Fill),
+								s.Height(s.Fill),
+								s.Padding(float32(tok.Spacing12), float32(tok.Spacing16), float32(tok.Spacing48), float32(tok.Spacing16)),
+								s.Gap(float32(tok.Spacing16)),
+							)
+						list.Element.Selectable().CopyData(markdown.CopyData)
+						motion.EdgeFadeY(list.Element, false, true)
+
+						ui.Show(func() bool {
+							return !list.AtEnd() && len(store.Turns.Get()) > 0
+						}, func() {
+							ui.ButtonBase().
+								Label("跳至最新").
+								Style(
+									motion.TactilePress(),
+									ui.Animate(&ui.Transition{Animation: motion.Snappy, Opacity: true, Pose: true, Colors: true}),
+									craft.ElevationStyle(tok, craft.LevelFloating),
+									s.Position(s.Absolute),
+									s.Bottom(float32(tok.Spacing12)),
+									s.AlignSelf(s.Center),
+									s.ZIndex(20),
+									s.Direction(s.Horizontal),
+									s.Align(s.Center),
+									s.Justify(s.Center),
+									s.Gap(float32(tok.Spacing4)),
+									s.Padding(float32(tok.Spacing4), float32(tok.Spacing12)),
+									s.MinHeight(float32(tok.Spacing32)),
+									s.Radius(float32(tok.ControlRadius)),
+									s.Background(tok.Surface),
+									s.BorderWidth(1),
+									s.BorderColor(tok.Line2),
+									s.Hover(s.Background(tok.Elevated), s.BorderColor(tok.Line3)),
+									s.Cursor(s.CursorPointer),
+								).
+								Children(func() {
+									ui.Text("跳至最新 ↓").Style(
+										s.FontSize(float32(tok.TextMeta)),
+										s.FontWeight(s.Medium),
+										s.TextColor(tok.Text),
+										s.SingleLine(true),
+									)
+								}).
+								OnClick(func() {
+									list.ScrollToEnd()
+								})
+						})
 					})
 				})
 			})
+
+			ui.Column().Style(
+				s.Width(s.Fill),
+				s.Align(s.Center),
+				s.Padding(float32(tok.Spacing4), float32(tok.Spacing16), float32(tok.Spacing8), float32(tok.Spacing16)),
+			).Children(func() {
+				ui.Column().Style(s.Width(s.Fill), s.MaxWidth(760)).Children(func() {
+					renderComposer(tok, store, cb, store.MobilePreview)
+				})
+			})
+			components.HairlineDivider()
 		})
 
-		ui.Column().Style(
-			s.Width(s.Fill),
-			s.Align(s.Center),
-			s.Padding(float32(tok.Spacing4), float32(tok.Spacing16), float32(tok.Spacing8), float32(tok.Spacing16)),
-		).Children(func() {
-			ui.Column().Style(s.Width(s.Fill), s.MaxWidth(760)).Children(func() {
-				renderComposer(tok, store, cb, store.MobilePreview)
-			})
-		})
-		components.HairlineDivider()
+		// Tern-OMP Overlay Sheet dispatcher (/login, /logout, /model, sessions, /skills, /mcp, /usage).
+		renderOverlayDispatcher(tok, store, cb)
 	})
 }
 
@@ -255,7 +270,7 @@ func renderWelcomeHeroZH(tok tokens.Tokens, starters []agent.StarterPrompt, stat
 							s.Background(s.Transparent),
 							s.BorderWidth(0),
 							s.Hover(s.Background(tok.Fill1)),
-							s.FocusVisible(s.BorderWidth(1), s.BorderColor(tok.InfoText)),
+							s.FocusVisible(s.BorderWidth(1), s.BorderColor(tok.Line4)),
 							s.Cursor(s.CursorPointer),
 						).
 						Children(func() {
@@ -282,27 +297,25 @@ func renderWelcomeHeroZH(tok tokens.Tokens, starters []agent.StarterPrompt, stat
 	})
 }
 
-func renderUserBubbleZH(tok tokens.Tokens, text *ui.Signal[string]) {
-	ui.Row().Style(
-		s.Width(s.Fill),
-		s.Justify(s.End),
-	).Children(func() {
+func renderUserBubbleZH(tok tokens.Tokens, turn *agent.TurnModel, ext *TurnExt, store *ChatStore) {
+	ui.Column().Style(s.Width(s.Fill), s.Align(s.End), s.Gap(float32(tok.Spacing4))).Children(func() {
 		ui.Box().Style(
 			s.Padding(float32(tok.Spacing8), float32(tok.Spacing16)),
 			s.Radius(float32(tok.PanelRadius)),
-			s.Background(tok.Elevated),
+			s.Background(tok.Fill2),
 			s.BorderWidth(0),
 			s.MaxWidth(520),
 		).Children(func() {
-			ui.Text(text).Style(
+			ui.Text(turn.Text).Style(
 				s.FontSize(float32(tok.TextBody)),
 				s.TextColor(tok.Text),
 			)
 		})
+		renderQuietTurnActions(tok, turn, ext, store, true)
 	})
 }
 
-func renderAssistantTurnZH(tok tokens.Tokens, turn *agent.TurnModel, store *ChatStore, opts agent.TurnOptions) {
+func renderAssistantTurnZH(tok tokens.Tokens, turn *agent.TurnModel, ext *TurnExt, store *ChatStore, opts agent.TurnOptions) {
 	mdOpts := opts.Markdown
 	if mdOpts == nil {
 		mdOpts = &markdown.Options{ShareSelection: true}
@@ -329,12 +342,33 @@ func renderAssistantTurnZH(tok tokens.Tokens, turn *agent.TurnModel, store *Chat
 			s.MinWidth(0),
 			s.Gap(float32(tok.Spacing8)),
 		).Children(func() {
-			hasTrace := ui.NewMemo(func() bool {
-				return strings.TrimSpace(turn.Thinking.Get()) != "" || len(turn.Activities.Get()) > 0
+			// Separate ThinkingPill with live/settled timer.
+			hasThinking := ui.NewMemo(func() bool {
+				return strings.TrimSpace(turn.Thinking.Get()) != ""
 			})
-			ui.Show(hasTrace, func() {
-				renderToolDisclosureZH(tok, turn.Thinking, turn.Activities, turn.Expanded, store)
+			ui.Show(hasThinking, func() {
+				renderThinkingPillZH(tok, turn, ext)
 			})
+
+			// Calm frameless Work Fold (groups read calls, action receipts & tool timeline).
+			hasActivities := ui.NewMemo(func() bool {
+				return len(turn.Activities.Get()) > 0
+			})
+			ui.Show(hasActivities, func() {
+				renderWorkFoldZH(tok, turn.Activities, turn.Expanded, ext, store)
+			})
+
+			// Dedicated SubagentCards (cap 4 visible).
+			if ext != nil {
+				hasSubs := ui.NewMemo(func() bool { return len(ext.Subagents.Get()) > 0 })
+				ui.Show(hasSubs, func() {
+					renderSubagentCardsZH(tok, ext.Subagents)
+				})
+				hasTx := ui.NewMemo(func() bool { return strings.TrimSpace(ext.TxSummary.Get()) != "" })
+				ui.Show(hasTx, func() {
+					renderActionReceiptLine(tok, ext.TxSummary)
+				})
+			}
 
 			hasText := ui.NewMemo(func() bool {
 				return turn.Text.Get() != "" || !turn.Done.Get()
@@ -389,12 +423,25 @@ func renderAssistantTurnZH(tok tokens.Tokens, turn *agent.TurnModel, store *Chat
 				})
 			})
 
+			if ext != nil {
+				hasCancelled := ui.NewMemo(func() bool { return ext.Cancelled.Get() })
+				ui.Show(hasCancelled, func() {
+					ui.Text("已停止生成").Style(
+						s.FontSize(float32(tok.TextMeta)),
+						s.TextColor(tok.TextPlaceholder),
+					)
+				})
+			}
+
 			hasErr := ui.NewMemo(func() bool {
 				return strings.TrimSpace(turn.Error.Get()) != ""
 			})
 			ui.Show(hasErr, func() {
-				ui.Box().Style(
+				ui.Row().Style(
 					s.Width(s.Fill),
+					s.Align(s.Center),
+					s.Justify(s.SpaceBetween),
+					s.Gap(float32(tok.Spacing8)),
 					s.Background(tok.DangerBg),
 					s.BorderWidth(0),
 					s.Radius(float32(tok.ControlRadius)),
@@ -403,7 +450,14 @@ func renderAssistantTurnZH(tok tokens.Tokens, turn *agent.TurnModel, store *Chat
 					ui.Text(turn.Error).Style(
 						s.FontSize(float32(tok.TextMeta)),
 						s.TextColor(tok.DangerText),
+						s.Grow(1),
+						s.MinWidth(0),
 					)
+					components.ButtonWith("切换模型", components.ButtonOptions{
+						Variant: components.ButtonGhost,
+					}).Style(s.Radius(float32(tok.ControlRadius))).OnClick(func() {
+						store.OpenOverlay(OverlayModel)
+					})
 				})
 			})
 
@@ -414,7 +468,18 @@ func renderAssistantTurnZH(tok tokens.Tokens, turn *agent.TurnModel, store *Chat
 				ui.Dynamic(func() {
 					if spec := turn.Approval.Get(); spec != nil {
 						sp := *spec
-						renderApprovalCardZH(tok, sp, store.MobilePreview, func() {
+						renderApprovalCardZH(tok, sp, store, func() {
+							if opts.OnApprove != nil {
+								opts.OnApprove(sp)
+							}
+						}, func() {
+							if store.Hooks.OnApproveSession != nil {
+								if !store.IsApprovalArmed(sp.InterruptID, time.Now()) {
+									return
+								}
+								store.Hooks.OnApproveSession(sp.InterruptID)
+								return
+							}
 							if opts.OnApprove != nil {
 								opts.OnApprove(sp)
 							}
@@ -426,8 +491,299 @@ func renderAssistantTurnZH(tok tokens.Tokens, turn *agent.TurnModel, store *Chat
 					}
 				})
 			})
+
+			// Quiet turn actions after response finishes.
+			ui.Show(func() bool { return turn.Done.Get() && strings.TrimSpace(turn.Text.Get()) != "" }, func() {
+				renderQuietTurnActions(tok, turn, ext, store, false)
+			})
+
+			// Inline 1px hairline Compaction Dividers anchored to this turn.
+			if ext != nil {
+				hasComp := ui.NewMemo(func() bool { return len(ext.Compactions.Get()) > 0 })
+				ui.Show(hasComp, func() {
+					ui.Dynamic(func() {
+						for _, cd := range ext.Compactions.Get() {
+							renderCompactionDivider(tok, cd)
+						}
+					})
+				})
+			}
 		})
 	})
+}
+
+func renderThinkingPillZH(tok tokens.Tokens, turn *agent.TurnModel, ext *TurnExt) {
+	open := ui.NewSignal(false)
+	labelFn := func() string {
+		if !turn.Done.Get() {
+			return "思考中…"
+		}
+		if ext != nil {
+			if ms := ext.ThinkingMs.Get(); ms > 0 {
+				return fmt.Sprintf("已思考 %.1fs", float64(ms)/1000.0)
+			}
+		}
+		return "已思考"
+	}
+	ui.Column().Style(s.Width(s.Fill), s.Gap(float32(tok.Spacing4))).Children(func() {
+		ui.ButtonBase().
+			Label("推理过程").
+			Style(
+				s.Direction(s.Horizontal),
+				s.Align(s.Center),
+				s.AlignSelf(s.Start),
+				s.Gap(float32(tok.Spacing4)),
+				s.Padding(float32(tok.Spacing4), float32(tok.Spacing8)),
+				s.Radius(float32(tok.ControlRadius)),
+				s.Background(s.Transparent),
+				s.BorderWidth(0),
+				s.Hover(s.Background(tok.GhostHover)),
+				s.Cursor(s.CursorPointer),
+			).
+			Children(func() {
+				ui.Show(open, func() {
+					components.IconBoxSized(lucide.ChevronDown(), tok.IconSm, tok.TextPlaceholder)
+				}, func() {
+					components.IconBoxSized(lucide.ChevronRight(), tok.IconSm, tok.TextPlaceholder)
+				})
+				components.IconBoxSized(lucide.Sparkles(), tok.IconSm, tok.TextMuted)
+				ui.Text(labelFn).Style(
+					s.FontSize(float32(tok.TextMeta)),
+					s.FontWeight(s.Medium),
+					s.FontFeatures("tnum"),
+					s.TextColor(tok.TextMuted),
+					s.SingleLine(true),
+				)
+			}).
+			OnClick(func() { open.Set(!open.Peek()) })
+
+		ui.Show(open, func() {
+			ui.Row().Style(
+				s.Width(s.Fill),
+				s.Padding(float32(tok.Spacing4), 0, float32(tok.Spacing4), float32(tok.Spacing12)),
+				s.Gap(float32(tok.Spacing8)),
+			).Children(func() {
+				ui.Box().Style(s.Width(1), s.Background(tok.Line2))
+				ui.Text(func() string { return strings.TrimSpace(turn.Thinking.Get()) }).Style(
+					s.FontSize(float32(tok.TextMeta)),
+					s.TextColor(tok.TextMuted),
+					s.Grow(1),
+				)
+			})
+		})
+	})
+}
+
+func renderSubagentCardsZH(tok tokens.Tokens, subsSig *ui.Signal[[]SubagentStatus]) {
+	showAll := ui.NewSignal(false)
+	ui.Dynamic(func() {
+		subs := subsSig.Get()
+		if len(subs) == 0 {
+			return
+		}
+		limit := len(subs)
+		if !showAll.Get() && limit > CollapsedSubagentLimit {
+			limit = CollapsedSubagentLimit
+		}
+		ui.Column().Style(s.Width(s.Fill), s.Gap(float32(tok.Spacing4))).Children(func() {
+			for i := 0; i < limit; i++ {
+				sub := subs[i]
+				ui.Row().Style(
+					s.Width(s.Fill),
+					s.Align(s.Center),
+					s.Justify(s.SpaceBetween),
+					s.Gap(float32(tok.Spacing8)),
+					s.Padding(float32(tok.Spacing4), float32(tok.Spacing8)),
+					s.Radius(float32(tok.ControlRadius)),
+					s.Background(tok.Fill1),
+				).Children(func() {
+					ui.Row().Style(s.Align(s.Center), s.Gap(float32(tok.Spacing8)), s.Grow(1), s.MinWidth(0)).Children(func() {
+						if sub.Done {
+							geo.StatusGlyph(tok, geo.StatusDone, geo.WithSignalDone(), geo.WithStatusSize(float32(tok.Spacing12)), geo.WithStatusLabel("已完成"))
+						} else {
+							geo.ProgressRing(tok, 0.6, geo.WithProgressStyle(geo.StyleRing), geo.WithProgressSize(float32(tok.Spacing12)), geo.WithProgressColor(tok.TextMuted), geo.WithProgressLabel("子任务运行中"))
+						}
+						ui.Text(sub.AgentID).Style(
+							s.FontSize(float32(tok.TextMeta)),
+							s.FontWeight(s.Medium),
+							s.TextColor(tok.Text),
+							s.SingleLine(true),
+							s.NoShrink(true),
+						)
+						ui.Text(sub.Text).Style(
+							s.FontSize(float32(tok.TextMeta)),
+							s.TextColor(tok.TextMuted),
+							s.SingleLine(true),
+							s.Ellipsis("…"),
+							s.MinWidth(0),
+						)
+					})
+				})
+			}
+			if !showAll.Get() && len(subs) > CollapsedSubagentLimit {
+				rem := len(subs) - CollapsedSubagentLimit
+				ui.ButtonBase().
+					Label(fmt.Sprintf("展开其余 %d 个子任务", rem)).
+					Style(
+						s.AlignSelf(s.Start),
+						s.Padding(float32(tok.Spacing4), float32(tok.Spacing8)),
+						s.Background(s.Transparent),
+						s.BorderWidth(0),
+						s.Cursor(s.CursorPointer),
+					).
+					Children(func() {
+						ui.Text(fmt.Sprintf("+ %d 个子任务…", rem)).Style(
+							s.FontSize(float32(tok.TextMeta)),
+							s.TextColor(tok.TextMuted),
+						)
+					}).
+					OnClick(func() { showAll.Set(true) })
+			}
+		})
+	})
+}
+
+func renderActionReceiptLine(tok tokens.Tokens, summary *ui.Signal[string]) {
+	ui.Row().Style(
+		s.Width(s.Fill),
+		s.Align(s.Center),
+		s.Gap(float32(tok.Spacing8)),
+		s.Padding(float32(tok.Spacing4), float32(tok.Spacing8)),
+	).Children(func() {
+		ui.Box().Style(s.Width(1), s.Height(float32(tok.Spacing16)), s.Background(tok.Line2))
+		components.IconBoxSized(lucide.Check(), tok.IconSm, tok.SuccessText)
+		ui.Text(summary).Style(
+			s.FontSize(float32(tok.TextMeta)),
+			s.FontWeight(s.Medium),
+			s.TextColor(tok.TextMuted),
+		)
+	})
+}
+
+func renderCompactionDivider(tok tokens.Tokens, div CompactionDivider) {
+	expanded := ui.NewSignal(false)
+	label := "已精简早期对话"
+	if div.CompactedCount > 0 {
+		label = fmt.Sprintf("已精简 %d 条早期消息", div.CompactedCount)
+	}
+	if len(div.PreservedInvariants) > 0 {
+		label += fmt.Sprintf(" · 保留 %d 项实验约束", len(div.PreservedInvariants))
+	}
+	if div.Label != "" {
+		label = div.Label
+	}
+
+	ui.Column().Style(s.Width(s.Fill), s.Gap(float32(tok.Spacing4)), s.Padding(float32(tok.Spacing4), 0)).Children(func() {
+		ui.ButtonBase().
+			Label(label).
+			Style(
+				s.Width(s.Fill),
+				s.Direction(s.Horizontal),
+				s.Align(s.Center),
+				s.Gap(float32(tok.Spacing8)),
+				s.Padding(float32(tok.Spacing4), 0),
+				s.Background(s.Transparent),
+				s.BorderWidth(0),
+				s.Cursor(s.CursorPointer),
+			).
+			Children(func() {
+				ui.Box().Style(s.Grow(1), s.Height(1), s.Background(tok.Line1))
+				ui.Text(label).Style(
+					s.FontSize(float32(tok.TextMeta)),
+					s.TextColor(tok.TextPlaceholder),
+					s.SingleLine(true),
+					s.NoShrink(true),
+				)
+				ui.Show(expanded, func() {
+					components.IconBoxSized(lucide.ChevronDown(), tok.IconSm, tok.TextPlaceholder)
+				}, func() {
+					components.IconBoxSized(lucide.ChevronRight(), tok.IconSm, tok.TextPlaceholder)
+				})
+				ui.Box().Style(s.Grow(1), s.Height(1), s.Background(tok.Line1))
+			}).
+			OnClick(func() { expanded.Set(!expanded.Peek()) })
+
+		ui.Show(expanded, func() {
+			ui.Column().Style(
+				s.Width(s.Fill),
+				s.Padding(float32(tok.Spacing8), float32(tok.Spacing12)),
+				s.Gap(float32(tok.Spacing4)),
+				s.Radius(float32(tok.ControlRadius)),
+				s.Background(tok.Fill1),
+			).Children(func() {
+				if len(div.PreservedInvariants) > 0 {
+					ui.Text("保留约束：" + strings.Join(div.PreservedInvariants, "；")).Style(
+						s.FontSize(float32(tok.TextMeta)),
+						s.FontWeight(s.Medium),
+						s.TextColor(tok.Text),
+					)
+				}
+				if strings.TrimSpace(div.Summary) != "" {
+					ui.Text(div.Summary).Selectable().Style(
+						s.FontSize(float32(tok.TextMeta)),
+						s.TextColor(tok.TextMuted),
+					)
+				}
+			})
+		})
+	})
+}
+
+func renderQuietTurnActions(tok tokens.Tokens, turn *agent.TurnModel, ext *TurnExt, store *ChatStore, isUser bool) {
+	if ext == nil || turn == nil {
+		return
+	}
+	align := s.Start
+	if isUser {
+		align = s.End
+	}
+	ui.Row().Style(
+		s.Width(s.Fill),
+		s.Justify(align),
+		s.Align(s.Center),
+		s.Gap(float32(tok.Spacing4)),
+	).Children(func() {
+		quietActionBtn(tok, lucide.Copy(), "复制", func() {
+			store.GlobalStatus.Set("已复制内容")
+		})
+		if ext.EntryID != "" {
+			quietActionBtn(tok, lucide.GitBranch(), "从此分叉", func() {
+				if store.Hooks.OnBranch != nil {
+					_, _ = store.Hooks.OnBranch(ext.EntryID, "分叉试验")
+				}
+			})
+			quietActionBtn(tok, lucide.RotateCcw(), "回退到此", func() {
+				if store.Hooks.OnRewind != nil {
+					_ = store.Hooks.OnRewind(ext.EntryID)
+				}
+			})
+		}
+	})
+}
+
+func quietActionBtn(tok tokens.Tokens, icon *ui.SVG, label string, onClick func()) {
+	ui.ButtonBase().
+		Label(label).
+		Style(
+			s.Direction(s.Horizontal),
+			s.Align(s.Center),
+			s.Gap(float32(tok.Spacing4)),
+			s.Padding(float32(tok.Spacing4)*0.5, float32(tok.Spacing8)),
+			s.Radius(float32(tok.ControlRadius)),
+			s.Background(s.Transparent),
+			s.BorderWidth(0),
+			s.Hover(s.Background(tok.GhostHover)),
+			s.Cursor(s.CursorPointer),
+		).
+		Children(func() {
+			components.IconBoxSized(icon, tok.IconSm, tok.TextPlaceholder)
+			ui.Text(label).Style(
+				s.FontSize(float32(tok.TextMeta)),
+				s.TextColor(tok.TextPlaceholder),
+				s.SingleLine(true),
+			)
+		}).
+		OnClick(onClick)
 }
 
 func renderTurnPartsZH(tok tokens.Tokens, parts []agent.TurnPart) {
@@ -461,6 +817,15 @@ func renderTurnPartsZH(tok tokens.Tokens, parts []agent.TurnPart) {
 		}
 	}
 	flushSmall()
+}
+
+func isReadToolName(name string) bool {
+	switch strings.TrimSpace(strings.ToLower(name)) {
+	case "read", "observe_workspace", "discover_capabilities", "inspect_object":
+		return true
+	default:
+		return false
+	}
 }
 
 func humanToolLabelZH(toolName string, debugOn bool) string {
@@ -507,11 +872,11 @@ func humanToolLabelZH(toolName string, debugOn bool) string {
 	return zh
 }
 
-func renderToolDisclosureZH(
+func renderWorkFoldZH(
 	tok tokens.Tokens,
-	thinking *ui.Signal[string],
 	activities *ui.Signal[[]agent.ActivityItem],
 	expanded *ui.Signal[bool],
+	ext *TurnExt,
 	store *ChatStore,
 ) {
 	transcriptMode := func() agent.TranscriptViewMode {
@@ -539,36 +904,34 @@ func renderToolDisclosureZH(
 				}
 			}
 			if len(acts) == 0 {
-				return "推理过程"
+				return "已执行"
 			}
 			lastLabel := humanToolLabelZH(acts[len(acts)-1].ToolName, false)
 			switch {
 			case running > 0:
-				return fmt.Sprintf("正在执行 · %s（共 %d 步）", lastLabel, len(acts))
+				return fmt.Sprintf("执行中 · %s（%d 步）", lastLabel, len(acts))
 			case failed > 0:
-				return fmt.Sprintf("执行完成 · %d 项异常 · 共 %d 步", failed, len(acts))
+				return fmt.Sprintf("已完成 · %d 项异常 · %d 步", failed, len(acts))
+			case totalMs >= 1000:
+				return fmt.Sprintf("已完成 · %.1fs ›", float64(totalMs)/1000.0)
 			case totalMs > 0:
-				return fmt.Sprintf("已完成 · %s等 %d 步 (%d ms)", lastLabel, len(acts), totalMs)
+				return fmt.Sprintf("已完成 · %d ms", totalMs)
 			default:
-				return fmt.Sprintf("已完成 · %s等 %d 步", lastLabel, len(acts))
+				return fmt.Sprintf("已完成 · %d 步", len(acts))
 			}
 		}
 
 		headerIconKind := func() int {
 			acts := activities.Get()
-			running, failed := 0, 0
 			for _, a := range acts {
 				if a.Status == agent.StatusRunning {
-					running++
-				} else if a.Status == agent.StatusFailed {
-					failed++
+					return 1
 				}
 			}
-			if running > 0 {
-				return 1
-			}
-			if failed > 0 {
-				return 2
+			for _, a := range acts {
+				if a.Status == agent.StatusFailed {
+					return 2
+				}
 			}
 			return 0
 		}
@@ -591,7 +954,6 @@ func renderToolDisclosureZH(
 				s.Background(s.Transparent),
 				s.BorderWidth(0),
 				s.Hover(s.Background(tok.GhostHover)),
-				s.FocusVisible(s.BorderWidth(1), s.BorderColor(tok.InfoText)),
 				s.Cursor(s.CursorPointer),
 			).Children(func() {
 				ui.Show(expanded, func() {
@@ -607,7 +969,7 @@ func renderToolDisclosureZH(
 							0.65,
 							geo.WithProgressStyle(geo.StyleRing),
 							geo.WithProgressSize(float32(tok.Spacing12)),
-							geo.WithProgressColor(tok.InfoText),
+							geo.WithProgressColor(tok.TextMuted),
 							geo.WithProgressLabel("正在执行"),
 						)
 					case 2:
@@ -633,29 +995,38 @@ func renderToolDisclosureZH(
 					s.Gap(float32(tok.Spacing12)),
 				).Children(func() {
 					ui.Box().Style(
-						s.Width(2),
-						s.Background(tok.HairlineDivider),
-						s.Radius(float32(tok.PillRadius)),
+						s.Width(1),
+						s.Background(tok.Line2),
 					)
 					ui.Column().Style(
 						s.Grow(1),
 						s.Gap(float32(tok.Spacing4)),
 					).Children(func() {
-						showThinking := ui.NewMemo(func() bool {
-							m := transcriptMode()
-							return strings.TrimSpace(thinking.Get()) != "" && (m == agent.TranscriptDetailed || m == agent.TranscriptVerbose)
-						})
-						ui.Show(showThinking, func() {
-							ui.Text(func() string { return strings.TrimSpace(thinking.Get()) }).Style(
-								s.FontSize(float32(tok.TextMeta)),
-								s.TextColor(tok.TextMuted),
-							)
-						})
 						ui.Dynamic(func() {
 							verbose := transcriptMode() == agent.TranscriptVerbose
 							dbg := store.DebugMode != nil && store.DebugMode.Get()
-							for _, act := range activities.Get() {
-								renderTimelineRowZH(tok, act, verbose, dbg)
+							acts := activities.Get()
+							// Group consecutive read calls into calm GroupedReadRow ("已查阅 N 项").
+							for i := 0; i < len(acts); {
+								if isReadToolName(acts[i].ToolName) {
+									j := i
+									var reads []agent.ActivityItem
+									for j < len(acts) && isReadToolName(acts[j].ToolName) {
+										reads = append(reads, acts[j])
+										j++
+									}
+									if len(reads) > 1 {
+										renderGroupedReadRowZH(tok, reads, dbg)
+										i = j
+										continue
+									}
+								}
+								var meta ToolCallMeta
+								if ext != nil {
+									meta = ext.ToolMeta[acts[i].ID]
+								}
+								renderTimelineRowZH(tok, acts[i], meta, verbose, dbg)
+								i++
 							}
 						})
 					})
@@ -665,7 +1036,67 @@ func renderToolDisclosureZH(
 	})
 }
 
-func renderTimelineRowZH(tok tokens.Tokens, act agent.ActivityItem, showOutput, debugOn bool) {
+func renderGroupedReadRowZH(tok tokens.Tokens, reads []agent.ActivityItem, debugOn bool) {
+	open := ui.NewSignal(false)
+	worst := agent.StatusCompleted
+	var totalMs int64
+	for _, r := range reads {
+		totalMs += r.DurationMs
+		if r.Status == agent.StatusFailed {
+			worst = agent.StatusFailed
+		} else if r.Status == agent.StatusRunning && worst != agent.StatusFailed {
+			worst = agent.StatusRunning
+		}
+	}
+	ui.Column().Style(s.Width(s.Fill), s.Gap(2)).Children(func() {
+		ui.ButtonBase().
+			Label(fmt.Sprintf("已查阅 %d 项", len(reads))).
+			Style(
+				s.Width(s.Fill),
+				s.Direction(s.Horizontal),
+				s.Align(s.Center),
+				s.Justify(s.SpaceBetween),
+				s.Gap(float32(tok.Spacing8)),
+				s.Padding(float32(tok.Spacing4)*0.5, 0),
+				s.Background(s.Transparent),
+				s.BorderWidth(0),
+				s.Cursor(s.CursorPointer),
+			).
+			Children(func() {
+				ui.Row().Style(s.Align(s.Center), s.Gap(float32(tok.Spacing8))).Children(func() {
+					renderActivityGlyphZH(tok, worst)
+					ui.Text(fmt.Sprintf("已查阅 %d 项", len(reads))).Style(
+						s.FontSize(float32(tok.TextMeta)),
+						s.FontWeight(s.Medium),
+						s.TextColor(tok.Text),
+						s.SingleLine(true),
+					)
+				})
+				if totalMs > 0 {
+					ui.Text(fmt.Sprintf("%d ms", totalMs)).Style(
+						s.FontSize(float32(tok.TextMeta)),
+						s.FontFeatures("tnum"),
+						s.TextColor(tok.TextPlaceholder),
+					)
+				}
+			}).
+			OnClick(func() { open.Set(!open.Peek()) })
+
+		ui.Show(open, func() {
+			ui.Column().Style(
+				s.Width(s.Fill),
+				s.Padding(0, 0, 0, float32(tok.Spacing16)),
+				s.Gap(2),
+			).Children(func() {
+				for _, r := range reads {
+					renderTimelineRowZH(tok, r, ToolCallMeta{}, false, debugOn)
+				}
+			})
+		})
+	})
+}
+
+func renderTimelineRowZH(tok tokens.Tokens, act agent.ActivityItem, meta ToolCallMeta, showOutput, debugOn bool) {
 	rowPadY := float32(tok.Spacing4) * 0.5
 	ui.Column().Style(
 		s.Width(s.Fill),
@@ -695,6 +1126,12 @@ func renderTimelineRowZH(tok tokens.Tokens, act agent.ActivityItem, showOutput, 
 					s.TextColor(tok.Text),
 					s.SingleLine(true),
 				)
+				if meta.Spilled {
+					renderRinglessBadge(tok, "已截断输出", "muted")
+				}
+				if meta.TxCommitted {
+					renderRinglessBadge(tok, "已写入", "success")
+				}
 				if act.Detail != "" {
 					ui.Text(act.Detail).Style(
 						s.FontSize(float32(tok.TextMeta)),
@@ -719,15 +1156,16 @@ func renderTimelineRowZH(tok tokens.Tokens, act agent.ActivityItem, showOutput, 
 				s.TextColor(tok.DangerText),
 			)
 		} else if showOutput && strings.TrimSpace(act.Output) != "" {
-			ui.Box().Style(
+			ui.Row().Style(
 				s.Width(s.Fill),
-				s.Background(tok.CodeBg),
-				s.Radius(float32(tok.ControlRadius)),
-				s.Padding(float32(tok.Spacing8)),
+				s.Padding(float32(tok.Spacing4), 0, float32(tok.Spacing4), float32(tok.Spacing8)),
+				s.Gap(float32(tok.Spacing8)),
 			).Children(func() {
+				ui.Box().Style(s.Width(1), s.Background(tok.Line2))
 				ui.Text(act.Output).Selectable().Style(
 					s.FontSize(float32(tok.TextMeta)),
 					s.TextColor(tok.TextMuted),
+					s.Grow(1),
 				)
 			})
 		}
@@ -744,7 +1182,7 @@ func renderActivityGlyphZH(tok tokens.Tokens, st agent.ActivityStatus) {
 				0.65,
 				geo.WithProgressStyle(geo.StyleRing),
 				geo.WithProgressSize(float32(tok.Spacing12)),
-				geo.WithProgressColor(tok.InfoText),
+				geo.WithProgressColor(tok.TextMuted),
 				geo.WithProgressLabel("执行中"),
 			)
 		})
@@ -759,10 +1197,10 @@ func renderActivityGlyphZH(tok tokens.Tokens, st agent.ActivityStatus) {
 	}
 }
 
-func renderApprovalCardZH(tok tokens.Tokens, spec agent.ApprovalSpec, mobile *ui.Signal[bool], onApprove, onDecline func()) {
+func renderApprovalCardZH(tok tokens.Tokens, spec agent.ApprovalSpec, store *ChatStore, onApproveOnce, onApproveSession, onDenyAndSteer func()) {
 	touchHeightAttr := s.Dynamic(func() s.Attr {
 		touchH := float32(tok.ButtonHeight)
-		if mobile != nil && mobile.Get() && float32(tok.Spacing48)-float32(tok.Spacing4) > touchH {
+		if store.MobilePreview != nil && store.MobilePreview.Get() && float32(tok.Spacing48)-float32(tok.Spacing4) > touchH {
 			touchH = float32(tok.Spacing48) - float32(tok.Spacing4)
 		}
 		return s.MinHeight(touchH)
@@ -771,9 +1209,9 @@ func renderApprovalCardZH(tok tokens.Tokens, spec agent.ApprovalSpec, mobile *ui
 		craft.ElevationStyle(tok, craft.LevelCard),
 		s.Width(s.Fill),
 		s.NoShrink(true),
-		s.Radius(float32(tok.ControlRadius)),
+		s.Radius(float32(tok.PanelRadius)),
 		s.BorderWidth(1),
-		s.BorderColor(tok.BorderSubtle),
+		s.BorderColor(tok.Line2),
 		s.Padding(float32(tok.Spacing12)),
 		s.Gap(float32(tok.Spacing8)),
 	).Children(func() {
@@ -783,7 +1221,7 @@ func renderApprovalCardZH(tok tokens.Tokens, spec agent.ApprovalSpec, mobile *ui
 			s.Justify(s.Start),
 			s.Gap(float32(tok.Spacing8)),
 		).Children(func() {
-			components.IconBoxSized(lucide.FileDiff(), tok.IconSm, tok.InfoText)
+			components.IconBoxSized(lucide.FileDiff(), tok.IconSm, tok.Text)
 			ui.Text("文档修改确认").Style(
 				s.FontSize(float32(tok.TextBody)),
 				s.FontWeight(s.Semibold),
@@ -808,7 +1246,7 @@ func renderApprovalCardZH(tok tokens.Tokens, spec agent.ApprovalSpec, mobile *ui
 				s.Padding(float32(tok.Spacing8), float32(tok.Spacing12)),
 				s.Background(tok.InfoBg),
 				s.BorderWidth(0),
-				s.Radius(tok.InnerPanelRadius(tok.Spacing4)),
+				s.Radius(float32(tok.ControlRadius)),
 			).Children(func() {
 				components.IconBoxSized(lucide.ShieldAlert(), tok.IconSm, tok.InfoText)
 				ui.Text("实验执行中，方案已锁定只读").Style(
@@ -822,22 +1260,30 @@ func renderApprovalCardZH(tok tokens.Tokens, spec agent.ApprovalSpec, mobile *ui
 			renderSemanticDiffZH(tok, spec.DiffPreview)
 		}
 
-		ui.Box().Style(s.Width(s.Fill), s.Height(1), s.Background(tok.HairlineDivider))
+		components.HairlineDivider()
 
 		ui.Row().Style(
 			s.Width(s.Fill),
+			s.Wrap(true),
 			s.Align(s.Center),
 			s.Justify(s.End),
 			s.Gap(float32(tok.Spacing8)),
 		).Children(func() {
-			components.ButtonWith("拒绝", components.ButtonOptions{
+			components.ButtonWith("拒绝并纠偏", components.ButtonOptions{
 				Variant: components.ButtonGhost,
-			}).Style(touchHeightAttr).OnClick(onDecline)
-			btn := components.ButtonWith("批准写入", components.ButtonOptions{
+			}).Style(touchHeightAttr, s.Radius(float32(tok.ControlRadius))).OnClick(onDenyAndSteer)
+
+			sessionBtn := components.ButtonWith("本会话允许", components.ButtonOptions{
+				Variant: components.ButtonSecondary,
+			}).Style(touchHeightAttr, s.Radius(float32(tok.ControlRadius))).OnClick(onApproveSession)
+
+			onceBtn := components.ButtonWith("批准一次", components.ButtonOptions{
 				Variant: components.ButtonPrimary,
-			}).Style(touchHeightAttr, s.FocusVisible(s.BorderColor(tok.InfoText))).OnClick(onApprove)
+			}).Style(touchHeightAttr, s.Radius(float32(tok.ControlRadius))).OnClick(onApproveOnce)
+
 			if spec.ModeLab {
-				btn.Disabled(true)
+				sessionBtn.Disabled(true)
+				onceBtn.Disabled(true)
 			}
 		})
 	})
@@ -908,9 +1354,9 @@ func renderSemanticDiffZH(tok tokens.Tokens, diff string) {
 		ui.Box().Style(
 			s.Width(s.Fill),
 			s.Background(tok.CodeBg),
-			s.Radius(tok.InnerPanelRadius(tok.Spacing4)),
+			s.Radius(float32(tok.ControlRadius)),
 			s.BorderWidth(1),
-			s.BorderColor(tok.BorderSubtle),
+			s.BorderColor(tok.Line1),
 			s.Overflow(s.Clip),
 		).Children(func() {
 			editor.DiffView(ds).Style(s.Width(s.Fill))
@@ -918,15 +1364,14 @@ func renderSemanticDiffZH(tok tokens.Tokens, diff string) {
 		return
 	}
 
-	// Fallback for summary-only previews without old/new diff lines.
 	lines := strings.Split(strings.TrimRight(diff, "\r\n"), "\n")
 	diffPadY := float32(tok.Spacing4) * 0.25
 	ui.Column().Style(
 		s.Width(s.Fill),
 		s.Background(tok.CodeBg),
-		s.Radius(tok.InnerPanelRadius(tok.Spacing4)),
+		s.Radius(float32(tok.ControlRadius)),
 		s.BorderWidth(1),
-		s.BorderColor(tok.BorderSubtle),
+		s.BorderColor(tok.Line1),
 		s.Padding(float32(tok.Spacing8)),
 		s.Gap(2),
 	).Children(func() {
@@ -942,98 +1387,6 @@ func renderSemanticDiffZH(tok tokens.Tokens, diff string) {
 			})
 		}
 	})
-}
-
-func renderSessionStrip(tok tokens.Tokens, store *ChatStore, cb ChatCallbacks) {
-	ui.Row().Style(
-		s.Width(s.Fill),
-		s.Padding(float32(tok.Spacing8), float32(tok.Spacing16)),
-		s.Align(s.Center),
-		s.Justify(s.SpaceBetween),
-		s.Gap(float32(tok.Spacing8)),
-	).Children(func() {
-		ui.Row().Style(
-			s.Align(s.Center),
-			s.Gap(float32(tok.Spacing4)),
-			s.Wrap(true),
-		).Children(func() {
-			ui.For(store.Sessions, func(sm SessionMeta) string { return sm.ID }, func(sess SessionMeta) {
-				isActive := func() bool { return store.ActiveSessionID.Get() == sess.ID }
-				btn := ui.ButtonBase().
-					Key("asternous-session:"+sess.ID).
-					Label("会话 " + sess.Title).
-					Style(
-						motion.TactilePress(),
-						ui.Animate(&ui.Transition{Animation: motion.Effective(motion.Micro), Colors: true}),
-						s.Position(s.Relative),
-						s.Padding(float32(tok.Spacing4), float32(tok.Spacing8)),
-						s.Radius(float32(tok.ControlRadius)),
-						s.Background(s.Transparent),
-						s.BorderWidth(0),
-						s.Hover(s.Background(tok.GhostHover)),
-						s.Cursor(s.CursorPointer),
-					).
-					Children(func() {
-						ui.Box().IgnoreInput(true).Style(
-							s.Position(s.Absolute),
-							s.Top(0), s.Right(0), s.Bottom(0), s.Left(0),
-						).Children(func() {
-							ui.Show(isActive, func() {
-								ui.Box().IgnoreInput(true).Style(
-									s.Position(s.Absolute),
-									s.Top(0), s.Right(0), s.Bottom(0), s.Left(0),
-									s.Radius(float32(tok.ControlRadius)),
-									s.Background(tok.InfoBg),
-									motion.SharedPillTransition("asternous-session-pill"),
-								)
-							})
-						})
-						ui.Row().Style(
-							s.Align(s.Center),
-							s.Gap(float32(tok.Spacing4)),
-						).Children(func() {
-							ui.DynamicOn(isActive, func(active bool) {
-								switch {
-								case active:
-									geo.StatusGlyph(tok, geo.StatusActive, geo.WithStatusSize(float32(tok.Spacing12)), geo.WithStatusProgress(0.6), geo.WithStatusColor(tok.InfoText), geo.WithStatusLabel("当前会话"))
-								case sess.TurnCount > 0:
-									geo.StatusGlyph(tok, geo.StatusDone, geo.WithStatusSize(float32(tok.Spacing12)), geo.WithStatusLabel("已有对话"))
-								default:
-									geo.StatusGlyph(tok, geo.StatusPlanned, geo.WithStatusSize(float32(tok.Spacing12)), geo.WithStatusLabel("空白会话"))
-								}
-							})
-							ui.Text(sess.Title).Style(
-								s.FontSize(float32(tok.TextMeta)),
-								s.SingleLine(true),
-								s.Dynamic(func() s.Attr {
-									if isActive() {
-										return s.Of(s.FontWeight(s.Semibold), s.TextColor(tok.InfoText))
-									}
-									return s.Of(s.FontWeight(s.Medium), s.TextColor(tok.TextMuted))
-								}),
-							)
-						})
-					})
-				btn.OnClick(func() {
-					store.SwitchSession(sess.ID)
-					if cb.OnSwitchSession != nil {
-						cb.OnSwitchSession(sess.ID)
-					}
-				})
-			})
-		})
-
-		components.ButtonWith("+ 新建会话", components.ButtonOptions{
-			Variant: components.ButtonGhost,
-		}).OnClick(func() {
-			if cb.OnNewSession != nil {
-				cb.OnNewSession()
-				return
-			}
-			store.NewSession("", "")
-		})
-	})
-	components.HairlineDivider()
 }
 
 type ledgerKindSpec struct {

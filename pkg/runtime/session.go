@@ -1,6 +1,7 @@
 package runtime
 
 import (
+	"bufio"
 	"context"
 	"crypto/rand"
 	"encoding/base64"
@@ -18,6 +19,7 @@ import (
 	"github.com/cloudwego/eino/schema"
 
 	"github.com/LLLin000/AsterNous/pkg/aci"
+	"github.com/LLLin000/AsterNous/pkg/compaction"
 	"github.com/LLLin000/AsterNous/pkg/control"
 	"github.com/LLLin000/AsterNous/pkg/host"
 	astercorehost "github.com/LLLin000/AsterNous/pkg/host/astercore"
@@ -45,6 +47,7 @@ type SessionConfig struct {
 	ACIMode                  ACIMode
 	Advisor                  SemanticAdvisor
 	ActiveSelection          string
+	ApprovalMode             ApprovalMode
 	AlwaysAskEdit            bool
 	AutoApproveEdit          bool
 	ModelProfile             *model.ModelProfile
@@ -135,6 +138,11 @@ func OpenSession(ctx context.Context, cfg SessionConfig) (*Session, error) {
 	if err != nil {
 		return nil, err
 	}
+	approvalMode := ResolveApprovalMode(cfg.ApprovalMode, cfg.AlwaysAskEdit, cfg.AutoApproveEdit)
+	cfg.ApprovalMode = approvalMode
+	cfg.AutoApproveEdit = approvalMode == ApprovalAutoEdit
+	cfg.AlwaysAskEdit = approvalMode == ApprovalAskEveryTime
+
 	h, err := NewScientificHarness(ctx, HarnessConfig{
 		VaultRoot:                cfg.VaultRoot,
 		SessionID:                cfg.SessionID,
@@ -150,6 +158,7 @@ func OpenSession(ctx context.Context, cfg SessionConfig) (*Session, error) {
 		ACIMode:                  cfg.ACIMode,
 		Advisor:                  cfg.Advisor,
 		ActiveSelection:          cfg.ActiveSelection,
+		ApprovalMode:             cfg.ApprovalMode,
 		AlwaysAskEdit:            cfg.AlwaysAskEdit,
 		AutoApproveEdit:          cfg.AutoApproveEdit,
 		ModelProfile:             cfg.ModelProfile,
@@ -673,7 +682,13 @@ func (s *Session) SendContent(ctx context.Context, userText string, attachments 
 		}
 		msgs = out.Messages
 		res.Compacted = true
-		s.publish(control.HarnessEvent{Kind: control.EventContextCompacted, TurnID: turnID})
+		s.publish(control.HarnessEvent{
+			Kind:                control.EventContextCompacted,
+			TurnID:              turnID,
+			CompactedCount:      out.SummarizedCount,
+			PreservedInvariants: invLines,
+			Text:                compContent,
+		})
 	}
 
 	// Lean hot tail + drained initial steering + optional advisory hint go on the last user message only.
@@ -912,6 +927,414 @@ func (s *Session) Steer(msg string) {
 	if s.Harness != nil && s.Harness.Steering != nil {
 		s.Harness.Steering.Push(msg)
 	}
+}
+
+func (s *Session) PendingSteerings() []string {
+	if s.Harness == nil || s.Harness.Steering == nil {
+		return nil
+	}
+	return s.Harness.Steering.PeekAll()
+}
+
+func (s *Session) RemoveSteering(idx int) (string, bool) {
+	if s.Harness == nil || s.Harness.Steering == nil {
+		return "", false
+	}
+	return s.Harness.Steering.Remove(idx)
+}
+
+// QueueFollowUp appends a follow-up message to run after the active turn yields.
+func (s *Session) QueueFollowUp(msg string) {
+	if s.Harness != nil && s.Harness.FollowUp != nil {
+		s.Harness.FollowUp.Push(msg)
+	}
+}
+
+func (s *Session) PendingFollowUps() []string {
+	if s.Harness == nil || s.Harness.FollowUp == nil {
+		return nil
+	}
+	return s.Harness.FollowUp.PeekAll()
+}
+
+func (s *Session) RemoveFollowUp(idx int) (string, bool) {
+	if s.Harness == nil || s.Harness.FollowUp == nil {
+		return "", false
+	}
+	return s.Harness.FollowUp.Remove(idx)
+}
+
+func (s *Session) PopFollowUp() (string, bool) {
+	if s.Harness == nil || s.Harness.FollowUp == nil {
+		return "", false
+	}
+	return s.Harness.FollowUp.Pop()
+}
+
+// ApproveForSession caches a session-scoped grant for the pending interrupt's
+// (tool, URI) category (for ApprovalSessionSmart mode) and approves the edit.
+func (s *Session) ApproveForSession(ctx context.Context, interruptID string) (*TurnResult, error) {
+	s.mu.Lock()
+	cp := s.pending
+	s.mu.Unlock()
+	if cp == nil {
+		return nil, codedErr("NO_PENDING_APPROVAL", "no pending approval to resume", "call Send and wait for an approval request first")
+	}
+	if interruptID != "" && cp.InterruptID != interruptID {
+		return nil, codedErr("INTERRUPT_MISMATCH", fmt.Sprintf("interrupt %q does not match pending %q", interruptID, cp.InterruptID), "use the interrupt_id returned by PendingApproval()")
+	}
+	if s.Harness != nil {
+		s.Harness.GrantSession(approvalGrantKey(cp.Pending.ToolName, cp.Pending.URI))
+	}
+	return s.RespondApproval(ctx, interruptID, true)
+}
+
+// SessionSummary describes a persisted session JSONL file for /resume pickers.
+type SessionSummary struct {
+	ID           string    `json:"id"`
+	Title        string    `json:"title"`
+	UpdatedAt    time.Time `json:"updated_at"`
+	MessageCount int       `json:"message_count"`
+	BranchCount  int       `json:"branch_count"`
+}
+
+// ListSessions scans <vaultRoot>/.asterlab/sessions/*.jsonl and returns session
+// summaries sorted newest UpdatedAt first.
+func ListSessions(vaultRoot string) ([]SessionSummary, error) {
+	if strings.TrimSpace(vaultRoot) == "" {
+		return nil, nil
+	}
+	dir := filepath.Join(vaultRoot, ".asterlab", "sessions")
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	var out []SessionSummary
+	for _, de := range entries {
+		if de.IsDir() || !strings.HasSuffix(de.Name(), ".jsonl") {
+			continue
+		}
+		sid := strings.TrimSuffix(de.Name(), ".jsonl")
+		full := filepath.Join(dir, de.Name())
+		sum := SessionSummary{ID: sid, Title: sid}
+		if info, ierr := de.Info(); ierr == nil {
+			sum.UpdatedAt = info.ModTime().UTC()
+		}
+		if f, ferr := os.Open(full); ferr == nil {
+			sc := bufio.NewScanner(f)
+			sc.Buffer(make([]byte, 0, 64*1024), 10*1024*1024)
+			firstTitle := ""
+			var latestTS time.Time
+			for sc.Scan() {
+				line := strings.TrimSpace(sc.Text())
+				if line == "" {
+					continue
+				}
+				var e tx.SessionEntry
+				if json.Unmarshal([]byte(line), &e) != nil {
+					continue
+				}
+				switch e.Kind {
+				case "user":
+					sum.MessageCount++
+					if firstTitle == "" {
+						t := strings.TrimSpace(e.Content)
+						if t != "" {
+							firstTitle = truncateRunes(strings.ReplaceAll(t, "\n", " "), 48)
+						}
+					}
+				case "assistant":
+					sum.MessageCount++
+				case "branch":
+					sum.BranchCount++
+				}
+				if e.Timestamp != "" {
+					if ts, terr := time.Parse(time.RFC3339Nano, e.Timestamp); terr == nil && ts.After(latestTS) {
+						latestTS = ts.UTC()
+					}
+				}
+			}
+			_ = f.Close()
+			if firstTitle != "" {
+				sum.Title = firstTitle
+			}
+			if !latestTS.IsZero() {
+				sum.UpdatedAt = latestTS
+			}
+		}
+		out = append(out, sum)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if !out[i].UpdatedAt.Equal(out[j].UpdatedAt) {
+			return out[i].UpdatedAt.After(out[j].UpdatedAt)
+		}
+		return out[i].ID < out[j].ID
+	})
+	return out, nil
+}
+
+// LoadHistoryMessages loads the active lineage entries for sessionID so UI
+// switchers can reload full persisted turns, tool calls, compaction dividers,
+// and branches.
+func LoadHistoryMessages(vaultRoot, sessionID string) ([]tx.SessionEntry, error) {
+	tree, err := tx.OpenSessionTree(vaultRoot, sessionID)
+	if err != nil {
+		return nil, err
+	}
+	return tree.Lineage(tree.ActiveLeaf())
+}
+
+func truncateRunes(s string, maxRunes int) string {
+	r := []rune(s)
+	if len(r) <= maxRunes {
+		return s
+	}
+	if maxRunes <= 1 {
+		return string(r[:maxRunes])
+	}
+	return string(r[:maxRunes-1]) + "…"
+}
+
+// CompactNow forces immediate compaction (for /compact), anchoring L1
+// WorkspaceLedger invariants, persisting the compaction node, and publishing
+// EventContextCompacted with CompactedCount and PreservedInvariants.
+func (s *Session) CompactNow(ctx context.Context) (*compaction.CompactionResult, error) {
+	lineage, err := s.Harness.Tree.Lineage(s.Harness.Tree.ActiveLeaf())
+	if err != nil {
+		return nil, err
+	}
+	msgs := reconstructMessages(lineage)
+	pinned := s.workspaceInvariants()
+
+	keep := 4
+	if len(msgs) <= keep {
+		keep = 0
+	}
+	comp := compaction.NewCompactor(compaction.Config{
+		MaxMessages: 1,
+		KeepRecent:  keep,
+		Summarizer:  compaction.DefaultScientificSummarizer,
+	})
+	out, err := comp.Compact(ctx, msgs, pinned)
+	if err != nil {
+		return nil, err
+	}
+	var summaryParts []string
+	for _, m := range out.Messages {
+		if m != nil && m.Role == schema.System && strings.TrimSpace(m.Content) != "" {
+			summaryParts = append(summaryParts, strings.TrimSpace(m.Content))
+		}
+	}
+	var invLines []string
+	for _, inv := range out.Anchored {
+		invLines = append(invLines, fmt.Sprintf("%s: %s", inv.Kind, inv.Value))
+	}
+	compContent := strings.Join(summaryParts, "\n\n")
+	if compContent == "" {
+		compContent = fmt.Sprintf("[Compacted %d message(s)]", out.SummarizedCount)
+	}
+	if _, err := s.Harness.Tree.Append(tx.SessionEntry{
+		Kind:       "compaction",
+		Role:       "system",
+		Content:    compContent,
+		Invariants: invLines,
+		Label:      "manual-compact",
+		DocHash:    s.docHash(),
+	}); err != nil {
+		return nil, err
+	}
+	for _, m := range out.Messages {
+		if m == nil || m.Role == schema.System {
+			continue
+		}
+		entry := tx.SessionEntry{
+			Kind:       string(m.Role),
+			Role:       string(m.Role),
+			Content:    m.Content,
+			Reasoning:  m.ReasoningContent,
+			ToolCallID: m.ToolCallID,
+			ToolName:   m.ToolName,
+			DocHash:    s.docHash(),
+		}
+		for _, tc := range m.ToolCalls {
+			entry.ToolCalls = append(entry.ToolCalls, tx.ToolCallRecord{
+				ID: tc.ID, Type: tc.Type, Name: tc.Function.Name, Arguments: tc.Function.Arguments,
+			})
+		}
+		if _, err := s.Harness.Tree.Append(entry); err != nil {
+			return nil, err
+		}
+	}
+	s.publish(control.HarnessEvent{
+		Kind:                control.EventContextCompacted,
+		SessionID:           s.Config.SessionID,
+		CompactedCount:      out.SummarizedCount,
+		PreservedInvariants: invLines,
+		Text:                compContent,
+	})
+	return out, nil
+}
+
+// Handoff creates a fresh session seeded with a concise continuation brief.
+// When localOnly is true (--local), zero LLM calls are made: a deterministic
+// brief is built from WorkspaceLedger, current document outline/hash, active
+// DraftWidgets, and recent conversation takeaways.
+func (s *Session) Handoff(ctx context.Context, localOnly bool) (newSessionID string, summary string, err error) {
+	lineage, err := s.Harness.Tree.Lineage(s.Harness.Tree.ActiveLeaf())
+	if err != nil {
+		return "", "", err
+	}
+	msgs := reconstructMessages(lineage)
+	pinned := s.workspaceInvariants()
+	invs := compaction.ExtractInvariants(msgs, pinned)
+
+	var invLines []string
+	for _, inv := range invs {
+		invLines = append(invLines, fmt.Sprintf("%s: %s", inv.Kind, inv.Value))
+	}
+
+	if localOnly {
+		summary = s.buildLocalHandoffSummary(lineage, invs)
+	} else {
+		summary = s.buildModelHandoffSummary(ctx, msgs, lineage, invs)
+	}
+
+	var b [4]byte
+	_, _ = rand.Read(b[:])
+	newSessionID = fmt.Sprintf("handoff-%s", hex.EncodeToString(b[:]))
+
+	newTree, err := tx.OpenSessionTree(s.Config.VaultRoot, newSessionID)
+	if err != nil {
+		return "", "", err
+	}
+	if _, err := newTree.Append(tx.SessionEntry{
+		Kind:       "compaction",
+		Role:       "system",
+		Content:    summary,
+		Invariants: invLines,
+		Label:      "handoff-from:" + s.Config.SessionID,
+		DocHash:    s.docHash(),
+	}); err != nil {
+		return "", "", err
+	}
+	return newSessionID, summary, nil
+}
+
+func (s *Session) workspaceInvariants() []compaction.Invariant {
+	if s.Workspace == nil {
+		return nil
+	}
+	var pinned []compaction.Invariant
+	for _, e := range s.Workspace.Entries {
+		switch e.Kind {
+		case StateUserConstraint:
+			pinned = append(pinned, compaction.Invariant{Kind: "user_constraint", Value: e.Summary, Source: "workspace"})
+		case StateConfirmedDecision:
+			pinned = append(pinned, compaction.Invariant{Kind: "confirmed_decision", Value: e.Summary, Source: "workspace"})
+		case StateOpenQuestion:
+			pinned = append(pinned, compaction.Invariant{Kind: "open_question", Value: e.Summary, Source: "workspace"})
+		case StateRejectedOption:
+			pinned = append(pinned, compaction.Invariant{Kind: "rejected_option", Value: e.Summary, Source: "workspace"})
+		}
+	}
+	return pinned
+}
+
+func (s *Session) buildLocalHandoffSummary(lineage []tx.SessionEntry, invs []compaction.Invariant) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "[Session Handoff Brief · Local]\nSource session: %s\n", s.Config.SessionID)
+	if h := s.docHash(); h != "" {
+		fmt.Fprintf(&b, "Document hash: %s\n", h)
+	}
+	if s.Workspace != nil {
+		if strings.TrimSpace(s.Workspace.Goal) != "" {
+			fmt.Fprintf(&b, "Goal: %s\n", strings.TrimSpace(s.Workspace.Goal))
+		}
+		if len(s.Workspace.Entries) > 0 {
+			b.WriteString("\nWorkspace Ledger:\n")
+			for _, e := range s.Workspace.Entries {
+				fmt.Fprintf(&b, "- [%s] %s\n", e.Kind, e.Summary)
+			}
+		}
+	}
+	if s.Host != nil && s.Host.Docs != nil {
+		if outline, err := s.Host.Docs.Inspect("asterml://current/outline"); err == nil && strings.TrimSpace(outline) != "" {
+			b.WriteString("\nDocument Outline:\n")
+			b.WriteString(truncateRunes(strings.TrimSpace(outline), 800))
+			b.WriteByte('\n')
+		}
+	}
+	if drafts := s.DraftWidgetsSnapshot(); len(drafts) > 0 {
+		b.WriteString("\nActive Draft Widgets:\n")
+		for _, d := range drafts {
+			if d != nil {
+				fmt.Fprintf(&b, "- %s (%s, rev=%d, status=%s)\n", d.DraftID, d.Component, d.Revision, d.Status)
+			}
+		}
+	}
+	var takeaways []string
+	for i := len(lineage) - 1; i >= 0 && len(takeaways) < 6; i-- {
+		e := lineage[i]
+		if (e.Kind == "user" || e.Kind == "assistant") && strings.TrimSpace(e.Content) != "" {
+			takeaways = append(takeaways, fmt.Sprintf("- %s: %s", e.Kind, truncateRunes(strings.ReplaceAll(strings.TrimSpace(e.Content), "\n", " "), 180)))
+		}
+	}
+	if len(takeaways) > 0 {
+		b.WriteString("\nRecent Takeaways:\n")
+		for i := len(takeaways) - 1; i >= 0; i-- {
+			b.WriteString(takeaways[i] + "\n")
+		}
+	}
+	if len(invs) > 0 {
+		b.WriteString("\n[Scientific Invariants Anchor]\n")
+		for _, inv := range invs {
+			fmt.Fprintf(&b, "- %s: %s\n", inv.Kind, inv.Value)
+		}
+	}
+	return strings.TrimSpace(b.String())
+}
+
+func (s *Session) buildModelHandoffSummary(ctx context.Context, msgs []*schema.Message, lineage []tx.SessionEntry, invs []compaction.Invariant) string {
+	// Fall back gracefully to deterministic local summary if no model is bound.
+	if s.Config.Model == nil || len(msgs) == 0 {
+		return s.buildLocalHandoffSummary(lineage, invs)
+	}
+	prompt := make([]*schema.Message, 0, len(msgs)+2)
+	prompt = append(prompt, schema.SystemMessage("Produce a concise scientific session handoff brief covering: (1) Goal, (2) Confirmed decisions & exact parameters/units, (3) Rejected options, (4) Open questions & concrete next steps. Do not omit any numbers or constraints."))
+	prompt = append(prompt, msgs...)
+	prompt = append(prompt, schema.UserMessage("Summarize this session into a concise handoff brief for the next clean session."))
+	if reply, err := s.Config.Model.Generate(ctx, prompt); err == nil && reply != nil && strings.TrimSpace(reply.Content) != "" {
+		var b strings.Builder
+		b.WriteString("[Session Handoff Brief]\n")
+		b.WriteString(strings.TrimSpace(reply.Content))
+		if len(invs) > 0 {
+			b.WriteString("\n\n[Scientific Invariants Anchor]\n")
+			for _, inv := range invs {
+				fmt.Fprintf(&b, "- %s: %s\n", inv.Kind, inv.Value)
+			}
+		}
+		return strings.TrimSpace(b.String())
+	}
+	compOut, err := compaction.NewCompactor(compaction.Config{
+		MaxMessages: 1,
+		KeepRecent:  0,
+		Summarizer:  compaction.DefaultScientificSummarizer,
+	}).Compact(ctx, msgs, invs)
+	if err == nil && compOut != nil && len(compOut.Messages) > 0 {
+		var parts []string
+		for _, m := range compOut.Messages {
+			if m != nil && strings.TrimSpace(m.Content) != "" {
+				parts = append(parts, strings.TrimSpace(m.Content))
+			}
+		}
+		if len(parts) > 0 {
+			return "[Session Handoff Brief]\n" + strings.Join(parts, "\n\n")
+		}
+	}
+	return s.buildLocalHandoffSummary(lineage, invs)
 }
 
 func (s *Session) Cancel() {

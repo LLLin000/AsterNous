@@ -102,8 +102,11 @@ type LoopConfig struct {
 	Tools            []LoopTool
 	EnableStreaming  bool
 	MaxIterations    int
+	VaultRoot        string
+	ApprovalMode     ApprovalMode
 	AlwaysAskEdit    bool
 	AutoApproveEdit  bool
+	HasSessionGrant  func(key string) bool
 	Bus              *control.EventBus
 	Steering         *control.SteeringQueue
 	Doom             *control.DoomLoopGuard
@@ -418,31 +421,34 @@ func executeSingleTool(
 		if bcfg.MaxToolSteps > 0 && stats.ToolSteps >= bcfg.MaxToolSteps {
 			err := codedErr("BUDGET_EXCEEDED", fmt.Sprintf("tool step budget exhausted: %d/%d steps used", stats.ToolSteps, bcfg.MaxToolSteps), "finish with a concise summary")
 			publishLoopEvent(cfg, control.HarnessEvent{
-				Kind:     control.EventToolResult,
-				ToolName: toolName,
-				CallID:   callID,
-				IsError:  true,
-				Error:    err.Error(),
+				Kind:       control.EventToolResult,
+				ToolName:   toolName,
+				CallID:     callID,
+				ToolCallID: callID,
+				IsError:    true,
+				Error:      err.Error(),
 			})
 			return batchToolResult{callID: callID, toolName: toolName, content: "[TOOL_ERROR] " + err.Error()}, nil, true
 		}
 		if bcfg.MaxSessionTokens > 0 && stats.SessionTokens >= bcfg.MaxSessionTokens {
 			err := codedErr("BUDGET_EXCEEDED", fmt.Sprintf("session token budget exhausted: %d/%d tokens used", stats.SessionTokens, bcfg.MaxSessionTokens), "finish with a concise summary")
 			publishLoopEvent(cfg, control.HarnessEvent{
-				Kind:     control.EventToolResult,
-				ToolName: toolName,
-				CallID:   callID,
-				IsError:  true,
-				Error:    err.Error(),
+				Kind:       control.EventToolResult,
+				ToolName:   toolName,
+				CallID:     callID,
+				ToolCallID: callID,
+				IsError:    true,
+				Error:      err.Error(),
 			})
 			return batchToolResult{callID: callID, toolName: toolName, content: "[TOOL_ERROR] " + err.Error()}, nil, true
 		}
 	}
 
 	publishLoopEvent(cfg, control.HarnessEvent{
-		Kind:     control.EventToolStarted,
-		ToolName: toolName,
-		CallID:   callID,
+		Kind:       control.EventToolStarted,
+		ToolName:   toolName,
+		CallID:     callID,
+		ToolCallID: callID,
 	})
 
 	start := time.Now()
@@ -456,8 +462,25 @@ func executeSingleTool(
 			txt, mErr := recordToolOutcome(cfg, toolName, callID, argsJSON, start, pw.BlockedOutput, false, nil)
 			return batchToolResult{callID: callID, toolName: toolName, content: txt}, nil, mErr != nil
 		}
-		if pw != nil && !pw.SkipApproval && (!cfg.AutoApproveEdit || cfg.AlwaysAskEdit) {
-			return batchToolResult{}, pw, false
+		if pw != nil {
+			mode := ResolveApprovalMode(cfg.ApprovalMode, cfg.AlwaysAskEdit, cfg.AutoApproveEdit)
+			skipApproval := false
+			switch mode {
+			case ApprovalAutoEdit:
+				skipApproval = isURIWithinVault(cfg.VaultRoot, pw.URI)
+			case ApprovalSessionSmart:
+				if cfg.HasSessionGrant != nil {
+					key := approvalGrantKey(pw.ToolName, pw.URI)
+					if cfg.HasSessionGrant(key) || cfg.HasSessionGrant(approvalGrantKey(pw.ToolName, "")) {
+						skipApproval = true
+					}
+				}
+			case ApprovalAskEveryTime:
+				skipApproval = false
+			}
+			if !skipApproval {
+				return batchToolResult{}, pw, false
+			}
 		}
 		if pw != nil && tl.CommitWrite != nil {
 			outStr, cErr := tl.CommitWrite(ctx, pw)
@@ -495,6 +518,7 @@ func recordToolOutcome(cfg LoopConfig, toolName, callID, argsJSON string, start 
 		Kind:         control.EventToolResult,
 		ToolName:     toolName,
 		CallID:       callID,
+		ToolCallID:   callID,
 		ToolArgsJSON: trimArgs,
 		DurationMs:   durMs,
 		TxCommitted:  txCommitted,

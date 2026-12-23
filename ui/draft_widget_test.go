@@ -384,7 +384,7 @@ func TestChatSurfaceDisclosureApprovalAndMobile402(t *testing.T) {
 	tt.Frame()
 
 	// Human-readable Chinese tool disclosure + approval CTA + mobile composer controls.
-	for _, want := range []string{"已完成", "读取文档与检索", "工作液配制试算", "免疫荧光一抗工作液配制", "文档修改确认", "批准写入", "拒绝", "实验指令输入", "发送"} {
+	for _, want := range []string{"已完成", "读取文档与检索", "工作液配制试算", "免疫荧光一抗工作液配制", "文档修改确认", "批准一次", "拒绝并纠偏", "实验指令输入", "发送"} {
 		if !tt.HasText(want) {
 			t.Fatalf("missing %q on 402x874 mobile chat surface, texts=%v", want, tt.Texts())
 		}
@@ -408,8 +408,9 @@ func TestChatSurfaceDisclosureApprovalAndMobile402(t *testing.T) {
 		})
 	}, 402, 874, ui.TesterOptions{})
 	ttAppr.Frame()
-	if err := ttAppr.Click("批准写入"); err != nil {
-		t.Fatalf("click 批准写入 failed: %v", err)
+	apprStore.SetApprovalArmedAt("demo-int-1", time.Now().Add(-time.Second))
+	if err := ttAppr.Click("批准一次"); err != nil {
+		t.Fatalf("click 批准一次 failed: %v", err)
 	}
 	ttAppr.Frame()
 	if approvedID != "demo-int-1" || !approvedVal {

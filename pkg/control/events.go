@@ -46,18 +46,21 @@ type HarnessEvent struct {
 	ParentTurnID  string // SubagentProgress / delegated tool attribution
 	AgentID       string // Subagent run identifier (agent://<id>)
 	Text          string // TextDelta / ThinkingDelta / SubagentProgress payload
-	ToolName      string // ToolStarted / ToolResult
-	CallID        string // ToolStarted / ToolResult: unique tool execution ID
-	ToolArgsJSON  string // ToolResult: serialized tool input arguments (optional)
-	DurationMs    int64  // ToolResult: execution wall time in milliseconds
-	TxCommitted   bool   // ToolResult: true when atomic document tx committed
-	TxAffectedIDs []string // ToolResult: module/object IDs affected by tx
-	SourceID      string // ToolResult provenance (e.g. source://ref-xxx)
-	SourceLabel   string // ToolResult human-readable provenance label
-	SourceURI     string // ToolResult canonical provenance URI
-	IsError       bool   // ToolResult failed
-	Spilled       bool   // ToolResult payload overflowed to disk
-	InterruptID   string // ApprovalRequired: checkpoint/interrupt to resume
+	ToolName            string   // ToolStarted / ToolResult
+	CallID              string   // ToolStarted / ToolResult: unique tool execution ID
+	ToolCallID          string   `json:"tool_call_id,omitempty"` // Alias matching CallID for exact parallel matching
+	ToolArgsJSON        string   // ToolResult: serialized tool input arguments (optional)
+	DurationMs          int64    `json:"duration_ms,omitempty"`           // ToolResult: execution wall time in milliseconds
+	TxCommitted         bool     `json:"tx_committed,omitempty"`          // ToolResult: true when atomic document tx committed
+	TxAffectedIDs       []string `json:"tx_affected_ids,omitempty"`       // ToolResult: module/object IDs affected by tx
+	SourceID            string   // ToolResult provenance (e.g. source://ref-xxx)
+	SourceLabel         string   // ToolResult human-readable provenance label
+	SourceURI           string   // ToolResult canonical provenance URI
+	IsError             bool     // ToolResult failed
+	Spilled             bool     `json:"spilled,omitempty"`               // ToolResult payload overflowed to disk
+	CompactedCount      int      `json:"compacted_count,omitempty"`       // ContextCompacted: number of messages compacted
+	PreservedInvariants []string `json:"preserved_invariants,omitempty"`  // ContextCompacted: anchored L1 invariants preserved
+	InterruptID         string   // ApprovalRequired: checkpoint/interrupt to resume
 	DiffPreview   string // ApprovalRequired: pending diff preview
 	Error         string // EventError / actionable tool error text
 	Timestamp     string // RFC3339Nano; filled by Publish when empty

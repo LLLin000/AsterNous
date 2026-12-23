@@ -36,6 +36,119 @@ func (q *SteeringQueue) HasPending() bool {
 	return len(q.msgs) > 0
 }
 
+func (q *SteeringQueue) Len() int {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return len(q.msgs)
+}
+
+// PeekAll returns a snapshot copy of pending steering messages in FIFO order.
+func (q *SteeringQueue) PeekAll() []string {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if len(q.msgs) == 0 {
+		return nil
+	}
+	out := make([]string, len(q.msgs))
+	copy(out, q.msgs)
+	return out
+}
+
+// Remove deletes and returns the steering message at idx (for UI dequeue/edit).
+func (q *SteeringQueue) Remove(idx int) (string, bool) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if idx < 0 || idx >= len(q.msgs) {
+		return "", false
+	}
+	msg := q.msgs[idx]
+	q.msgs = append(q.msgs[:idx], q.msgs[idx+1:]...)
+	return msg, true
+}
+
+// FollowUpQueue is a thread-safe FIFO for after-yield follow-up messages
+// queued while a turn is streaming (runs cleanly after the active turn completes).
+// The zero value is ready to use.
+type FollowUpQueue struct {
+	mu   sync.Mutex
+	msgs []string
+}
+
+func NewFollowUpQueue() *FollowUpQueue { return &FollowUpQueue{} }
+
+func (q *FollowUpQueue) Push(msg string) {
+	msg = strings.TrimSpace(msg)
+	if msg == "" {
+		return
+	}
+	q.mu.Lock()
+	q.msgs = append(q.msgs, msg)
+	q.mu.Unlock()
+}
+
+// Pop removes and returns the oldest queued follow-up message.
+func (q *FollowUpQueue) Pop() (string, bool) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if len(q.msgs) == 0 {
+		return "", false
+	}
+	msg := q.msgs[0]
+	q.msgs = q.msgs[1:]
+	if len(q.msgs) == 0 {
+		q.msgs = nil
+	}
+	return msg, true
+}
+
+// PeekAll returns a snapshot copy of all queued follow-up messages in FIFO order.
+func (q *FollowUpQueue) PeekAll() []string {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if len(q.msgs) == 0 {
+		return nil
+	}
+	out := make([]string, len(q.msgs))
+	copy(out, q.msgs)
+	return out
+}
+
+// Remove deletes and returns the queued follow-up message at idx (for UI dequeue/edit).
+func (q *FollowUpQueue) Remove(idx int) (string, bool) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if idx < 0 || idx >= len(q.msgs) {
+		return "", false
+	}
+	msg := q.msgs[idx]
+	q.msgs = append(q.msgs[:idx], q.msgs[idx+1:]...)
+	if len(q.msgs) == 0 {
+		q.msgs = nil
+	}
+	return msg, true
+}
+
+// Drain returns all pending follow-up messages in FIFO order and clears the queue.
+func (q *FollowUpQueue) Drain() []string {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	out := q.msgs
+	q.msgs = nil
+	return out
+}
+
+func (q *FollowUpQueue) HasPending() bool {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return len(q.msgs) > 0
+}
+
+func (q *FollowUpQueue) Len() int {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return len(q.msgs)
+}
+
 // DoomLoopGuard is a circuit breaker (§3.2.2): it trips when the same
 // (toolName, normalizedArgs, errCode) fails threshold times consecutively.
 type DoomLoopGuard struct {

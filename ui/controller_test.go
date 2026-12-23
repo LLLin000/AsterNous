@@ -340,23 +340,25 @@ func TestLiveControllerLocalhostKeylessAndStreamIncludeUsage(t *testing.T) {
 	if sess == nil {
 		t.Fatal("expected live session")
 	}
-	if !sess.Config.AlwaysAskEdit || sess.Config.AutoApproveEdit {
-		t.Fatalf("expected AlwaysAskEdit=true AutoApproveEdit=false, got always=%v auto=%v", sess.Config.AlwaysAskEdit, sess.Config.AutoApproveEdit)
+	// Default ApprovalMode is ApprovalAutoEdit (workspace full permission inside VaultRoot).
+	if sess.Config.AlwaysAskEdit || !sess.Config.AutoApproveEdit {
+		t.Fatalf("expected default ApprovalAutoEdit (always=false auto=true), got always=%v auto=%v", sess.Config.AlwaysAskEdit, sess.Config.AutoApproveEdit)
 	}
 	if sess.Config.ModelProfile == nil || sess.Config.ModelProfile.ContextWindow <= 0 {
 		t.Fatalf("expected ModelProfile plumbed onto SessionConfig, got %+v", sess.Config.ModelProfile)
 	}
 
-	// Verify AlwaysAskEdit=false toggles AutoApproveEdit=true on re-apply.
-	st.AlwaysAskEdit = false
+	// Verify explicit ApprovalAskEveryTime toggles AlwaysAskEdit=true, AutoApproveEdit=false on re-apply.
+	st.ApprovalMode = asternous.ApprovalAskEveryTime
+	st.AlwaysAskEdit = true
 	st.ModelID = "claude-sonnet-4-5"
 	st.Dialect = asternous.DialectAnthropic
 	if err := ctrl.ApplySettings(context.Background(), st); err != nil {
-		t.Fatalf("ApplySettings AlwaysAskEdit=false failed: %v", err)
+		t.Fatalf("ApplySettings ApprovalAskEveryTime failed: %v", err)
 	}
 	sess2 := ctrl.session()
-	if sess2.Config.AlwaysAskEdit || !sess2.Config.AutoApproveEdit {
-		t.Fatalf("expected AlwaysAskEdit=false AutoApproveEdit=true, got always=%v auto=%v", sess2.Config.AlwaysAskEdit, sess2.Config.AutoApproveEdit)
+	if !sess2.Config.AlwaysAskEdit || sess2.Config.AutoApproveEdit {
+		t.Fatalf("expected ApprovalAskEveryTime (always=true auto=false), got always=%v auto=%v", sess2.Config.AlwaysAskEdit, sess2.Config.AutoApproveEdit)
 	}
 	if sess2.Config.ModelProfile == nil || sess2.Config.ModelProfile.ContextWindow != 200000 {
 		t.Fatalf("expected claude-sonnet-4-5 200k profile, got %+v", sess2.Config.ModelProfile)

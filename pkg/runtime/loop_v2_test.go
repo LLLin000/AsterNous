@@ -416,7 +416,7 @@ func TestV2_UnifiedJSONApproval_RemainingCallsInBatch(t *testing.T) {
 	}
 	sess, err := OpenSession(ctx, SessionConfig{
 		VaultRoot: vault, SessionID: "s-batch-appr", DocID: "exp-01", Goal: "batch",
-		Model: llm, Doc: doc, Gate: gate, Router: router,
+		Model: llm, Doc: doc, Gate: gate, Router: router, AlwaysAskEdit: true,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -446,5 +446,329 @@ func TestV2_UnifiedJSONApproval_RemainingCallsInBatch(t *testing.T) {
 	got, _ := os.ReadFile(docPath)
 	if !strings.Contains(string(got), "replicates: 5") {
 		t.Fatalf("file not updated: %s", got)
+	}
+}
+
+func TestV2_ParallelToolCallIDPropagation(t *testing.T) {
+	vault, _, doc, gate, router := setupRuntimeEnv(t)
+	ctx := context.Background()
+
+	llm := &hookScriptModel{
+		handler: func(step int, _ []*schema.Message) *schema.Message {
+			if step == 0 {
+				return schema.AssistantMessage("", []schema.ToolCall{
+					{ID: "par-1", Type: "function", Function: schema.FunctionCall{Name: "read", Arguments: `{"uri":"asterml://current/outline"}`}},
+					{ID: "par-2", Type: "function", Function: schema.FunctionCall{Name: "read", Arguments: `{"uri":"vault://exp.asterml"}`}},
+					{ID: "par-3", Type: "function", Function: schema.FunctionCall{Name: "read", Arguments: `{"uri":"ledger://current"}`}},
+				})
+			}
+			return schema.AssistantMessage("done parallel reads", nil)
+		},
+	}
+
+	sess, err := OpenSession(ctx, SessionConfig{
+		VaultRoot: vault, SessionID: "s-par-id", DocID: "exp-01", Goal: "parallel",
+		Model: llm, Doc: doc, Gate: gate, Router: router,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sess.Close()
+
+	evCh, unsub := sess.Harness.Bus.Subscribe(64)
+	defer unsub()
+
+	res, err := sess.Send(ctx, "read all", "")
+	if err != nil {
+		t.Fatalf("Send failed: %v", err)
+	}
+	if !strings.Contains(res.Text, "done") {
+		t.Fatalf("unexpected reply: %q", res.Text)
+	}
+	sess.Harness.Bus.Close()
+
+	startedIDs := map[string]bool{}
+	resultIDs := map[string]bool{}
+	for ev := range evCh {
+		switch ev.Kind {
+		case control.EventToolStarted:
+			if ev.ToolCallID == "" || ev.ToolCallID != ev.CallID {
+				t.Fatalf("ToolStarted missing matching ToolCallID: call=%q tool_call=%q", ev.CallID, ev.ToolCallID)
+			}
+			startedIDs[ev.ToolCallID] = true
+		case control.EventToolResult:
+			if ev.ToolCallID == "" || ev.ToolCallID != ev.CallID {
+				t.Fatalf("ToolResult missing matching ToolCallID: call=%q tool_call=%q", ev.CallID, ev.ToolCallID)
+			}
+			if ev.DurationMs < 0 {
+				t.Fatalf("negative DurationMs: %d", ev.DurationMs)
+			}
+			resultIDs[ev.ToolCallID] = true
+		}
+	}
+	for _, want := range []string{"par-1", "par-2", "par-3"} {
+		if !startedIDs[want] || !resultIDs[want] {
+			t.Fatalf("missing call ID %q: started=%v result=%v", want, startedIDs, resultIDs)
+		}
+	}
+}
+
+func TestV2_ApprovalModes_DefaultAutoEdit_SessionSmart_ModeLabShield(t *testing.T) {
+	vault, docPath, doc, gate, router := setupRuntimeEnv(t)
+	ctx := context.Background()
+
+	// 1. Default (neither AlwaysAskEdit nor ApprovalMode set) -> ApprovalAutoEdit!
+	editArgs := fmt.Sprintf(`{"uri":"vault://exp.asterml","expected_hash":%q,"idempotency_key":"idem-auto-1","ops":[{"target_block_id":"calc-1","field":"replicates","value":"4"}]}`, doc.DiskHash)
+	llmAuto := &hookScriptModel{
+		handler: func(step int, _ []*schema.Message) *schema.Message {
+			if step == 0 {
+				return schema.AssistantMessage("", []schema.ToolCall{
+					{ID: "tc-auto", Type: "function", Function: schema.FunctionCall{Name: "edit", Arguments: editArgs}},
+				})
+			}
+			return schema.AssistantMessage("auto applied", nil)
+		},
+	}
+	sessAuto, err := OpenSession(ctx, SessionConfig{
+		VaultRoot: vault, SessionID: "s-auto-default", DocID: "exp-01", Goal: "auto-edit default",
+		Model: llmAuto, Doc: doc, Gate: gate, Router: router,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sessAuto.Close()
+	if sessAuto.Config.ApprovalMode != ApprovalAutoEdit {
+		t.Fatalf("expected default ApprovalMode=%q, got %q", ApprovalAutoEdit, sessAuto.Config.ApprovalMode)
+	}
+	resAuto, err := sessAuto.Send(ctx, "set replicates to 4", "")
+	if err != nil {
+		t.Fatalf("auto-edit Send failed: %v", err)
+	}
+	if resAuto.PendingApproval != nil {
+		t.Fatalf("expected default ApprovalAutoEdit to auto-apply without prompt, got %+v", resAuto.PendingApproval)
+	}
+	updated, _ := os.ReadFile(docPath)
+	if !strings.Contains(string(updated), "replicates: 4") {
+		t.Fatalf("expected disk updated under default ApprovalAutoEdit:\n%s", string(updated))
+	}
+
+	// 2. ModeLab read-only shield MUST still block writes under ApprovalAutoEdit!
+	docLab, err := tx.OpenLiveDocument(docPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gateLab := tx.NewHarnessGate(vault, nil)
+	gateLab.ModeLab = true
+	var labErrSeen bool
+	editArgsLab := fmt.Sprintf(`{"uri":"vault://exp.asterml","expected_hash":%q,"idempotency_key":"idem-lab-1","ops":[{"target_block_id":"calc-1","field":"replicates","value":"6"}]}`, docLab.DiskHash)
+	llmLab := &hookScriptModel{
+		handler: func(step int, msgs []*schema.Message) *schema.Message {
+			if step == 0 {
+				return schema.AssistantMessage("", []schema.ToolCall{
+					{ID: "tc-lab", Type: "function", Function: schema.FunctionCall{Name: "edit", Arguments: editArgsLab}},
+				})
+			}
+			for _, m := range msgs {
+				if m != nil && m.Role == schema.Tool && strings.Contains(m.Content, tx.ErrModeLabShield.Error()) {
+					labErrSeen = true
+				}
+			}
+			return schema.AssistantMessage("blocked by ModeLab", nil)
+		},
+	}
+	sessLab, err := OpenSession(ctx, SessionConfig{
+		VaultRoot: vault, SessionID: "s-auto-lab", DocID: "exp-01", Goal: "modelab",
+		Model: llmLab, Doc: docLab, Gate: gateLab, Router: router,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sessLab.Close()
+	if _, err := sessLab.Send(ctx, "try edit in lab mode", ""); err != nil {
+		t.Fatalf("ModeLab Send returned err: %v", err)
+	}
+	if !labErrSeen {
+		t.Fatal("expected ModeLab shield to block edit even under ApprovalAutoEdit")
+	}
+	afterLab, _ := os.ReadFile(docPath)
+	if strings.Contains(string(afterLab), "replicates: 6") {
+		t.Fatal("ModeLab shield was bypassed!")
+	}
+
+	// 3. ApprovalSessionSmart: prompts once, then ApproveForSession caches grant!
+	docSmart, err := tx.OpenLiveDocument(docPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gateSmart := tx.NewHarnessGate(vault, nil)
+	editArgsSmart1 := fmt.Sprintf(`{"uri":"vault://exp.asterml","expected_hash":%q,"idempotency_key":"idem-smart-1","ops":[{"target_block_id":"calc-1","field":"replicates","value":"5"}]}`, docSmart.DiskHash)
+	stepNum := 0
+	llmSmart := &hookScriptModel{
+		handler: func(_ int, _ []*schema.Message) *schema.Message {
+			stepNum++
+			switch stepNum {
+			case 1:
+				return schema.AssistantMessage("", []schema.ToolCall{
+					{ID: "tc-s1", Type: "function", Function: schema.FunctionCall{Name: "edit", Arguments: editArgsSmart1}},
+				})
+			case 2:
+				return schema.AssistantMessage("first edit approved for session", nil)
+			case 3:
+				args2 := fmt.Sprintf(`{"uri":"vault://exp.asterml","expected_hash":%q,"idempotency_key":"idem-smart-2","ops":[{"target_block_id":"calc-1","field":"replicates","value":"8"}]}`, docSmart.DiskHash)
+				return schema.AssistantMessage("", []schema.ToolCall{
+					{ID: "tc-s2", Type: "function", Function: schema.FunctionCall{Name: "edit", Arguments: args2}},
+				})
+			default:
+				return schema.AssistantMessage("second edit auto-granted", nil)
+			}
+		},
+	}
+	sessSmart, err := OpenSession(ctx, SessionConfig{
+		VaultRoot: vault, SessionID: "s-smart", DocID: "exp-01", Goal: "session-smart",
+		Model: llmSmart, Doc: docSmart, Gate: gateSmart, Router: router,
+		ApprovalMode: ApprovalSessionSmart,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sessSmart.Close()
+	r1, err := sessSmart.Send(ctx, "first smart edit", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r1.PendingApproval == nil {
+		t.Fatal("expected first edit in ApprovalSessionSmart to prompt")
+	}
+	if _, err := sessSmart.ApproveForSession(ctx, r1.PendingApproval.InterruptID); err != nil {
+		t.Fatalf("ApproveForSession: %v", err)
+	}
+	r2, err := sessSmart.Send(ctx, "second smart edit", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r2.PendingApproval != nil {
+		t.Fatalf("expected second edit in same category to auto-apply via session grant, got %+v", r2.PendingApproval)
+	}
+	afterSmart, _ := os.ReadFile(docPath)
+	if !strings.Contains(string(afterSmart), "replicates: 8") {
+		t.Fatalf("expected second smart edit committed:\n%s", string(afterSmart))
+	}
+
+	// 4. AlwaysAskEdit=true overrides even ApprovalAutoEdit.
+	if ResolveApprovalMode(ApprovalAutoEdit, true, true) != ApprovalAskEveryTime {
+		t.Fatal("AlwaysAskEdit=true must always resolve to ApprovalAskEveryTime")
+	}
+}
+
+func TestV2_HandoffLocal_ListSessions_LoadHistory_Branch_Rewind_CompactNow(t *testing.T) {
+	vault, _, doc, gate, router := setupRuntimeEnv(t)
+	ctx := context.Background()
+
+	llm := &hookScriptModel{
+		handler: func(_ int, _ []*schema.Message) *schema.Message {
+			return schema.AssistantMessage("已确认 100 uL 反应体系，3 个生物学重复。", nil)
+		},
+	}
+
+	sess, err := OpenSession(ctx, SessionConfig{
+		VaultRoot: vault, SessionID: "s-life-1", DocID: "exp-life", Goal: "WB 定量实验设计",
+		Model: llm, Doc: doc, Gate: gate, Router: router,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sess.Close()
+
+	_ = sess.Workspace.Upsert(WorkspaceEntry{ID: "uc-1", Kind: StateUserConstraint, Summary: "总体积不超过 100 uL"})
+	if _, err := sess.Send(ctx, "帮我规划 3 组生物学重复", ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sess.Send(ctx, "继续核对抗体稀释比例", ""); err != nil {
+		t.Fatal(err)
+	}
+
+	// Test Branch + Rewind non-destructive history.
+	hist1, err := LoadHistoryMessages(vault, "s-life-1")
+	if err != nil || len(hist1) < 2 {
+		t.Fatalf("LoadHistoryMessages failed: len=%d err=%v", len(hist1), err)
+	}
+	bID, err := sess.Branch(hist1[0].ID, "alt-dilution")
+	if err != nil || bID == "" {
+		t.Fatalf("Branch failed: id=%q err=%v", bID, err)
+	}
+	if err := sess.Rewind(hist1[0].ID); err != nil {
+		t.Fatalf("Rewind failed: %v", err)
+	}
+
+	// Test CompactNow emits EventContextCompacted with metadata.
+	evCh, unsub := sess.Harness.Bus.Subscribe(16)
+	defer unsub()
+	compRes, err := sess.CompactNow(ctx)
+	if err != nil {
+		t.Fatalf("CompactNow failed: %v", err)
+	}
+	if compRes == nil || len(compRes.Anchored) == 0 {
+		t.Fatalf("expected anchored invariants from CompactNow, got %+v", compRes)
+	}
+	sawCompactEv := false
+	for len(evCh) > 0 {
+		ev := <-evCh
+		if ev.Kind == control.EventContextCompacted {
+			sawCompactEv = true
+			if len(ev.PreservedInvariants) == 0 {
+				t.Fatalf("expected PreservedInvariants on EventContextCompacted, got %+v", ev)
+			}
+		}
+	}
+	if !sawCompactEv {
+		t.Fatal("CompactNow did not emit EventContextCompacted")
+	}
+
+	// Test Handoff --local (zero LLM calls).
+	noLLM := &hookScriptModel{
+		handler: func(_ int, _ []*schema.Message) *schema.Message {
+			t.Fatal("local handoff MUST NOT call LLM")
+			return nil
+		},
+	}
+	sess.Config.Model = noLLM
+	newID, summary, err := sess.Handoff(ctx, true)
+	if err != nil {
+		t.Fatalf("Handoff(local=true) failed: %v", err)
+	}
+	if !strings.HasPrefix(newID, "handoff-") {
+		t.Fatalf("unexpected handoff session ID: %q", newID)
+	}
+	if !strings.Contains(summary, "WB 定量实验设计") || !strings.Contains(summary, "100 uL") {
+		t.Fatalf("local handoff summary missing goal/constraint:\n%s", summary)
+	}
+
+	newHist, err := LoadHistoryMessages(vault, newID)
+	if err != nil || len(newHist) != 1 || newHist[0].Kind != "compaction" {
+		t.Fatalf("expected single compaction handoff entry in new session, got %+v err=%v", newHist, err)
+	}
+
+	// Test ListSessions returns both sessions with metadata.
+	list, err := ListSessions(vault)
+	if err != nil {
+		t.Fatalf("ListSessions failed: %v", err)
+	}
+	if len(list) < 2 {
+		t.Fatalf("expected at least 2 sessions in ListSessions, got %+v", list)
+	}
+	foundOrig := false
+	for _, s := range list {
+		if s.ID == "s-life-1" {
+			foundOrig = true
+			if s.BranchCount < 1 {
+				t.Fatalf("expected BranchCount >= 1 for s-life-1, got %+v", s)
+			}
+			if !strings.Contains(s.Title, "生物学重复") {
+				t.Fatalf("expected Title derived from first user prompt, got %q", s.Title)
+			}
+		}
+	}
+	if !foundOrig {
+		t.Fatalf("s-life-1 missing from ListSessions: %+v", list)
 	}
 }

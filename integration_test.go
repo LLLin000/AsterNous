@@ -107,15 +107,16 @@ func TestFullStack_E2E_RetryCacheReasoningFourPrimitivesWALBranchTrace(t *testin
 
 	ctx := context.Background()
 	sess, err := asternous.OpenSession(ctx, asternous.SessionConfig{
-		VaultRoot: vault,
-		SessionID: "e2e-1",
-		DocID:     "if-assay",
-		Goal:      "免疫荧光 4 复孔规划",
-		Model:     retrying,
-		Doc:       doc,
-		Gate:      asternous.NewHarnessGate(vault, nil),
-		Router:    asternous.NewSourceRouter(asternous.SourceConfig{VaultRoot: vault, SpillDir: filepath.Join(vault, ".asterlab", "cache", "spill")}),
-		MCP:       mcpReg,
+		VaultRoot:     vault,
+		SessionID:     "e2e-1",
+		DocID:         "if-assay",
+		Goal:          "免疫荧光 4 复孔规划",
+		Model:         retrying,
+		Doc:           doc,
+		Gate:          asternous.NewHarnessGate(vault, nil),
+		Router:        asternous.NewSourceRouter(asternous.SourceConfig{VaultRoot: vault, SpillDir: filepath.Join(vault, ".asterlab", "cache", "spill")}),
+		MCP:           mcpReg,
+		AlwaysAskEdit: true,
 	})
 	if err != nil {
 		t.Fatal(err)

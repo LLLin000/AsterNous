@@ -75,12 +75,13 @@ func TestReadTool_BuiltinWorkspaceURIs_And_EditTool_AsterCmd(t *testing.T) {
 	}}
 
 	sess, err := OpenSession(ctx, SessionConfig{
-		VaultRoot: vaultDir,
-		SessionID: "s-astercmd",
-		Model:     llm,
-		Host:      hHost,
-		Doc:       doc,
-		Gate:      gate,
+		VaultRoot:     vaultDir,
+		SessionID:     "s-astercmd",
+		Model:         llm,
+		Host:          hHost,
+		Doc:           doc,
+		Gate:          gate,
+		AlwaysAskEdit: true,
 	})
 	if err != nil {
 		t.Fatal(err)

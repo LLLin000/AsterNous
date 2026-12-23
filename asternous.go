@@ -7,6 +7,7 @@ import (
 
 	einomodel "github.com/cloudwego/eino/components/model"
 
+	"github.com/LLLin000/AsterNous/pkg/auth"
 	"github.com/LLLin000/AsterNous/pkg/host"
 	astercorehost "github.com/LLLin000/AsterNous/pkg/host/astercore"
 	"github.com/LLLin000/AsterNous/pkg/host/standalone"
@@ -21,9 +22,24 @@ import (
 type (
 	Session        = runtime.Session
 	SessionConfig  = runtime.SessionConfig
+	SessionSummary = runtime.SessionSummary
+	ApprovalMode   = runtime.ApprovalMode
 	TurnResult     = runtime.TurnResult
 	ApprovalReq    = runtime.ApprovalRequest
 	Attachment     = runtime.Attachment
+	AuthStore      = auth.Store
+	AuthCredential = auth.Credential
+	AuthOrigin     = auth.Origin
+	AuthStatus     = auth.Status
+	AuthKind       = auth.AuthKind
+	ProviderSpec   = auth.ProviderSpec
+	ProviderGroup  = auth.ProviderGroup
+	OAuthToken     = auth.OAuthToken
+	PKCEFlow       = auth.PKCEFlow
+	PKCECallbacks  = auth.PKCECallbacks
+	DeviceCodeInfo = auth.DeviceCodeInfo
+	DeviceCodeCB   = auth.DeviceCodeCallbacks
+	ConfiguredProv = auth.ConfiguredProvider
 	Host           = host.Host
 	DocumentHost   = host.DocumentHost
 	ComputeHost    = host.ComputeHost
@@ -55,9 +71,14 @@ type (
 )
 
 const (
-	DialectOpenAI    = model.DialectOpenAI
-	DialectAnthropic = model.DialectAnthropic
-	DialectGemini    = model.DialectGemini
+	DialectOpenAI          = model.DialectOpenAI
+	DialectOpenAIResponses = model.DialectOpenAIResponses
+	DialectAnthropic       = model.DialectAnthropic
+	DialectGemini          = model.DialectGemini
+
+	ApprovalAutoEdit     = runtime.ApprovalAutoEdit
+	ApprovalSessionSmart = runtime.ApprovalSessionSmart
+	ApprovalAskEveryTime = runtime.ApprovalAskEveryTime
 
 	StateConfirmedFact     = runtime.StateConfirmedFact
 	StateUserConstraint    = runtime.StateUserConstraint
@@ -77,6 +98,38 @@ const (
 
 func OpenSession(ctx context.Context, cfg SessionConfig) (*Session, error) {
 	return runtime.OpenSession(ctx, cfg)
+}
+
+func ListSessions(vaultRoot string) ([]SessionSummary, error) {
+	return runtime.ListSessions(vaultRoot)
+}
+
+func LoadHistoryMessages(vaultRoot, sessionID string) ([]tx.SessionEntry, error) {
+	return runtime.LoadHistoryMessages(vaultRoot, sessionID)
+}
+
+func OpenAuthStore(path string) (*AuthStore, error) {
+	return auth.OpenStore(path)
+}
+
+func OpenDefaultAuthStore() (*AuthStore, error) {
+	return auth.OpenDefaultStore()
+}
+
+func AuthCatalog() []ProviderSpec {
+	return auth.Catalog()
+}
+
+func AuthLoginGroups() []ProviderGroup {
+	return auth.LoginGroups()
+}
+
+func ContextWindowFor(dialect ModelDialect, modelID string) int {
+	return model.ContextWindowFor(dialect, modelID)
+}
+
+func SupportsThinking(modelID string) bool {
+	return model.SupportsThinking(modelID)
 }
 
 func NewAsterCoreHost(doc *LiveDocument, gate *HarnessGate) *Host {

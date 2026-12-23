@@ -20,27 +20,34 @@ type sectionMeta struct {
 	Icon  *ui.SVG
 }
 
-// settingsSections keeps the researcher-facing settings ultra-minimal:
-// Model & Credentials, Safety & Approval, and Usage Summary.
-// Internal harness knobs (step caps, compaction thresholds, transcript modes,
-// secret masking, Lab Mode shield, search engine fallback) are managed automatically.
+// settingsSections keeps Settings ultra-thin with ZERO duplication against
+// /login, /model, /skills, and /mcp overlays.
 func settingsSections() []sectionMeta {
 	return []sectionMeta{
-		{ID: SectionModels, Title: "模型与密钥", Icon: lucide.Cpu()},
+		{ID: SectionModels, Title: "模型账号", Icon: lucide.Cpu()},
 		{ID: SectionSafety, Title: "安全与确认", Icon: lucide.Shield()},
 		{ID: SectionTrace, Title: "用量与统计", Icon: lucide.Activity()},
 	}
 }
 
-// RenderSettings renders the ultra-minimalist AsterNous settings UI.
-// When compact is true (mobile 402x874 / floating drawer), it uses Obsidian-style
-// 2-level navigation (grouped list -> detail with 返回 | 标题 | 保存).
+// RenderSettings renders the ultra-thin AsterNous settings surface.
+// Duplicated provider/key/model/test-connection forms are removed in favor of
+// one crisp row linking straight to /login (plus /model, /skills, /mcp overlays).
 func RenderSettings(store *ChatStore, compact bool, onSave func(SettingsState)) ui.Element {
 	tok := components.Tokens()
-	if compact {
-		return renderMobileSettings(tok, store, onSave)
-	}
-	return renderDesktopSettings(tok, store, onSave)
+	return ui.Box().Style(
+		s.Position(s.Relative),
+		s.Width(s.Fill),
+		s.Height(s.Fill),
+		s.Background(tok.Canvas),
+	).Children(func() {
+		if compact {
+			renderMobileSettings(tok, store, onSave)
+		} else {
+			renderDesktopSettings(tok, store, onSave)
+		}
+		renderOverlayDispatcherFor("settings", tok, store, ChatCallbacks{})
+	})
 }
 
 func renderDesktopSettings(tok tokens.Tokens, store *ChatStore, onSave func(SettingsState)) ui.Element {
@@ -50,7 +57,7 @@ func renderDesktopSettings(tok tokens.Tokens, store *ChatStore, onSave func(Sett
 		s.Background(tok.Canvas),
 	).Children(func() {
 		ui.Column().Style(
-			s.Width(232),
+			s.Width(float32(tok.Spacing48*4+tok.Spacing32)),
 			s.Height(s.Fill),
 			s.Background(tok.SidebarBackground),
 			s.Padding(float32(tok.Spacing12)),
@@ -73,7 +80,7 @@ func renderDesktopSettings(tok tokens.Tokens, store *ChatStore, onSave func(Sett
 						s.Radius(float32(tok.ControlRadius)),
 						s.Dynamic(func() s.Attr {
 							if isActive() {
-								return s.Background(tok.InfoBg)
+								return s.Background(tok.ElementSelected)
 							}
 							return s.Background(s.Transparent)
 						}),
@@ -82,7 +89,7 @@ func renderDesktopSettings(tok tokens.Tokens, store *ChatStore, onSave func(Sett
 					).
 					Children(func() {
 						ui.Show(isActive, func() {
-							components.IconBoxSized(sc.Icon, tok.IconSm, tok.InfoText)
+							components.IconBoxSized(sc.Icon, tok.IconSm, tok.Text)
 						}, func() {
 							components.IconBoxSized(sc.Icon, tok.IconSm, tok.TextMuted)
 						})
@@ -91,7 +98,7 @@ func renderDesktopSettings(tok tokens.Tokens, store *ChatStore, onSave func(Sett
 							s.FontWeight(s.Medium),
 							s.Dynamic(func() s.Attr {
 								if isActive() {
-									return s.TextColor(tok.InfoText)
+									return s.TextColor(tok.Text)
 								}
 								return s.TextColor(tok.TextMuted)
 							}),
@@ -117,7 +124,7 @@ func renderDesktopSettings(tok tokens.Tokens, store *ChatStore, onSave func(Sett
 			).Children(func() {
 				ui.Column().Style(
 					s.Width(s.Fill),
-					s.MaxWidth(680),
+					s.MaxWidth(float32(tok.Spacing48*14)),
 					s.Gap(float32(tok.Spacing16)),
 				).Children(func() {
 					ui.DynamicOn(store.SettingsPage.Get, func(sec SettingsSection) {
@@ -215,103 +222,73 @@ func renderSectionBody(tok tokens.Tokens, store *ChatStore, sec SettingsSection,
 
 	switch sec {
 	case SectionModels, SectionAgentLoop, SectionKnowledge:
-		settingsGroupCard(tok, "模型与密钥", func() {
-			labeledField(tok, "服务商", func() {
-				ui.Row().Style(
-					s.Wrap(true),
-					s.Align(s.Center),
-					s.Gap(float32(tok.Spacing4)),
-					s.Padding(float32(tok.Spacing4)),
+		settingsGroupCard(tok, "模型账号", func() {
+			ui.Row().Style(
+				s.Width(s.Fill),
+				s.Align(s.Center),
+				s.Justify(s.SpaceBetween),
+				s.Gap(float32(tok.Spacing12)),
+				s.Wrap(true),
+			).Children(func() {
+				ui.Text(func() string {
+					_ = store.AuthVersion.Get()
+					return fmt.Sprintf("模型账号 · 已连接 %d 个", store.ConfiguredProviderCount())
+				}).Style(
+					s.FontSize(float32(tok.TextBody)),
+					s.FontFeatures("tnum"),
+					s.TextColor(tok.Text),
+				)
+				components.ButtonWith("管理登录 /login", components.ButtonOptions{
+					Variant: components.ButtonSecondary,
+				}).Style(
+					motion.TactilePress(),
 					s.Radius(float32(tok.ControlRadius)),
-					s.Background(tok.RecessedWell),
-					s.BorderWidth(0),
-				).Children(func() {
-					for _, pr := range ProviderPresets() {
-						preset := pr
-						isActive := func() bool {
-							if preset.BaseURL == "" {
-								for _, cand := range ProviderPresets() {
-									if cand.BaseURL != "" && asternous.ModelDialect(d.Dialect.Get()) == cand.Dialect && d.BaseURL.Get() == cand.BaseURL {
-										return false
-									}
-								}
-								return true
-							}
-							return asternous.ModelDialect(d.Dialect.Get()) == preset.Dialect && d.BaseURL.Get() == preset.BaseURL
-						}
-						ui.ButtonBase().
-							Key("asternous-provider:"+preset.Name).
-							Label(preset.Name).
-							Style(
-								motion.TactilePress(),
-								s.Position(s.Relative),
-								s.Padding(float32(tok.Spacing4), float32(tok.Spacing8)),
-								s.Radius(tok.InnerControlRadius(tok.Spacing4)),
-								s.BorderWidth(0),
-								s.Align(s.Center),
-								s.Justify(s.Center),
-								s.Cursor(s.CursorPointer),
-								s.Dynamic(func() s.Attr {
-									if !isActive() {
-										return s.Hover(s.Background(tok.GhostHover))
-									}
-									return s.Of()
-								}),
-							).
-							Children(func() {
-								ui.Box().IgnoreInput(true).Style(
-									s.Position(s.Absolute),
-									s.Top(0), s.Right(0), s.Bottom(0), s.Left(0),
-								).Children(func() {
-									ui.Show(isActive, func() {
-										ui.Box().IgnoreInput(true).Style(
-											s.Position(s.Absolute),
-											s.Top(0), s.Right(0), s.Bottom(0), s.Left(0),
-											s.Radius(tok.InnerControlRadius(tok.Spacing4)),
-											s.Background(tok.Surface),
-											s.Shadow(s.BoxShadow{Y: 1, Blur: 3, Color: tok.ShadowAmbient}),
-											motion.SharedPillTransition("asternous-provider-pill"),
-										)
-									})
-								})
-								ui.Text(preset.Name).Style(
-									s.FontSize(float32(tok.TextMeta)),
-									s.SingleLine(true),
-									s.Dynamic(func() s.Attr {
-										if isActive() {
-											return s.Of(s.FontWeight(s.Semibold), s.TextColor(tok.InfoText))
-										}
-										return s.Of(s.FontWeight(s.Medium), s.TextColor(tok.TextMuted))
-									}),
-								)
-							}).
-							OnClick(func() {
-								d.Dialect.Set(string(preset.Dialect))
-								if preset.BaseURL != "" {
-									d.BaseURL.Set(preset.BaseURL)
-								}
-								if preset.ModelID != "" {
-									d.ModelID.Set(preset.ModelID)
-								}
-							})
-					}
+				).OnClick(func() {
+					store.OpenOverlayFrom("settings", OverlayLogin)
 				})
 			})
 			components.HairlineDivider()
-			labeledField(tok, "模型", func() {
-				components.TextBox(d.ModelID, components.TextBoxOptions{Placeholder: "gpt-4o / deepseek-chat / claude-sonnet-4-5"}).Style(s.Grow(1))
+			ui.Row().Style(
+				s.Width(s.Fill),
+				s.Align(s.Center),
+				s.Justify(s.SpaceBetween),
+				s.Gap(float32(tok.Spacing12)),
+			).Children(func() {
+				ui.Text(func() string {
+					return "当前模型 · " + store.SelectedModel.Get()
+				}).Style(
+					s.FontSize(float32(tok.TextData)),
+					s.TextColor(tok.TextMuted),
+				)
+				components.ButtonWith("选择模型 /model", components.ButtonOptions{
+					Variant: components.ButtonGhost,
+				}).Style(s.Radius(float32(tok.ControlRadius))).OnClick(func() {
+					store.OpenOverlayFrom("settings", OverlayModel)
+				})
 			})
 			components.HairlineDivider()
-			renderWriteOnlySecretFieldZH(tok, "API 密钥", d.APIKeySet, d.APIKeyDraft, store.SetAPIKey, store.ClearAPIKey)
-			ui.Show(func() bool { return isLocalModelEndpoint(d.BaseURL.Get()) }, func() {
-				statusDotText(tok, tok.Success, "本地免密可用")
+			ui.Row().Style(
+				s.Width(s.Fill),
+				s.Align(s.Center),
+				s.Justify(s.SpaceBetween),
+				s.Gap(float32(tok.Spacing8)),
+			).Children(func() {
+				ui.Text("扩展与 SOP").Style(
+					s.FontSize(float32(tok.TextData)),
+					s.TextColor(tok.TextMuted),
+				)
+				ui.Row().Style(s.Align(s.Center), s.Gap(float32(tok.Spacing4))).Children(func() {
+					components.ButtonWith("/skills", components.ButtonOptions{Variant: components.ButtonGhost}).
+						Style(s.Radius(float32(tok.ControlRadius))).
+						OnClick(func() { store.OpenOverlayFrom("settings", OverlaySkills) })
+					components.ButtonWith("/mcp", components.ButtonOptions{Variant: components.ButtonGhost}).
+						Style(s.Radius(float32(tok.ControlRadius))).
+						OnClick(func() { store.OpenOverlayFrom("settings", OverlayMCP) })
+				})
 			})
-			components.HairlineDivider()
-			renderWriteOnlySecretFieldZH(tok, "Exa 搜索密钥（可选）", d.ExaKeySet, d.ExaKeyDraft, store.SetExaKey, store.ClearExaKey)
 		})
 
-		// Collapsed Advanced Settings disclosure hides low-level protocol/endpoint knobs
-		// from the default researcher flow while keeping full power-user control.
+		// Collapsed "高级" disclosure (Exa search key only).
 		advOpen := store.AdvancedSettingsOpen
 		if advOpen == nil {
 			advOpen = ui.NewSignal(false)
@@ -325,7 +302,7 @@ func renderSectionBody(tok tokens.Tokens, store *ChatStore, sec SettingsSection,
 			s.Gap(float32(tok.Spacing8)),
 		).Children(func() {
 			ui.ButtonBase().
-				Label("高级设置").
+				Label("高级").
 				Style(
 					s.Width(s.Fill),
 					s.Direction(s.Horizontal),
@@ -337,7 +314,7 @@ func renderSectionBody(tok tokens.Tokens, store *ChatStore, sec SettingsSection,
 					s.Cursor(s.CursorPointer),
 				).
 				Children(func() {
-					ui.Text("高级设置").Style(
+					ui.Text("高级").Style(
 						s.FontSize(float32(tok.TextData)),
 						s.FontWeight(s.Medium),
 						s.TextColor(tok.TextMuted),
@@ -354,78 +331,85 @@ func renderSectionBody(tok tokens.Tokens, store *ChatStore, sec SettingsSection,
 
 			ui.Show(advOpen, func() {
 				components.HairlineDivider()
-				labeledField(tok, "接口协议", func() {
-					components.Select(d.Dialect, []components.SelectOption[string]{
-						{Value: string(asternous.DialectOpenAI), Label: "OpenAI 兼容"},
-						{Value: string(asternous.DialectAnthropic), Label: "Anthropic"},
-						{Value: string(asternous.DialectGemini), Label: "Gemini"},
-					}, "接口协议")
-				})
-				components.HairlineDivider()
-				labeledField(tok, "接口地址", func() {
-					components.TextBox(d.BaseURL, components.TextBoxOptions{Placeholder: "https://api.openai.com/v1"}).Style(s.Grow(1))
-				})
-				components.HairlineDivider()
-				labeledField(tok, "备用模型", func() {
-					components.TextBox(d.FailoverModel, components.TextBoxOptions{Placeholder: "可选备用模型"}).Style(s.Grow(1))
-				})
-				components.HairlineDivider()
-				components.Switch(d.EnableLazyMCP, "启用按需远程 MCP 扩展")
-			})
-		})
-
-		ui.Row().Style(
-			s.Width(s.Fill),
-			s.Align(s.Center),
-			s.Justify(s.SpaceBetween),
-			s.Gap(float32(tok.Spacing8)),
-		).Children(func() {
-			ui.Row().Style(s.Align(s.Center), s.Gap(float32(tok.Spacing8))).Children(func() {
-				components.ButtonWith("测试连接", components.ButtonOptions{
-					Variant: components.ButtonOutline,
-				}).Style(motion.TactilePress()).OnClick(func() {
-					next := store.Settings.Peek()
-					next.Dialect = asternous.ModelDialect(d.Dialect.Peek())
-					next.BaseURL = d.BaseURL.Peek()
-					next.ModelID = d.ModelID.Peek()
-					if store.OnTestConnection != nil {
-						store.ConnStatus.Set("testing")
-						store.OnTestConnection(next)
-					} else {
-						store.ConnStatus.Set("error")
-						store.ConnError.Set("助手服务尚未就绪")
+				renderWriteOnlySecretFieldZH(tok, "Exa 搜索密钥（可选）", d.ExaKeySet, d.ExaKeyDraft, func(raw string) {
+					store.SetExaKey(raw)
+					if as := store.AuthStore(); as != nil {
+						_ = as.SaveAPIKey("exa", raw, "Exa Search")
 					}
-				})
-				ui.DynamicOn(store.ConnStatus.Get, func(status string) {
-					switch status {
-					case "connected":
-						statusDotText(tok, tok.Success, func() string {
-							return fmt.Sprintf("已连接 · %d ms", store.ConnLatencyMs.Get())
-						})
-					case "testing":
-						statusDotText(tok, tok.TextMuted, "正在测试…")
-					case "error":
-						statusDotText(tok, tok.Warning, func() string {
-							msg := store.ConnError.Get()
-							if msg == "" {
-								return "连接失败"
-							}
-							return msg
-						})
+				}, func() {
+					store.ClearExaKey()
+					if as := store.AuthStore(); as != nil {
+						_ = as.Delete("exa")
 					}
 				})
 			})
-
-			if !compact {
-				components.ButtonWith("保存设置", components.ButtonOptions{
-					Variant: components.ButtonPrimary,
-				}).Style(motion.TactilePress()).OnClick(commit)
-			}
 		})
 
 	case SectionSafety:
 		settingsGroupCard(tok, "安全与确认", func() {
-			components.Switch(d.AlwaysAskEdit, "写入或修改实验方案前逐项人工确认")
+			ui.Text("默认写入权限").Style(
+				s.FontSize(float32(tok.TextData)),
+				s.FontWeight(s.Medium),
+				s.TextColor(tok.TextMuted),
+			)
+			tiers := []struct {
+				mode  asternous.ApprovalMode
+				title string
+				desc  string
+			}{
+				{asternous.ApprovalAutoEdit, "工作目录完全权限 (auto-edit)", "工作目录内直接执行，仅保留 ModeLab 只读保护"},
+				{asternous.ApprovalSessionSmart, "本会话记忆 (session-smart)", "首次写入确认一次，本会话内同类操作自动放行"},
+				{asternous.ApprovalAskEveryTime, "逐项确认 (ask-every-time)", "每次文档修改均弹出 500ms 延迟保护的确认卡"},
+			}
+			for i, tr := range tiers {
+				if i > 0 {
+					components.HairlineDivider()
+				}
+				tier := tr
+				isSelected := func() bool { return d.ApprovalMode.Get() == string(tier.mode) }
+				ui.ButtonBase().
+					Label(tier.title).
+					Style(
+						s.Width(s.Fill),
+						s.Direction(s.Horizontal),
+						s.Align(s.Center),
+						s.Justify(s.SpaceBetween),
+						s.Gap(float32(tok.Spacing12)),
+						s.Padding(float32(tok.Spacing8), float32(tok.Spacing8)),
+						s.Radius(float32(tok.ControlRadius)),
+						s.Dynamic(func() s.Attr {
+							if isSelected() {
+								return s.Background(tok.ElementSelected)
+							}
+							return s.Background(s.Transparent)
+						}),
+						s.BorderWidth(0),
+						s.Hover(s.Background(tok.ElementHover)),
+						s.Cursor(s.CursorPointer),
+					).
+					Children(func() {
+						ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(2)).Children(func() {
+							ui.Text(tier.title).Style(
+								s.FontSize(float32(tok.TextData)),
+								s.FontWeight(s.Medium),
+								s.TextColor(tok.Text),
+							)
+							ui.Text(tier.desc).Style(
+								s.FontSize(float32(tok.TextMeta)),
+								s.TextColor(tok.TextMuted),
+							)
+						})
+						ui.Show(isSelected, func() {
+							components.IconBoxSized(lucide.Check(), tok.IconSm, tok.Text)
+						})
+					}).
+					OnClick(func() {
+						d.ApprovalMode.Set(string(tier.mode))
+						d.AlwaysAskEdit.Set(tier.mode == asternous.ApprovalAskEveryTime)
+					})
+			}
+			components.HairlineDivider()
+			statusDotText(tok, tok.Success, "敏感密钥掩码与脱敏保护已始终启用")
 		})
 
 		if !compact {
@@ -446,6 +430,10 @@ func renderSectionBody(tok tokens.Tokens, store *ChatStore, sec SettingsSection,
 			ui.Text(func() string {
 				return fmt.Sprintf("Prompt 缓存命中率：%.1f%%", store.Trace.Get().CacheHitRate*100)
 			}).Style(s.FontSize(float32(tok.TextBody)), s.FontFeatures("tnum"), s.TextColor(tok.Text))
+			components.HairlineDivider()
+			ui.Text(func() string {
+				return fmt.Sprintf("当前模型上下文窗口：%s", formatTokenCount(store.ContextWindow()))
+			}).Style(s.FontSize(float32(tok.TextBody)), s.FontFeatures("tnum"), s.TextColor(tok.Text))
 		})
 	}
 }
@@ -457,7 +445,10 @@ func rightAlignedAction(tok tokens.Tokens, label string, onClick func()) {
 	).Children(func() {
 		components.ButtonWith(label, components.ButtonOptions{
 			Variant: components.ButtonPrimary,
-		}).Style(motion.TactilePress()).OnClick(onClick)
+		}).Style(
+			motion.TactilePress(),
+			s.Radius(float32(tok.ControlRadius)),
+		).OnClick(onClick)
 	})
 }
 
@@ -516,12 +507,12 @@ func renderWriteOnlySecretFieldZH(
 			s.Gap(float32(tok.Spacing8)),
 		).Children(func() {
 			components.TextBox(draft, components.TextBoxOptions{
-				Placeholder: "输入密钥（仅保存在本地内存）",
+				Placeholder: "输入密钥（仅加密保存在本地）",
 				Password:    true,
 			}).Style(s.Grow(1), s.MinWidth(0))
 			components.ButtonWith("保存", components.ButtonOptions{
 				Variant: components.ButtonSecondary,
-			}).OnClick(func() {
+			}).Style(s.Radius(float32(tok.ControlRadius))).OnClick(func() {
 				if draft == nil {
 					return
 				}
@@ -540,7 +531,7 @@ func renderWriteOnlySecretFieldZH(
 			ui.Show(func() bool { return onClear != nil && configured != nil && configured.Get() }, func() {
 				components.ButtonWith("清除", components.ButtonOptions{
 					Variant: components.ButtonGhost,
-				}).OnClick(func() {
+				}).Style(s.Radius(float32(tok.ControlRadius))).OnClick(func() {
 					onClear()
 					draft.Set("")
 					configured.Set(false)
@@ -557,8 +548,8 @@ func statusDotText[V ui.StringValue](tok tokens.Tokens, dotColor s.Color, text V
 		s.NoShrink(true),
 	).Children(func() {
 		ui.Box().Style(
-			s.Width(6),
-			s.Height(6),
+			s.Width(float32(tok.Spacing8)),
+			s.Height(float32(tok.Spacing8)),
 			s.Radius(float32(tok.PillRadius)),
 			s.Background(dotColor),
 			s.NoShrink(true),
@@ -583,7 +574,7 @@ func labeledField(tok tokens.Tokens, label string, ctrl func()) {
 		ui.Text(label).Style(
 			s.FontSize(float32(tok.TextBody)),
 			s.TextColor(tok.Text),
-			s.MinWidth(160),
+			s.MinWidth(float32(tok.Spacing48*3)),
 		)
 		ctrl()
 	})

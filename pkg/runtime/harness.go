@@ -3,6 +3,7 @@ package runtime
 import (
 	"context"
 	"path/filepath"
+	"sync"
 	"time"
 
 	"github.com/cloudwego/eino/components/model"
@@ -36,6 +37,7 @@ type HarnessConfig struct {
 	ACIMode                  ACIMode
 	Advisor                  SemanticAdvisor
 	ActiveSelection          string
+	ApprovalMode             ApprovalMode
 	AlwaysAskEdit            bool
 	AutoApproveEdit          bool
 	ModelProfile             *modelpkg.ModelProfile
@@ -58,6 +60,7 @@ type ScientificHarness struct {
 	MCP         *mcp.Registry
 	Bus         *control.EventBus
 	Steering    *control.SteeringQueue
+	FollowUp    *control.FollowUpQueue
 	Doom        *control.DoomLoopGuard
 	Budget      *control.BudgetGuard
 	Tree        *tx.SessionTree
@@ -67,9 +70,47 @@ type ScientificHarness struct {
 	Drafts      *aci.DraftStore
 	ACIHooks    *aci.TelemetryHooks
 
+	ApprovalMode  ApprovalMode
+	grantsMu      sync.Mutex
+	SessionGrants map[string]bool
+
 	effectiveHost *host.Host
 	maxIterations int
 	telemetry     *toolTelemetry
+}
+
+// GrantSession caches a session-scoped write approval grant for ApprovalSessionSmart.
+func (h *ScientificHarness) GrantSession(key string) {
+	if h == nil || key == "" {
+		return
+	}
+	h.grantsMu.Lock()
+	if h.SessionGrants == nil {
+		h.SessionGrants = make(map[string]bool)
+	}
+	h.SessionGrants[key] = true
+	h.grantsMu.Unlock()
+}
+
+// HasSessionGrant checks whether key has been granted for this session.
+func (h *ScientificHarness) HasSessionGrant(key string) bool {
+	if h == nil || key == "" {
+		return false
+	}
+	h.grantsMu.Lock()
+	ok := h.SessionGrants[key]
+	h.grantsMu.Unlock()
+	return ok
+}
+
+// ClearSessionGrants removes all cached session-scoped approval grants.
+func (h *ScientificHarness) ClearSessionGrants() {
+	if h == nil {
+		return
+	}
+	h.grantsMu.Lock()
+	h.SessionGrants = make(map[string]bool)
+	h.grantsMu.Unlock()
 }
 
 // SetActiveTurn updates the active SessionID and TurnID for event attribution.
@@ -110,8 +151,11 @@ func (h *ScientificHarness) loopConfig(turnID string) LoopConfig {
 		Tools:            h.Tools,
 		EnableStreaming:  h.Config.EnableStreaming,
 		MaxIterations:    h.maxIterations,
+		VaultRoot:        h.Config.VaultRoot,
+		ApprovalMode:     h.ApprovalMode,
 		AlwaysAskEdit:    h.Config.AlwaysAskEdit,
 		AutoApproveEdit:  h.Config.AutoApproveEdit,
+		HasSessionGrant:  h.HasSessionGrant,
 		Bus:              h.Bus,
 		Steering:         h.Steering,
 		Doom:             h.Doom,
@@ -155,6 +199,11 @@ func NewScientificHarness(ctx context.Context, cfg HarnessConfig) (*ScientificHa
 			instr = BuildStaticPrefixWithACI(skillIdx)
 		}
 	}
+
+	approvalMode := ResolveApprovalMode(cfg.ApprovalMode, cfg.AlwaysAskEdit, cfg.AutoApproveEdit)
+	cfg.ApprovalMode = approvalMode
+	cfg.AutoApproveEdit = approvalMode == ApprovalAutoEdit
+	cfg.AlwaysAskEdit = approvalMode == ApprovalAskEveryTime
 
 	bus := control.NewEventBus()
 	doom := control.NewDoomLoopGuard(3)
@@ -236,6 +285,7 @@ func NewScientificHarness(ctx context.Context, cfg HarnessConfig) (*ScientificHa
 		MCP:           mcpReg,
 		Bus:           bus,
 		Steering:      control.NewSteeringQueue(),
+		FollowUp:      control.NewFollowUpQueue(),
 		Doom:          doom,
 		Budget:        budget,
 		Tree:          tree,
@@ -244,6 +294,8 @@ func NewScientificHarness(ctx context.Context, cfg HarnessConfig) (*ScientificHa
 		ACI:           aciSvc,
 		Drafts:        draftStore,
 		ACIHooks:      aciHooks,
+		ApprovalMode:  approvalMode,
+		SessionGrants: make(map[string]bool),
 		effectiveHost: effectiveHost,
 		maxIterations: maxIterations,
 		telemetry:     tt,

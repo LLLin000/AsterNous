@@ -81,19 +81,19 @@ func TestV2_UltraMinimalSettingsAndMaskSecretsInvariant(t *testing.T) {
 			t.Fatalf("internal harness knob %q should be removed from default settings UI", hidden)
 		}
 	}
-	for _, want := range []string{"Kimi Code", "GLM", "OpenRouter", "Ollama", "高级设置"} {
+	for _, want := range []string{"模型账号", "管理登录 /login", "选择模型 /model", "高级"} {
 		if !tt.HasText(want) {
-			t.Fatalf("expected %q visible in clean settings UI, texts=%v", want, tt.Texts())
+			t.Fatalf("expected %q visible in ultra-thin settings UI, texts=%v", want, tt.Texts())
 		}
 	}
-	if tt.HasText("接口地址") {
-		t.Fatal("接口地址 should be folded inside 高级设置 by default")
+	if tt.HasText("接口地址") || tt.HasText("测试连接") {
+		t.Fatal("duplicated endpoint/test forms should not appear in ultra-thin SettingsView")
 	}
 
-	// Expand 高级设置 disclosure.
+	// Expand 高级 disclosure -> optional Exa key appears.
 	store.AdvancedSettingsOpen.Set(true)
 	tt.Frame()
-	if !tt.HasText("接口地址") || !tt.HasText("接口协议") || !tt.HasText("备用模型") {
-		t.Fatalf("expected advanced fields visible after expanding 高级设置, texts=%v", tt.Texts())
+	if !tt.HasText("Exa 搜索密钥（可选）") {
+		t.Fatalf("expected Exa key visible after expanding 高级, texts=%v", tt.Texts())
 	}
 }

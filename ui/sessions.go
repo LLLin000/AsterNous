@@ -8,88 +8,136 @@ import (
 	"time"
 
 	"github.com/LLLin000/AsterUI/agent"
+
 	asternous "github.com/LLLin000/AsterNous"
+	"github.com/LLLin000/AsterNous/pkg/model"
 )
 
-// SessionMeta summarizes a conversation session for the session switcher strip.
+// SessionMeta summarizes a conversation session for the session picker overlay.
 type SessionMeta struct {
-	ID        string    `json:"id"`
-	Title     string    `json:"title"`
-	DocID     string    `json:"doc_id,omitempty"`
-	TurnCount int       `json:"turn_count"`
-	UpdatedAt time.Time `json:"updated_at"`
+	ID           string    `json:"id"`
+	Title        string    `json:"title"`
+	DocID        string    `json:"doc_id,omitempty"`
+	TurnCount    int       `json:"turn_count"`
+	MessageCount int       `json:"message_count,omitempty"`
+	BranchCount  int       `json:"branch_count,omitempty"`
+	ParentID     string    `json:"parent_id,omitempty"`
+	Label        string    `json:"label,omitempty"`
+	Pinned       bool      `json:"pinned,omitempty"`
+	UpdatedAt    time.Time `json:"updated_at"`
 }
 
-// PendingAttachment holds a staged file or image attachment before Send.
+// PendingAttachment holds a staged file, image, or collapsed long-paste chip before Send.
 type PendingAttachment struct {
-	ID       string
-	Name     string
-	Kind     string // "image" | "pdf" | "file"
-	MIMEType string
-	Data     []byte
+	ID             string
+	Name           string
+	Kind           string // "image" | "pdf" | "file" | "paste"
+	MIMEType       string
+	Data           []byte
+	CollapsedPaste bool
+	LineCount      int
 }
 
-// DefaultModelCatalog returns curated scientific-harness model options.
-func DefaultModelCatalog() []agent.ModelOption {
-	return []agent.ModelOption{
-		{ID: "deepseek-chat", Label: "DeepSeek V3", Provider: "DeepSeek", SupportsThinking: false},
-		{ID: "deepseek-reasoner", Label: "DeepSeek R1", Provider: "DeepSeek", SupportsThinking: true},
-		{ID: "gpt-4o", Label: "GPT-4o", Provider: "OpenAI", SupportsVision: true},
-		{ID: "gpt-4o-mini", Label: "GPT-4o mini", Provider: "OpenAI", SupportsVision: true},
-		{ID: "claude-sonnet-4-5", Label: "Claude 4.5 Sonnet", Provider: "Anthropic", SupportsVision: true, SupportsThinking: true},
-		{ID: "gemini-2.5-pro", Label: "Gemini 2.5 Pro", Provider: "Google", SupportsVision: true, SupportsThinking: true},
-		{ID: "qwen2.5:14b", Label: "Ollama 本地模型", Provider: "Local", SupportsThinking: false},
-	}
-}
-
-// ProviderPreset describes a one-click provider configuration preset.
+// ProviderPreset describes a quick-fill provider entry backed by pkg/model.Registry.
 type ProviderPreset struct {
-	Name    string
-	Dialect asternous.ModelDialect
-	BaseURL string
-	ModelID string
+	ID           string
+	Name         string
+	Dialect      asternous.ModelDialect
+	BaseURL      string
+	ModelID      string
+	EnvKeys      []string
+	SupportsLocal bool
+	Subtitle     string
 }
 
-// ProviderPresets returns quick-fill presets for SectionModels, covering
-// major hosted and local providers.
-func ProviderPresets() []ProviderPreset {
-	return []ProviderPreset{
-		{Name: "DeepSeek", Dialect: asternous.DialectOpenAI, BaseURL: "https://api.deepseek.com/v1", ModelID: "deepseek-chat"},
-		{Name: "OpenAI", Dialect: asternous.DialectOpenAI, BaseURL: "https://api.openai.com/v1", ModelID: "gpt-4o"},
-		{Name: "Anthropic", Dialect: asternous.DialectAnthropic, BaseURL: "https://api.anthropic.com", ModelID: "claude-sonnet-4-5"},
-		{Name: "Gemini", Dialect: asternous.DialectGemini, BaseURL: "https://generativelanguage.googleapis.com/v1beta", ModelID: "gemini-2.5-pro"},
-		{Name: "Kimi Code", Dialect: asternous.DialectOpenAI, BaseURL: "https://api.moonshot.cn/v1", ModelID: "kimi-k2-thinking"},
-		{Name: "GLM", Dialect: asternous.DialectOpenAI, BaseURL: "https://open.bigmodel.cn/api/paas/v4", ModelID: "glm-4.5"},
-		{Name: "OpenRouter", Dialect: asternous.DialectOpenAI, BaseURL: "https://openrouter.ai/api/v1", ModelID: "anthropic/claude-sonnet-4-5"},
-		{Name: "Ollama", Dialect: asternous.DialectOpenAI, BaseURL: "http://localhost:11434/v1", ModelID: "qwen2.5:14b"},
-		{Name: "自定义", Dialect: asternous.DialectOpenAI, BaseURL: "", ModelID: ""},
+// UnifiedModelEntries returns the single-source-of-truth model catalog from
+// pkg/model.NewDefaultRegistry(), optionally appended with probed local models.
+func UnifiedModelEntries(extraLocal ...model.CatalogEntry) []model.CatalogEntry {
+	reg := model.NewDefaultRegistry()
+	base := reg.ListModels()
+	if len(extraLocal) == 0 {
+		return base
 	}
+	seen := make(map[string]bool, len(base))
+	for _, m := range base {
+		seen[strings.ToLower(m.ID)] = true
+	}
+	out := make([]model.CatalogEntry, 0, len(base)+len(extraLocal))
+	out = append(out, base...)
+	for _, m := range extraLocal {
+		if m.ID == "" || seen[strings.ToLower(m.ID)] {
+			continue
+		}
+		seen[strings.ToLower(m.ID)] = true
+		out = append(out, m)
+	}
+	return out
 }
 
-// ApplyModelPreset updates st's Dialect/BaseURL/ModelID when modelID matches a known catalog entry.
+// DefaultModelCatalog returns model options derived directly from pkg/model.DefaultRegistry()
+// (single source of truth — zero duplicate hardcoded model lists).
+func DefaultModelCatalog() []agent.ModelOption {
+	entries := model.NewDefaultRegistry().ListModels()
+	out := make([]agent.ModelOption, 0, len(entries))
+	for _, e := range entries {
+		out = append(out, agent.ModelOption{
+			ID:               e.ID,
+			Label:            e.Label,
+			Provider:         e.Provider,
+			SupportsVision:   e.SupportsVision,
+			SupportsThinking: e.SupportsThinking,
+		})
+	}
+	return out
+}
+
+// ProviderPresets returns presets derived directly from pkg/model.DefaultProviderPresets()
+// (single source of truth aligned with pkg/auth.Catalog).
+func ProviderPresets() []ProviderPreset {
+	raw := model.DefaultProviderPresets()
+	out := make([]ProviderPreset, 0, len(raw))
+	for _, p := range raw {
+		out = append(out, ProviderPreset{
+			ID:            p.ID,
+			Name:          p.Name,
+			Dialect:       p.Dialect,
+			BaseURL:       p.BaseURL,
+			ModelID:       p.DefaultModel,
+			EnvKeys:       append([]string(nil), p.EnvKeys...),
+			SupportsLocal: p.SupportsLocal,
+			Subtitle:      p.Subtitle,
+		})
+	}
+	return out
+}
+
+// ApplyModelPreset updates st's Dialect/BaseURL/ModelID by consulting
+// pkg/model.NewDefaultRegistry() first, preserving local custom endpoints.
 func ApplyModelPreset(st SettingsState, modelID string) SettingsState {
 	st.ModelID = modelID
+	reg := model.NewDefaultRegistry()
+	if entry, ok := reg.GetModel(modelID); ok {
+		st.Dialect = entry.Dialect
+		if entry.BaseURL != "" {
+			st.BaseURL = entry.BaseURL
+		}
+		return st
+	}
 	switch {
-	case strings.HasPrefix(modelID, "deepseek-"):
-		st.Dialect = asternous.DialectOpenAI
-		if st.BaseURL == "" || strings.Contains(st.BaseURL, "openai.com") || strings.Contains(st.BaseURL, "anthropic.com") || strings.Contains(st.BaseURL, "googleapis.com") || isLocalModelEndpoint(st.BaseURL) {
-			st.BaseURL = "https://api.deepseek.com/v1"
-		}
-	case strings.HasPrefix(modelID, "gpt-"):
-		st.Dialect = asternous.DialectOpenAI
-		if st.BaseURL == "" || strings.Contains(st.BaseURL, "deepseek.com") || strings.Contains(st.BaseURL, "anthropic.com") || strings.Contains(st.BaseURL, "googleapis.com") || isLocalModelEndpoint(st.BaseURL) {
-			st.BaseURL = "https://api.openai.com/v1"
-		}
-	case strings.HasPrefix(modelID, "claude-"):
-		st.Dialect = asternous.DialectAnthropic
-		st.BaseURL = "https://api.anthropic.com"
-	case strings.HasPrefix(modelID, "gemini-"):
-		st.Dialect = asternous.DialectGemini
-		st.BaseURL = "https://generativelanguage.googleapis.com/v1beta"
 	case strings.Contains(modelID, ":"):
 		st.Dialect = asternous.DialectOpenAI
 		if st.BaseURL == "" || !isLocalModelEndpoint(st.BaseURL) {
-			st.BaseURL = "http://localhost:11434/v1"
+			st.BaseURL = "http://127.0.0.1:11434/v1"
+		}
+	case strings.HasPrefix(modelID, "claude-"):
+		st.Dialect = asternous.DialectAnthropic
+		if st.BaseURL == "" {
+			st.BaseURL = "https://api.anthropic.com"
+		}
+	case strings.HasPrefix(modelID, "gemini-"):
+		st.Dialect = asternous.DialectGemini
+		if st.BaseURL == "" {
+			st.BaseURL = "https://generativelanguage.googleapis.com/v1beta"
 		}
 	}
 	return st
@@ -136,6 +184,13 @@ func LoadSettingsFile(vaultRoot string) (SettingsState, error) {
 	st := DefaultSettings()
 	if err := json.Unmarshal(b, &st); err != nil {
 		return DefaultSettings(), err
+	}
+	if st.ApprovalMode == "" {
+		if st.AlwaysAskEdit {
+			st.ApprovalMode = asternous.ApprovalAskEveryTime
+		} else {
+			st.ApprovalMode = asternous.ApprovalAutoEdit
+		}
 	}
 	st.APIKeySet = false
 	st.APIKeyMasked = ""

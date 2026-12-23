@@ -129,7 +129,7 @@ func TestRuntime_EndToEnd_FourPrimitives_ApproveAndResumeFromDisk(t *testing.T) 
 
 	h1, err := NewScientificHarness(ctx, HarnessConfig{
 		VaultRoot: vault, SessionID: "s-rt-1", Model: llm1, Doc: doc, Gate: gate, Router: router,
-		ACIMode: ACILegacy,
+		ACIMode: ACILegacy, AlwaysAskEdit: true,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -252,7 +252,7 @@ func TestRuntime_EditRejected_And_Guards(t *testing.T) {
 	}}
 	h, err := NewScientificHarness(ctx, HarnessConfig{
 		VaultRoot: vault, SessionID: "s-reject", Model: llm, Doc: docClean, Gate: gate, Router: router,
-		ACIMode: ACILegacy,
+		ACIMode: ACILegacy, AlwaysAskEdit: true,
 	})
 	if err != nil {
 		t.Fatal(err)

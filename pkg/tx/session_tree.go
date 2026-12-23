@@ -14,18 +14,33 @@ import (
 
 var validSessionKinds = map[string]bool{
 	"user": true, "assistant": true, "tool": true, "compaction": true,
-	"branch": true, "rewind": true, "doc_snapshot": true,
+	"branch": true, "rewind": true, "doc_snapshot": true, "approval_decision": true,
+}
+
+// ToolCallRecord persists a tool call inside an assistant SessionEntry so
+// reconstructing conversation history preserves full multi-step fidelity.
+type ToolCallRecord struct {
+	ID        string `json:"id"`
+	Type      string `json:"type,omitempty"`
+	Name      string `json:"name"`
+	Arguments string `json:"arguments"`
 }
 
 type SessionEntry struct {
-	ID        string `json:"entry_id"`
-	ParentID  string `json:"parent_id,omitempty"`
-	Kind      string `json:"kind"`
-	Role      string `json:"role,omitempty"`
-	Content   string `json:"content,omitempty"`
-	DocHash   string `json:"doc_hash,omitempty"`
-	Label     string `json:"label,omitempty"`
-	Timestamp string `json:"timestamp,omitempty"`
+	ID         string           `json:"entry_id"`
+	ParentID   string           `json:"parent_id,omitempty"`
+	Kind       string           `json:"kind"`
+	Role       string           `json:"role,omitempty"`
+	Content    string           `json:"content,omitempty"`
+	Reasoning  string           `json:"reasoning,omitempty"`
+	ToolCalls  []ToolCallRecord `json:"tool_calls,omitempty"`
+	ToolCallID string           `json:"tool_call_id,omitempty"`
+	ToolName   string           `json:"tool_name,omitempty"`
+	Invariants []string         `json:"invariants,omitempty"`
+	Approved   *bool            `json:"approved,omitempty"`
+	DocHash    string           `json:"doc_hash,omitempty"`
+	Label      string           `json:"label,omitempty"`
+	Timestamp  string           `json:"timestamp,omitempty"`
 }
 
 // SessionTree is an append-only JSONL conversation tree.

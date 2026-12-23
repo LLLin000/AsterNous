@@ -494,6 +494,8 @@ func humanToolLabelZH(toolName string, debugOn bool) string {
 		zh = "阅读当前工作区"
 	case "discover_capabilities":
 		zh = "查找实验工具"
+	case "delegate":
+		zh = "文献与审计子代理"
 	case "lab.check":
 		zh = "实验完整性核查"
 	default:

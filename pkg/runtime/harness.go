@@ -2,13 +2,10 @@ package runtime
 
 import (
 	"context"
-	"fmt"
 	"path/filepath"
+	"time"
 
-	"github.com/cloudwego/eino/adk"
 	"github.com/cloudwego/eino/components/model"
-	"github.com/cloudwego/eino/components/tool"
-	"github.com/cloudwego/eino/compose"
 	"github.com/cloudwego/eino/schema"
 
 	"github.com/LLLin000/AsterNous/pkg/aci"
@@ -48,34 +45,96 @@ type HarnessConfig struct {
 	MaxMessagesBeforeCompact int
 }
 
+// ScientificHarness owns the pure-Go unified agent loop, tool surface,
+// single telemetry/guard pipeline, EventBus, SessionTree, Compactor, and ACI service.
 type ScientificHarness struct {
-	Agent     *adk.ChatModelAgent
-	Runner    *adk.Runner
-	Store     *tx.DiskCheckPointStore
-	Viz       *VizTool
-	Skills    *skills.Registry
-	MCP       *mcp.Registry
-	Bus       *control.EventBus
-	Steering  *control.SteeringQueue
-	Doom      *control.DoomLoopGuard
-	Budget    *control.BudgetGuard
-	Tree      *tx.SessionTree
-	Trace     *tx.TraceLogger
-	Comp      *compaction.Compactor
-	ACI       *aci.Service
-	Drafts    *aci.DraftStore
-	ACIHooks  *aci.TelemetryHooks
-	telemetry *toolTelemetry
+	Config      HarnessConfig
+	Instruction string
+	Tools       []LoopTool
+	Agents      *AgentStore
+	Store       *tx.DiskCheckPointStore
+	Viz         *VizTool
+	Skills      *skills.Registry
+	MCP         *mcp.Registry
+	Bus         *control.EventBus
+	Steering    *control.SteeringQueue
+	Doom        *control.DoomLoopGuard
+	Budget      *control.BudgetGuard
+	Tree        *tx.SessionTree
+	Trace       *tx.TraceLogger
+	Comp        *compaction.Compactor
+	ACI         *aci.Service
+	Drafts      *aci.DraftStore
+	ACIHooks    *aci.TelemetryHooks
+
+	effectiveHost *host.Host
+	maxIterations int
+	telemetry     *toolTelemetry
 }
 
-// SetActiveTurn updates the active SessionID and TurnID for tool event attribution.
+// SetActiveTurn updates the active SessionID and TurnID for event attribution.
 func (h *ScientificHarness) SetActiveTurn(sessionID, turnID string) {
 	if h != nil && h.telemetry != nil {
 		h.telemetry.SetActiveTurn(sessionID, turnID)
 	}
 }
 
+func (h *ScientificHarness) docHash() string {
+	if h == nil {
+		return ""
+	}
+	if h.effectiveHost != nil && h.effectiveHost.Docs != nil {
+		return h.effectiveHost.Docs.DiskHash()
+	}
+	if h.Config.Doc != nil {
+		return h.Config.Doc.DiskHash
+	}
+	return ""
+}
+
+func (h *ScientificHarness) loopConfig(turnID string) LoopConfig {
+	sid := h.Config.SessionID
+	if sid == "" {
+		sid = "default"
+	}
+	var diagFn func() []aci.DiagnosticItem
+	if h.ACI != nil {
+		diagFn = h.ACI.DiagnoseCurrent
+	}
+	return LoopConfig{
+		SessionID:        sid,
+		TurnID:           turnID,
+		Model:            h.Config.Model,
+		ModelProfile:     h.Config.ModelProfile,
+		Instruction:      h.Instruction,
+		Tools:            h.Tools,
+		EnableStreaming:  h.Config.EnableStreaming,
+		MaxIterations:    h.maxIterations,
+		AlwaysAskEdit:    h.Config.AlwaysAskEdit,
+		AutoApproveEdit:  h.Config.AutoApproveEdit,
+		Bus:              h.Bus,
+		Steering:         h.Steering,
+		Doom:             h.Doom,
+		Budget:           h.Budget,
+		Trace:            h.Trace,
+		Tree:             h.Tree,
+		DiagnosePostEdit: diagFn,
+		DocHashFn:        h.docHash,
+	}
+}
+
+// RunTurn executes a single turn on the pure-Go unified agent loop.
+func (h *ScientificHarness) RunTurn(ctx context.Context, turnID string, msgs []*schema.Message, turnStart time.Time) (*LoopOutcome, error) {
+	return runLoop(ctx, h.loopConfig(turnID), msgs, nil, nil, turnStart)
+}
+
+// ResumeTurn resumes a suspended pure-JSON LoopCheckpoint after an approval decision.
+func (h *ScientificHarness) ResumeTurn(ctx context.Context, turnID string, cp *LoopCheckpoint, approved bool, turnStart time.Time) (*LoopOutcome, error) {
+	return runLoop(ctx, h.loopConfig(turnID), nil, cp, &approved, turnStart)
+}
+
 func NewScientificHarness(ctx context.Context, cfg HarnessConfig) (*ScientificHarness, error) {
+	_ = ctx
 	reg := cfg.Skills
 	if reg == nil {
 		var err error
@@ -90,10 +149,10 @@ func NewScientificHarness(ctx context.Context, cfg HarnessConfig) (*ScientificHa
 	}
 	instr := cfg.Instruction
 	if instr == "" {
-		if cfg.ACIMode != ACILegacy {
-			instr = BuildStaticPrefixWithACI(skillIdx)
-		} else {
+		if cfg.ACIMode.IsLegacy() {
 			instr = BuildStaticPrefix(skillIdx)
+		} else {
+			instr = BuildStaticPrefixWithACI(skillIdx)
 		}
 	}
 
@@ -122,18 +181,12 @@ func NewScientificHarness(ctx context.Context, cfg HarnessConfig) (*ScientificHa
 	}
 
 	tt := &toolTelemetry{Bus: bus, Doom: doom, Budget: budget, Trace: trace}
-	viz := &VizTool{Viz: effectiveHost.Viz, Telemetry: tt}
-	tools := []tool.BaseTool{
-		&ReadTool{Router: cfg.Router, Doc: cfg.Doc, Docs: effectiveHost.Docs, Viz: effectiveHost.Viz, Workspace: effectiveHost.Workspace, WorkspaceLedger: cfg.Workspace, Skills: reg, MCP: mcpReg, SpillMaxByte: 16384, Telemetry: tt},
-		&CalcTool{Compute: effectiveHost.Compute, Telemetry: tt},
-		viz,
-		&EditTool{Doc: cfg.Doc, Docs: effectiveHost.Docs, Gate: cfg.Gate, WorkspaceLedger: cfg.Workspace, Telemetry: tt, AlwaysAskEdit: cfg.AlwaysAskEdit, AutoApproveEdit: cfg.AutoApproveEdit},
-	}
+	viz := &VizTool{Viz: effectiveHost.Viz}
 
 	var aciSvc *aci.Service
 	var draftStore *aci.DraftStore
 	var aciHooks *aci.TelemetryHooks
-	if cfg.ACIMode != ACILegacy {
+	if !cfg.ACIMode.IsLegacy() {
 		draftStore, err = aci.OpenDraftStore(cfg.VaultRoot, sid)
 		if err != nil {
 			return nil, err
@@ -146,7 +199,7 @@ func NewScientificHarness(ctx context.Context, cfg HarnessConfig) (*ScientificHa
 			}
 		case ACINLRouter:
 			// Reserve KeywordAdvisor strictly for ACIKeyword; if ONNX advisor is
-			// nil or unavailable, degrade cleanly to no advisor (ACIAll / ACIFull).
+			// nil or unavailable, degrade cleanly to no advisor.
 			if advisor != nil && !advisor.Available() {
 				advisor = nil
 			}
@@ -170,71 +223,37 @@ func NewScientificHarness(ctx context.Context, cfg HarnessConfig) (*ScientificHa
 			AutoApproveEdit: cfg.AutoApproveEdit,
 			OnDraftUpdated:  aciHooks.PublishDraftWidget,
 		})
-		tools = append(tools, aci.BuildTools(aciSvc, aciHooks)...)
-	}
-
-	agent, err := adk.NewChatModelAgent(ctx, &adk.ChatModelAgentConfig{
-		Name:          "asternous",
-		Description:   "AsterLab Scientific Design Harness",
-		Instruction:   instr,
-		Model:         cfg.Model,
-		MaxIterations: maxIterations,
-		ToolsConfig: adk.ToolsConfig{
-			ToolsNodeConfig: compose.ToolsNodeConfig{
-				Tools: tools,
-				ToolCallMiddlewares: []compose.ToolMiddleware{
-					{
-						Invokable: func(next compose.InvokableToolEndpoint) compose.InvokableToolEndpoint {
-							return func(ctx context.Context, input *compose.ToolInput) (*compose.ToolOutput, error) {
-								out, err := next(ctx, input)
-								if err != nil {
-									if _, ok := compose.ExtractInterruptInfo(err); ok {
-										return out, err
-									}
-									if _, ok := compose.IsInterruptRerunError(err); ok {
-										return out, err
-									}
-									return &compose.ToolOutput{
-										Result: fmt.Sprintf("[TOOL_ERROR] %s", err.Error()),
-									}, nil
-								}
-								return out, nil
-							}
-						},
-					},
-				},
-			},
-		},
-	})
-	if err != nil {
-		return nil, err
 	}
 
 	store := tx.NewDiskCheckPointStore(cfg.VaultRoot)
-	runner := adk.NewRunner(ctx, adk.RunnerConfig{
-		Agent:           agent,
-		CheckPointStore: store,
-		EnableStreaming: cfg.EnableStreaming,
-	})
-	return &ScientificHarness{
-		Agent:    agent,
-		Runner:   runner,
-		Store:    store,
-		Viz:      viz,
-		Skills:   reg,
-		MCP:      mcpReg,
-		Bus:      bus,
-		Steering: control.NewSteeringQueue(),
-		Doom:     doom,
-		Budget:   budget,
-		Tree:     tree,
-		Trace:     trace,
-		Comp:      compaction.NewCompactor(compaction.Config{MaxMessages: compactMsgs, KeepRecent: 4, Summarizer: compaction.DefaultScientificSummarizer}),
-		ACI:       aciSvc,
-		Drafts:    draftStore,
-		ACIHooks:  aciHooks,
-		telemetry: tt,
-	}, nil
+	h := &ScientificHarness{
+		Config:        cfg,
+		Instruction:   instr,
+		Agents:        NewAgentStore(),
+		Store:         store,
+		Viz:           viz,
+		Skills:        reg,
+		MCP:           mcpReg,
+		Bus:           bus,
+		Steering:      control.NewSteeringQueue(),
+		Doom:          doom,
+		Budget:        budget,
+		Tree:          tree,
+		Trace:         trace,
+		Comp:          compaction.NewCompactor(compaction.Config{MaxMessages: compactMsgs, KeepRecent: 4, Summarizer: compaction.DefaultScientificSummarizer}),
+		ACI:           aciSvc,
+		Drafts:        draftStore,
+		ACIHooks:      aciHooks,
+		effectiveHost: effectiveHost,
+		maxIterations: maxIterations,
+		telemetry:     tt,
+	}
+	if cfg.ACIMode.IsLegacy() {
+		h.Tools = buildLegacyTools(h, cfg, effectiveHost, reg, mcpReg)
+	} else {
+		h.Tools = buildUnifiedTools(h, cfg, effectiveHost, reg, mcpReg)
+	}
+	return h, nil
 }
 
 // CompactHistory compacts conversation messages while anchoring L1 invariants
@@ -259,70 +278,24 @@ func (h *ScientificHarness) CompactHistory(ctx context.Context, messages []*sche
 	return h.Comp.Compact(ctx, messages, pinned)
 }
 
-// RunResearchSubContext executes an isolated read-only sub-context (read + calc
-// only, zero edit permission) to digest multi-source evidence without polluting
-// the main conversation window.
+// RunResearchSubContext is a backwards-compatible wrapper that executes a
+// read-only delegated subagent reusing the exact same pure-Go runLoop engine.
 func RunResearchSubContext(ctx context.Context, m model.ToolCallingChatModel, router *source.Router, reg *skills.Registry, query string) (string, error) {
-	tools := []tool.BaseTool{
-		&ReadTool{Router: router, Skills: reg},
-		&CalcTool{},
-	}
-	agent, err := adk.NewChatModelAgent(ctx, &adk.ChatModelAgentConfig{
-		Name:        "asternous-research-subcontext",
-		Description: "Read-only evidence synthesis sub-context",
-		Instruction: "Read-only research sub-context. Use read and calc to verify evidence with verbatim quotes. Never fabricate citations.",
-		Model:       m,
-		ToolsConfig: adk.ToolsConfig{
-			ToolsNodeConfig: compose.ToolsNodeConfig{
-				Tools: tools,
-				ToolCallMiddlewares: []compose.ToolMiddleware{
-					{
-						Invokable: func(next compose.InvokableToolEndpoint) compose.InvokableToolEndpoint {
-							return func(ctx context.Context, input *compose.ToolInput) (*compose.ToolOutput, error) {
-								out, err := next(ctx, input)
-								if err != nil {
-									if _, ok := compose.ExtractInterruptInfo(err); ok {
-										return out, err
-									}
-									if _, ok := compose.IsInterruptRerunError(err); ok {
-										return out, err
-									}
-									return &compose.ToolOutput{
-										Result: fmt.Sprintf("[TOOL_ERROR] %s", err.Error()),
-									}, nil
-								}
-								return out, nil
-							}
-						},
-					},
-				},
-			},
-		},
+	res, err := RunDelegateSubagent(ctx, DelegateConfig{
+		Model:        m,
+		Router:       router,
+		Skills:       reg,
+		MaxToolSteps: 8,
+		Query:        query,
 	})
 	if err != nil {
 		return "", err
 	}
-	runner := adk.NewRunner(ctx, adk.RunnerConfig{Agent: agent})
-	iter := runner.Query(ctx, query)
-	var last string
-	for {
-		ev, ok := iter.Next()
-		if !ok {
-			break
-		}
-		if ev.Err != nil {
-			return "", ev.Err
-		}
-		if ev.Output != nil && ev.Output.MessageOutput != nil && ev.Output.MessageOutput.Message != nil {
-			last = ev.Output.MessageOutput.Message.Content
-		}
-	}
-	if last == "" {
-		return "", fmt.Errorf("research sub-context produced empty output")
-	}
-	return last, nil
+	return res.Summary, nil
 }
 
+// resolveModelProfileBudgets is the SINGLE canonical resolver for budget,
+// max iterations, and compaction threshold across Session and ScientificHarness.
 func resolveModelProfileBudgets(cfg HarnessConfig) (budgetCfg control.BudgetConfig, maxIterations int, compactMsgs int) {
 	maxToolSteps := cfg.MaxToolSteps
 	maxSessionTokens := cfg.MaxSessionTokens
@@ -379,18 +352,4 @@ func resolveModelProfileBudgets(cfg HarnessConfig) (budgetCfg control.BudgetConf
 		WarnRatio:        warnRatio,
 	}
 	return budgetCfg, maxIterations, compactMsgs
-}
-
-func ExtractToolInterruptID(ev *adk.AgentEvent) string {
-	if ev == nil || ev.Action == nil || ev.Action.Interrupted == nil || len(ev.Action.Interrupted.InterruptContexts) == 0 {
-		return ""
-	}
-	c := ev.Action.Interrupted.InterruptContexts[0]
-	for c != nil {
-		if len(c.Address) > 0 && c.Address[len(c.Address)-1].Type == adk.AddressSegmentTool {
-			return c.ID
-		}
-		c = c.Parent
-	}
-	return ""
 }

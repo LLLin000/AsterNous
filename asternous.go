@@ -68,6 +68,7 @@ const (
 	StateOpenQuestion      = runtime.StateOpenQuestion
 	StateRejectedOption    = runtime.StateRejectedOption
 
+	ACIUnified  = runtime.ACIUnified
 	ACILegacy   = runtime.ACILegacy
 	ACIAll      = runtime.ACIAll
 	ACIKeyword  = runtime.ACIKeyword

@@ -24,14 +24,28 @@ const (
 	EventSceneUpdated       EventKind = "SceneUpdated"
 	EventLedgerUpdated      EventKind = "LedgerUpdated"
 	EventDraftWidgetUpdated EventKind = "DraftWidgetUpdated"
+	EventSubagentProgress   EventKind = "SubagentProgress"
 )
+
+// IsControlEvent reports whether ev is a lifecycle/control event that must
+// never be silently dropped under high streaming-delta traffic.
+func (ev HarnessEvent) IsControlEvent() bool {
+	switch ev.Kind {
+	case EventTextDelta, EventThinkingDelta:
+		return false
+	default:
+		return true
+	}
+}
 
 // HarnessEvent is the single strong-typed event stream consumed by UI (§3.1).
 // Fields not relevant to a Kind stay at their zero value.
 type HarnessEvent struct {
 	Kind          EventKind
 	TurnID        string
-	Text          string // TextDelta / ThinkingDelta payload
+	ParentTurnID  string // SubagentProgress / delegated tool attribution
+	AgentID       string // Subagent run identifier (agent://<id>)
+	Text          string // TextDelta / ThinkingDelta / SubagentProgress payload
 	ToolName      string // ToolStarted / ToolResult
 	CallID        string // ToolStarted / ToolResult: unique tool execution ID
 	ToolArgsJSON  string // ToolResult: serialized tool input arguments (optional)
@@ -61,16 +75,166 @@ type HarnessEvent struct {
 	ToolOutput       string // ToolResult: compact tool output summary (optional)
 }
 
-// EventBus is a thread-safe fan-out bus. Publish never blocks: a slow
-// subscriber drops the event instead of stalling the harness loop.
+type subscriber struct {
+	ch       chan HarnessEvent
+	mu       sync.Mutex
+	ctrlQ    []HarnessEvent
+	pumpOn   bool
+	closed   bool
+	unsubbed bool
+	wake     chan struct{}
+}
+
+func (s *subscriber) deliver(ev HarnessEvent) {
+	if !ev.IsControlEvent() {
+		// Fast non-blocking path: high-frequency stream deltas may drop
+		// when a slow consumer lags so the harness loop never stalls.
+		s.mu.Lock()
+		if s.closed || s.unsubbed {
+			s.mu.Unlock()
+			return
+		}
+		select {
+		case s.ch <- ev:
+		default:
+		}
+		s.mu.Unlock()
+		return
+	}
+
+	// Reliable control channel: never silently drop lifecycle/control events.
+	s.mu.Lock()
+	if s.closed || s.unsubbed {
+		s.mu.Unlock()
+		return
+	}
+	if len(s.ctrlQ) == 0 {
+		select {
+		case s.ch <- ev:
+			s.mu.Unlock()
+			return
+		default:
+		}
+	}
+	s.ctrlQ = append(s.ctrlQ, ev)
+	if !s.pumpOn {
+		s.pumpOn = true
+		go s.pump()
+	}
+	s.mu.Unlock()
+	select {
+	case s.wake <- struct{}{}:
+	default:
+	}
+}
+
+func (s *subscriber) pump() {
+	for {
+		s.mu.Lock()
+		if s.unsubbed {
+			s.ctrlQ = nil
+			s.pumpOn = false
+			close(s.ch)
+			s.mu.Unlock()
+			return
+		}
+		if len(s.ctrlQ) == 0 {
+			if s.closed {
+				s.pumpOn = false
+				close(s.ch)
+				s.mu.Unlock()
+				return
+			}
+			s.mu.Unlock()
+			<-s.wake
+			continue
+		}
+		ev := s.ctrlQ[0]
+		s.mu.Unlock()
+
+		// Wait until either the subscriber reads or unsubscribes.
+		// Using a short spin-check against s.unsubbed prevents leaking the pump
+		// goroutine if a caller unsubscribes while blocked on send.
+		sent := false
+		for !sent {
+			select {
+			case s.ch <- ev:
+				sent = true
+			case <-s.wake:
+				s.mu.Lock()
+				if s.unsubbed {
+					s.ctrlQ = nil
+					s.pumpOn = false
+					close(s.ch)
+					s.mu.Unlock()
+					return
+				}
+				s.mu.Unlock()
+			case <-time.After(10 * time.Millisecond):
+				s.mu.Lock()
+				if s.unsubbed {
+					s.ctrlQ = nil
+					s.pumpOn = false
+					close(s.ch)
+					s.mu.Unlock()
+					return
+				}
+				s.mu.Unlock()
+			}
+		}
+
+		s.mu.Lock()
+		if len(s.ctrlQ) > 0 {
+			s.ctrlQ = s.ctrlQ[1:]
+		}
+		s.mu.Unlock()
+	}
+}
+
+func (s *subscriber) finish(unsub bool) {
+	s.mu.Lock()
+	if unsub {
+		if s.unsubbed {
+			s.mu.Unlock()
+			return
+		}
+		s.unsubbed = true
+		s.ctrlQ = nil
+	} else {
+		if s.closed {
+			s.mu.Unlock()
+			return
+		}
+		s.closed = true
+	}
+	if !s.pumpOn {
+		if !s.unsubbed || unsub {
+			s.unsubbed = true
+			close(s.ch)
+		}
+		s.mu.Unlock()
+		return
+	}
+	s.mu.Unlock()
+	select {
+	case s.wake <- struct{}{}:
+	default:
+	}
+}
+
+// EventBus is a dual-channel thread-safe fan-out bus.
+// High-frequency streaming deltas (TextDelta/ThinkingDelta) are non-blocking
+// and droppable for slow subscribers. Control/lifecycle events (ApprovalRequired,
+// ToolStarted, ToolResult, DraftWidgetUpdated, TurnCompleted, Error, etc.) are
+// queued and delivered reliably in FIFO order without silent drops.
 type EventBus struct {
 	mu     sync.Mutex
-	subs   map[chan HarnessEvent]struct{}
+	subs   map[chan HarnessEvent]*subscriber
 	closed bool
 }
 
 func NewEventBus() *EventBus {
-	return &EventBus{subs: make(map[chan HarnessEvent]struct{})}
+	return &EventBus{subs: make(map[chan HarnessEvent]*subscriber)}
 }
 
 // Subscribe registers a buffered channel and returns it plus an idempotent
@@ -87,53 +251,64 @@ func (b *EventBus) Subscribe(bufSize int) (<-chan HarnessEvent, func()) {
 		return ch, func() {}
 	}
 	if b.subs == nil {
-		b.subs = make(map[chan HarnessEvent]struct{})
+		b.subs = make(map[chan HarnessEvent]*subscriber)
 	}
-	b.subs[ch] = struct{}{}
+	sub := &subscriber{ch: ch, wake: make(chan struct{}, 1)}
+	b.subs[ch] = sub
 	b.mu.Unlock()
 	var once sync.Once
 	unsub := func() {
 		once.Do(func() {
 			b.mu.Lock()
-			if _, ok := b.subs[ch]; ok {
+			s, ok := b.subs[ch]
+			if ok {
 				delete(b.subs, ch)
-				close(ch)
 			}
 			b.mu.Unlock()
+			if ok && s != nil {
+				s.finish(true)
+			}
 		})
 	}
 	return ch, unsub
 }
 
-// Publish fans ev out without blocking; events for full subscriber buffers
-// are dropped. Safe to call concurrently and after Close (no-op).
+// Publish fans ev out without blocking; delta events for full buffers may drop,
+// while control events are reliably buffered in FIFO order per subscriber.
 func (b *EventBus) Publish(ev HarnessEvent) {
 	if ev.Timestamp == "" {
 		ev.Timestamp = time.Now().Format(time.RFC3339Nano)
 	}
 	b.mu.Lock()
-	defer b.mu.Unlock()
 	if b.closed {
+		b.mu.Unlock()
 		return
 	}
-	for ch := range b.subs {
-		select {
-		case ch <- ev:
-		default: // slow subscriber: drop rather than stall the harness
-		}
+	subs := make([]*subscriber, 0, len(b.subs))
+	for _, s := range b.subs {
+		subs = append(subs, s)
+	}
+	b.mu.Unlock()
+	for _, s := range subs {
+		s.deliver(ev)
 	}
 }
 
-// Close closes every subscriber channel. Idempotent.
+// Close closes every subscriber channel after flushing any queued control events. Idempotent.
 func (b *EventBus) Close() {
 	b.mu.Lock()
-	defer b.mu.Unlock()
 	if b.closed {
+		b.mu.Unlock()
 		return
 	}
 	b.closed = true
-	for ch := range b.subs {
-		close(ch)
+	subs := make([]*subscriber, 0, len(b.subs))
+	for _, s := range b.subs {
+		subs = append(subs, s)
 	}
-	b.subs = make(map[chan HarnessEvent]struct{})
+	b.subs = make(map[chan HarnessEvent]*subscriber)
+	b.mu.Unlock()
+	for _, s := range subs {
+		s.finish(false)
+	}
 }

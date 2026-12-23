@@ -115,7 +115,15 @@ func TestVizSceneEventPersistRestoreAndNextTurn(t *testing.T) {
 	if !strings.Contains(last, "[Active Interactive Scenes]") {
 		t.Fatalf("next-turn prompt missing [Active Interactive Scenes]: %q", last)
 	}
-	if !strings.Contains(last, "0.6 mL") || !strings.Contains(last, "replicates") {
-		t.Fatalf("next-turn prompt missing patched values: %q", last)
+	if !strings.Contains(last, "scene_id=if-scene") {
+		t.Fatalf("next-turn prompt missing compact scene pointer: %q", last)
+	}
+	if strings.Contains(last, `"inputs"`) {
+		t.Fatalf("hot-tail diet violated: raw full-scene JSON should not be injected every turn:\n%s", last)
+	}
+	// On-demand read("scene://if-scene") returns full patched IR state.
+	readOut, err := (&ReadTool{Viz: sess2.Host.Viz}).InvokableRun(ctx, `{"uri":"scene://if-scene"}`)
+	if err != nil || !strings.Contains(readOut, `"value":5`) || !strings.Contains(readOut, `"replicates"`) {
+		t.Fatalf("on-demand read scene://if-scene failed: err=%v out=%s", err, readOut)
 	}
 }

@@ -6,19 +6,26 @@ import (
 )
 
 // ACIMode selects which tool surface is exposed to the model.
-// ACILegacy is the pre-ACI 4-primitive harness (read/edit/calc/viz).
-// ACIAll exposes all Scientific ACI actions alongside the 4 primitives.
-// ACIKeyword exposes all tools plus keyword-based discover_tools / advisory hints.
-// ACINLRouter exposes all tools plus optional INT8 ONNX NL-Router advisory hints,
-// degrading cleanly to no advisor (ACIAll) when unavailable.
+// ACIUnified (the zero value) is the converged, orthogonal scientific tool
+// surface (11 tools: read/edit/viz + 7 typed scientific ACI tools + delegate).
+// ACIAll/ACIKeyword/ACINLRouter enable optional advisory hints over the exact
+// same unified tool surface.
+// ACILegacy is an explicit historical 4-primitive mode (read/edit/calc/viz)
+// reserved strictly for historical benchmark regression comparisons.
 type ACIMode string
 
 const (
-	ACILegacy   ACIMode = ""
+	ACIUnified  ACIMode = ""
 	ACIAll      ACIMode = "aci_all"
 	ACIKeyword  ACIMode = "aci_keyword"
 	ACINLRouter ACIMode = "aci_nl_router"
+	ACILegacy   ACIMode = "legacy"
 )
+
+// IsLegacy reports whether mode explicitly opts into the historical 4-primitive harness.
+func (m ACIMode) IsLegacy() bool {
+	return m == ACILegacy
+}
 
 type (
 	ToolRankItem       = aci.ToolRankItem

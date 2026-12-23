@@ -215,8 +215,11 @@ func TestB3FiveMandatoryReverseGuards(t *testing.T) {
 		if _, err := sess.Send(ctx, "Run serial dilution", ""); err != nil {
 			t.Fatalf("Send with nil NL advisor failed: %v", err)
 		}
-		if len(toolSet) != 17 {
-			t.Fatalf("expected all 17 tools (4 legacy + 13 ACI) with nil NL advisor, got %d: %v", len(toolSet), toolSet)
+		if len(toolSet) != 11 {
+			t.Fatalf("expected all 11 unified scientific tools with nil NL advisor, got %d: %v", len(toolSet), toolSet)
+		}
+		if toolSet["calc"] {
+			t.Fatal("legacy raw calc must be isolated from default unified tool surface")
 		}
 		sawSerial := false
 		for len(evCh) > 0 {
@@ -263,17 +266,18 @@ func TestB3FiveMandatoryReverseGuards(t *testing.T) {
 			return out
 		}
 
+		armU := collectToolMap(runtime.ACIUnified, "qwen/qwen4-35b-a3b")
 		armB := collectToolMap(runtime.ACIAll, "qwen/qwen4-35b-a3b")
 		armC := collectToolMap(runtime.ACIKeyword, "qwen/qwen4-35b-a3b")
 		armD := collectToolMap(runtime.ACINLRouter, "qwen/qwen4-35b-a3b")
 		strong := collectToolMap(runtime.ACINLRouter, "claude-opus-4-1")
 		small := collectToolMap(runtime.ACINLRouter, "qwen3:1.7b")
 
-		if len(armB) != 17 {
-			t.Fatalf("expected 17 tools in Arm B, got %d", len(armB))
+		if len(armB) != 11 {
+			t.Fatalf("expected 11 unified tools in Arm B, got %d: %v", len(armB), armB)
 		}
-		if !reflect.DeepEqual(armB, armC) || !reflect.DeepEqual(armB, armD) {
-			t.Fatal("tool set or descriptions diverged across Arms B/C/D")
+		if !reflect.DeepEqual(armU, armB) || !reflect.DeepEqual(armB, armC) || !reflect.DeepEqual(armB, armD) {
+			t.Fatal("tool set or descriptions diverged across Unified/B/C/D")
 		}
 		if !reflect.DeepEqual(armD, strong) || !reflect.DeepEqual(armD, small) {
 			t.Fatal("tool set or descriptions diverged across weak/candidate/strong models")

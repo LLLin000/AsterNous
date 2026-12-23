@@ -192,16 +192,10 @@ func renderComposer(tok tokens.Tokens, store *ChatStore, cb ChatCallbacks, mobil
 
 func effortLabelZH(lv agent.EffortLevel) string {
 	switch lv {
-	case agent.EffortOff:
-		return "极简"
-	case agent.EffortLow:
-		return "轻量"
-	case agent.EffortMedium:
-		return "均衡"
 	case agent.EffortHigh:
-		return "深度"
+		return "深度思考"
 	default:
-		return string(lv)
+		return "标准"
 	}
 }
 
@@ -209,7 +203,7 @@ func renderEffortPillZH(tok tokens.Tokens, effort *ui.Signal[agent.EffortLevel],
 	if effort == nil {
 		return
 	}
-	levels := agent.EffortLevels()
+	isDeep := func() bool { return effort.Get() == agent.EffortHigh }
 	ui.ButtonBase().
 		Label("切换推理深度").
 		Style(
@@ -222,8 +216,13 @@ func renderEffortPillZH(tok tokens.Tokens, effort *ui.Signal[agent.EffortLevel],
 			s.Gap(float32(tok.Spacing4)),
 			s.Padding(0, float32(tok.Spacing8)),
 			s.Radius(float32(tok.PillRadius)),
-			s.Background(s.Transparent),
 			s.BorderWidth(0),
+			s.Dynamic(func() s.Attr {
+				if isDeep() {
+					return s.Background(tok.InfoBg)
+				}
+				return s.Background(s.Transparent)
+			}),
 			s.Hover(s.Background(tok.GhostHover)),
 			s.Pressed(s.Background(tok.GhostActive)),
 			s.FocusVisible(s.BorderWidth(1), s.BorderColor(tok.InfoText)),
@@ -231,30 +230,31 @@ func renderEffortPillZH(tok tokens.Tokens, effort *ui.Signal[agent.EffortLevel],
 			s.NoShrink(true),
 		).
 		Children(func() {
-			ui.Show(func() bool { return effort.Get() == agent.EffortOff }, func() {
-				components.IconBoxSized(lucide.Sparkles(), tok.IconSm, tok.TextMuted)
-			}, func() {
+			ui.Show(isDeep, func() {
 				components.IconBoxSized(lucide.Sparkles(), tok.IconSm, tok.InfoText)
+			}, func() {
+				components.IconBoxSized(lucide.Sparkles(), tok.IconSm, tok.TextMuted)
 			})
 			ui.Text(func() string {
 				return effortLabelZH(effort.Get())
 			}).Style(
 				s.FontSize(float32(tok.TextMeta)),
 				s.FontWeight(s.Medium),
-				s.TextColor(tok.Text),
+				s.Dynamic(func() s.Attr {
+					if isDeep() {
+						return s.TextColor(tok.InfoText)
+					}
+					return s.TextColor(tok.TextMuted)
+				}),
 				s.SingleLine(true),
 			)
 		}).
 		OnClick(func() {
-			cur := effort.Peek()
-			idx := 0
-			for i, cand := range levels {
-				if cand == cur {
-					idx = i
-					break
-				}
+			if effort.Peek() == agent.EffortHigh {
+				effort.Set(agent.EffortMedium)
+			} else {
+				effort.Set(agent.EffortHigh)
 			}
-			effort.Set(levels[(idx+1)%len(levels)])
 		})
 }
 

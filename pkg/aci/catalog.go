@@ -226,7 +226,7 @@ func toolNamesForCapability(schemaRef, preset string) []string {
 	}
 }
 
-// ToolCatalog returns the 12 canonical Scientific ACI tools with arm-invariant
+// ToolCatalog returns the 13 canonical Scientific ACI tools with arm-invariant
 // descriptions, search terms, and short real JSON call examples.
 func ToolCatalog() []ToolCatalogEntry {
 	return []ToolCatalogEntry{

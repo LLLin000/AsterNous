@@ -31,7 +31,7 @@ type ControllerConfig struct {
 	// PostFn marshals store mutations onto the UI goroutine (pass c.Post in a
 	// live MyGo window). Nil means direct synchronous execution (headless).
 	PostFn func(func())
-	// ACIMode selects Scientific ACI tool mode (defaults to ACILegacy if empty).
+	// ACIMode selects Scientific ACI tool mode (defaults to ACIUnified when empty).
 	ACIMode asternous.ACIMode
 	// Advisor supplies optional non-binding semantic tool/object/example ranking (B3).
 	Advisor asternous.SemanticAdvisor
@@ -57,6 +57,21 @@ func isLocalModelEndpoint(rawURL string) bool {
 	}
 	host := strings.ToLower(strings.TrimSpace(u.Hostname()))
 	return host == "localhost" || host == "127.0.0.1" || host == "::1"
+}
+
+// effortToReasoningEffort converts the composer EffortLevel signal into the
+// provider-native ReasoningEffort string passed to asternous.ModelConfig.
+func effortToReasoningEffort(lv agent.EffortLevel) string {
+	switch lv {
+	case agent.EffortOff:
+		return "off"
+	case agent.EffortLow:
+		return "low"
+	case agent.EffortHigh:
+		return "high"
+	default:
+		return "medium"
+	}
 }
 
 // LiveController owns an asternous.Session and projects it onto a ChatStore.
@@ -237,6 +252,14 @@ func (c *LiveController) ApplySettings(ctx context.Context, st SettingsState) er
 		_ = SaveSettingsFile(cfg.VaultRoot, st)
 		return errNoAPIKey
 	}
+	eff := effortToReasoningEffort(c.store.Effort.Peek())
+	if st.Effort != "" {
+		eff = effortToReasoningEffort(st.Effort)
+	}
+	st.MaskSecrets = true // security invariant: always mask secrets in traces/exports
+	if c.store.ExaKey() != "" {
+		st.SearchProvider = "exa"
+	}
 	primary, err := asternous.NewModel(asternous.ModelConfig{
 		Dialect:            st.Dialect,
 		BaseURL:            st.BaseURL,
@@ -245,6 +268,7 @@ func (c *LiveController) ApplySettings(ctx context.Context, st SettingsState) er
 		EnablePromptCache:  true,
 		PromptCacheKey:     cfg.SessionID,
 		StreamIncludeUsage: true,
+		ReasoningEffort:    eff,
 	})
 	if err != nil {
 		return fmt.Errorf("model: %w", err)
@@ -259,6 +283,7 @@ func (c *LiveController) ApplySettings(ctx context.Context, st SettingsState) er
 			EnablePromptCache:  true,
 			PromptCacheKey:     cfg.SessionID,
 			StreamIncludeUsage: true,
+			ReasoningEffort:    eff,
 		})
 		if err != nil {
 			return fmt.Errorf("failover model: %w", err)
@@ -267,7 +292,7 @@ func (c *LiveController) ApplySettings(ctx context.Context, st SettingsState) er
 	}
 
 	routerCfg := asternous.SourceConfig{VaultRoot: cfg.VaultRoot}
-	if st.SearchProvider == "exa" && c.store.ExaKey() != "" {
+	if c.store.ExaKey() != "" {
 		routerCfg.SearchProvider = &asternous.ExaProvider{APIKey: c.store.ExaKey()}
 	}
 
@@ -438,6 +463,17 @@ func (c *LiveController) TestConnection(ctx context.Context, st SettingsState) (
 func (c *LiveController) Send(prompt string, atts []asternous.Attachment) {
 	if len(atts) == 0 {
 		atts = c.store.DrainAttachments()
+	}
+	// Sync composer Effort toggle into Settings before ensuring session so
+	// switching between 标准 / 深度思考 genuinely updates provider payloads.
+	curEffort := c.store.Effort.Peek()
+	curSettings := c.store.Settings.Peek()
+	if curEffort != "" && curSettings.Effort != curEffort {
+		curSettings.Effort = curEffort
+		c.store.Settings.Set(curSettings)
+		if c.session() != nil {
+			_ = c.ApplySettings(c.ctx, curSettings)
+		}
 	}
 	sess, err := c.ensureSession()
 	if err != nil {

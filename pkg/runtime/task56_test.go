@@ -7,11 +7,11 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/LLLin000/AsterNous/pkg/aci"
 	"github.com/LLLin000/AsterNous/pkg/model"
 	"github.com/LLLin000/AsterNous/pkg/tx"
-	"github.com/cloudwego/eino/adk"
 	"github.com/cloudwego/eino/components/tool"
 	"github.com/cloudwego/eino/schema"
 )
@@ -159,38 +159,19 @@ func TestAlwaysAskEditGatesAllWriteTools(t *testing.T) {
 		if err != nil {
 			t.Fatalf("%s NewScientificHarness: %v", name, err)
 		}
-		cpID := "cp-ask-" + name
-		iter := h.Runner.Query(ctx, "do "+name, adk.WithCheckPointID(cpID))
-		var intID string
-		for {
-			ev, ok := iter.Next()
-			if !ok {
-				break
-			}
-			if ev.Err != nil {
-				t.Fatalf("%s query err: %v", name, ev.Err)
-			}
-			if id := ExtractToolInterruptID(ev); id != "" {
-				intID = id
-			}
-		}
-		if intID == "" {
-			t.Fatalf("%s expected StatefulInterrupt approval gate when AlwaysAskEdit=true", name)
-		}
-		resIter, err := h.Runner.ResumeWithParams(ctx, cpID, &adk.ResumeParams{
-			Targets: map[string]any{intID: &ApprovalDecision{Approved: false}},
-		})
+		out1, err := h.RunTurn(ctx, "ask-"+name, []*schema.Message{schema.UserMessage("do " + name)}, time.Now())
 		if err != nil {
-			t.Fatalf("%s resume err: %v", name, err)
+			t.Fatalf("%s RunTurn err: %v", name, err)
 		}
-		for {
-			ev, ok := resIter.Next()
-			if !ok {
-				break
-			}
-			if ev.Err != nil {
-				t.Fatalf("%s resume ev err: %v", name, ev.Err)
-			}
+		if out1.Checkpoint == nil || out1.Checkpoint.InterruptID == "" {
+			t.Fatalf("%s expected unified approval checkpoint when AlwaysAskEdit=true", name)
+		}
+		out2, err := h.ResumeTurn(ctx, "ask-"+name+"-resume", out1.Checkpoint, false, time.Now())
+		if err != nil {
+			t.Fatalf("%s ResumeTurn err: %v", name, err)
+		}
+		if out2.Checkpoint != nil {
+			t.Fatalf("%s unexpected second checkpoint: %+v", name, out2.Checkpoint)
 		}
 		if gate.DiskWrites != beforeWrites {
 			t.Fatalf("%s expected 0 disk writes on decline, delta=%d", name, gate.DiskWrites-beforeWrites)
@@ -207,10 +188,10 @@ func TestAlwaysAskEditGatesAllWriteTools(t *testing.T) {
 			Arguments: `{"mode":"ratio_dilution","ratio_denom":100,"final_volume":2000,"final_volume_unit":"uL","commit":true}`,
 		},
 	})
-	verifyRejectsInterrupt("insert_component", schema.ToolCall{
+	verifyRejectsInterrupt("edit_insert_component", schema.ToolCall{
 		ID: "t2", Function: schema.FunctionCall{
-			Name:      "insert_component",
-			Arguments: `{"kind":"timer","title":"Incubation","duration":"15m"}`,
+			Name:      "edit",
+			Arguments: `{"action":"insert","kind":"timer","title":"Incubation","props":{"mode":"countdown","duration":{"value":15,"unit":"min"}}}`,
 		},
 	})
 	verifyRejectsInterrupt("create_plate", schema.ToolCall{

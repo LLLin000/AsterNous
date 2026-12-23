@@ -250,7 +250,7 @@ func TestMyGo10ReactivityHygiene_SettingsAndFloating(t *testing.T) {
 	store.SettingsPage.Set(SectionSafety)
 	store.MobileInDetail.Set(true)
 	ttMobile.Frame()
-	if !ttMobile.HasText("安全与实验锁") {
+	if !ttMobile.HasText("安全与确认") {
 		t.Fatalf("expected mobile settings detail title, texts=%v", ttMobile.Texts())
 	}
 	assertNoUntracked(t, "mobile settings", ttMobile)

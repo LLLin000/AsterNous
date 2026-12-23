@@ -170,7 +170,7 @@ func init() {
 	schema.Register[*DocApprovalDecision]()
 }
 
-// BuildTools constructs all 12 Scientific ACI Eino tools with identical
+// BuildTools constructs all 13 Scientific ACI Eino tools with identical
 // schemas, descriptions, and capabilities regardless of model identity or NL-Router arm.
 func BuildTools(svc *Service, th *TelemetryHooks) []tool.BaseTool {
 	descByName := map[string]string{}

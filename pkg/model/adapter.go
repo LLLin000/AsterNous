@@ -41,6 +41,9 @@ type Config struct {
 	PromptCacheKey string
 	// StreamIncludeUsage sends stream_options={"include_usage":true} for OpenAI streaming.
 	StreamIncludeUsage bool
+	// ReasoningEffort configures provider-native thinking/reasoning depth:
+	// "" (provider default) | "off" | "low" | "medium" | "high".
+	ReasoningEffort string
 	// ExtraBody merges additional top-level JSON fields (e.g. OpenRouter "provider": {"sort":"price"})
 	// into OpenAI-dialect requests without overriding core fields.
 	ExtraBody map[string]any
@@ -213,6 +216,9 @@ func (a *Adapter) request(input []*schema.Message, opts []einomodel.Option, stre
 		if stream && config.StreamIncludeUsage {
 			p["stream_options"] = map[string]any{"include_usage": true}
 		}
+		if eff := NormalizeReasoningEffort(config.ReasoningEffort); eff != "" && eff != "off" {
+			p["reasoning_effort"] = eff
+		}
 		for k, v := range config.ExtraBody {
 			if _, exists := p[k]; !exists {
 				p[k] = v
@@ -227,6 +233,23 @@ func (a *Adapter) request(input []*schema.Message, opts []einomodel.Option, stre
 		p := map[string]any{"model": config.Model, "messages": messages, "max_tokens": config.MaxTokens, "stream": stream}
 		if p["max_tokens"] == 0 {
 			p["max_tokens"] = 1024
+		}
+		if eff := NormalizeReasoningEffort(config.ReasoningEffort); eff != "" && eff != "off" {
+			var budget int
+			switch eff {
+			case "low":
+				budget = 2048
+			case "medium":
+				budget = 8192
+			case "high":
+				budget = 16384
+			}
+			if budget > 0 {
+				if mt, ok := p["max_tokens"].(int); ok && mt <= budget {
+					p["max_tokens"] = budget + 4096
+				}
+				p["thinking"] = map[string]any{"type": "enabled", "budget_tokens": budget}
+			}
 		}
 		if system != "" {
 			if config.EnablePromptCache {
@@ -263,6 +286,20 @@ func (a *Adapter) request(input []*schema.Message, opts []einomodel.Option, stre
 		}
 		if config.Temperature != 0 {
 			gen["temperature"] = config.Temperature
+		}
+		if eff := NormalizeReasoningEffort(config.ReasoningEffort); eff != "" {
+			var budget int
+			switch eff {
+			case "off":
+				budget = 0
+			case "low":
+				budget = 1024
+			case "medium":
+				budget = 4096
+			case "high":
+				budget = 16384
+			}
+			gen["thinkingConfig"] = map[string]any{"thinkingBudget": budget}
 		}
 		if len(gen) != 0 {
 			p["generationConfig"] = gen

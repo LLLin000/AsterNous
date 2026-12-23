@@ -581,6 +581,7 @@ func TestCustomHostInjection(t *testing.T) {
 		Model:     &spyToolModel{},
 		Host:      &host.Host{Docs: spy, Compute: spy, Viz: spy},
 		Router:    router,
+		ACIMode:   ACILegacy,
 	})
 	if err != nil {
 		t.Fatalf("OpenSession: %v", err)

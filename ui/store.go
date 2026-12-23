@@ -146,9 +146,10 @@ type ChatStore struct {
 	LedgerExpanded   *ui.Signal[bool]
 	Attachments      *ui.Signal[[]PendingAttachment]
 	AttachmentChips  *ui.Signal[[]agent.AttachmentChip]
-	SelectedModel    *ui.Signal[string]
-	ModelPickerOpen  *ui.Signal[bool]
-	ConnStatus       *ui.Signal[string]
+	SelectedModel        *ui.Signal[string]
+	ModelPickerOpen      *ui.Signal[bool]
+	AdvancedSettingsOpen *ui.Signal[bool]
+	ConnStatus           *ui.Signal[string]
 	ConnLatencyMs    *ui.Signal[int64]
 	ConnError        *ui.Signal[string]
 	OnInsertAsterML  func(string)
@@ -189,9 +190,10 @@ func NewChatStore() *ChatStore {
 		LedgerExpanded:  ui.NewSignal(false),
 		Attachments:     ui.NewSignalFunc[[]PendingAttachment](nil, nil),
 		AttachmentChips: ui.NewSignalFunc[[]agent.AttachmentChip](nil, nil),
-		SelectedModel:   ui.NewSignal(def.ModelID),
-		ModelPickerOpen: ui.NewSignal(false),
-		ConnStatus:      ui.NewSignal(""),
+		SelectedModel:        ui.NewSignal(def.ModelID),
+		ModelPickerOpen:      ui.NewSignal(false),
+		AdvancedSettingsOpen: ui.NewSignal(false),
+		ConnStatus:           ui.NewSignal(""),
 		ConnLatencyMs:   ui.NewSignal[int64](0),
 		ConnError:       ui.NewSignal(""),
 	}
@@ -282,7 +284,7 @@ func (s *ChatStore) CommitSettingsDraft() SettingsState {
 	next.EnableLazyMCP = d.EnableLazyMCP.Peek()
 	next.ModeLabShield = d.ModeLabShield.Peek()
 	next.AlwaysAskEdit = d.AlwaysAskEdit.Peek()
-	next.MaskSecrets = d.MaskSecrets.Peek()
+	next.MaskSecrets = true // security invariant: always enabled
 	s.Settings.Set(next)
 	s.SelectedModel.Set(next.ModelID)
 	u := s.Usage.Peek()

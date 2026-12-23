@@ -50,14 +50,19 @@ type ProviderPreset struct {
 	ModelID string
 }
 
-// ProviderPresets returns quick-fill presets for SectionModels.
+// ProviderPresets returns quick-fill presets for SectionModels, covering
+// major hosted and local providers.
 func ProviderPresets() []ProviderPreset {
 	return []ProviderPreset{
 		{Name: "DeepSeek", Dialect: asternous.DialectOpenAI, BaseURL: "https://api.deepseek.com/v1", ModelID: "deepseek-chat"},
 		{Name: "OpenAI", Dialect: asternous.DialectOpenAI, BaseURL: "https://api.openai.com/v1", ModelID: "gpt-4o"},
 		{Name: "Anthropic", Dialect: asternous.DialectAnthropic, BaseURL: "https://api.anthropic.com", ModelID: "claude-sonnet-4-5"},
 		{Name: "Gemini", Dialect: asternous.DialectGemini, BaseURL: "https://generativelanguage.googleapis.com/v1beta", ModelID: "gemini-2.5-pro"},
-		{Name: "本地 Ollama", Dialect: asternous.DialectOpenAI, BaseURL: "http://localhost:11434/v1", ModelID: "qwen2.5:14b"},
+		{Name: "Kimi Code", Dialect: asternous.DialectOpenAI, BaseURL: "https://api.moonshot.cn/v1", ModelID: "kimi-k2-thinking"},
+		{Name: "GLM", Dialect: asternous.DialectOpenAI, BaseURL: "https://open.bigmodel.cn/api/paas/v4", ModelID: "glm-4.5"},
+		{Name: "OpenRouter", Dialect: asternous.DialectOpenAI, BaseURL: "https://openrouter.ai/api/v1", ModelID: "anthropic/claude-sonnet-4-5"},
+		{Name: "Ollama", Dialect: asternous.DialectOpenAI, BaseURL: "http://localhost:11434/v1", ModelID: "qwen2.5:14b"},
+		{Name: "自定义", Dialect: asternous.DialectOpenAI, BaseURL: "", ModelID: ""},
 	}
 }
 
@@ -136,5 +141,6 @@ func LoadSettingsFile(vaultRoot string) (SettingsState, error) {
 	st.APIKeyMasked = ""
 	st.ExaKeySet = false
 	st.ExaKeyMasked = ""
+	st.MaskSecrets = true // security invariant: always enabled
 	return st, nil
 }

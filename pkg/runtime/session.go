@@ -7,14 +7,13 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
 
-	"github.com/cloudwego/eino/adk"
 	einomodel "github.com/cloudwego/eino/components/model"
 	"github.com/cloudwego/eino/schema"
 
@@ -41,7 +40,7 @@ type SessionConfig struct {
 	Router                   *source.Router
 	Skills                   *skills.Registry
 	MCP                      *mcp.Registry
-	MaxMessagesBeforeCompact int // default 12 (or scaled by ModelProfile)
+	MaxMessagesBeforeCompact int // default resolved via resolveModelProfileBudgets
 	EnableStreaming          bool
 	ACIMode                  ACIMode
 	Advisor                  SemanticAdvisor
@@ -59,7 +58,7 @@ type ApprovalRequest struct {
 	URI          string
 	ExpectedHash string
 	DiffPreview  string
-	IsACI        bool
+	ToolName     string
 }
 
 // Attachment is a multimodal input to SendContent. Kind: "image" | "text".
@@ -68,15 +67,6 @@ type Attachment struct {
 	MIMEType string
 	URL      string
 	Data     []byte
-}
-
-type pendingApprovalRecord struct {
-	CheckpointID string `json:"checkpoint_id"`
-	InterruptID  string `json:"interrupt_id"`
-	URI          string `json:"uri"`
-	ExpectedHash string `json:"expected_hash"`
-	DiffPreview  string `json:"diff_preview"`
-	IsACI        bool   `json:"is_aci,omitempty"`
 }
 
 type TurnResult struct {
@@ -103,8 +93,7 @@ type Session struct {
 
 	mu       sync.Mutex
 	cancelFn context.CancelFunc
-	lastCPID string
-	pending  *pendingApprovalRecord
+	pending  *LoopCheckpoint
 }
 
 func newTurnID() string {
@@ -116,25 +105,19 @@ func newTurnID() string {
 }
 
 func OpenSession(ctx context.Context, cfg SessionConfig) (*Session, error) {
-	if cfg.MaxMessagesBeforeCompact == 0 {
-		if cfg.ModelProfile != nil && cfg.ModelProfile.ContextWindow > 0 {
-			switch {
-			case cfg.ModelProfile.ContextWindow >= 400000:
-				cfg.MaxMessagesBeforeCompact = 20
-			case cfg.ModelProfile.ContextWindow >= 200000:
-				cfg.MaxMessagesBeforeCompact = 16
-			case cfg.ModelProfile.ThinkingEffort == "low":
-				cfg.MaxMessagesBeforeCompact = 8
-			default:
-				cfg.MaxMessagesBeforeCompact = 12
-			}
-		} else {
-			cfg.MaxMessagesBeforeCompact = 12
-		}
-	}
 	if cfg.SessionID == "" {
 		cfg.SessionID = "default"
 	}
+	// Single canonical resolver for compaction & budget defaults.
+	_, _, compactMsgs := resolveModelProfileBudgets(HarnessConfig{
+		ModelProfile:             cfg.ModelProfile,
+		MaxToolSteps:             cfg.MaxToolSteps,
+		MaxIterations:            cfg.MaxIterations,
+		MaxSessionTokens:         cfg.MaxSessionTokens,
+		MaxMessagesBeforeCompact: cfg.MaxMessagesBeforeCompact,
+	})
+	cfg.MaxMessagesBeforeCompact = compactMsgs
+
 	effectiveHost := cfg.Host
 	if effectiveHost == nil {
 		effectiveHost = astercorehost.NewHost(cfg.Doc, cfg.Gate)
@@ -179,8 +162,10 @@ func OpenSession(ctx context.Context, cfg SessionConfig) (*Session, error) {
 		return nil, err
 	}
 	s := &Session{Config: cfg, Host: effectiveHost, Harness: h, Workspace: wl}
-	if err := s.loadPending(); err != nil {
+	if cp, err := loadLoopCheckpoint(cfg.VaultRoot, cfg.SessionID); err != nil {
 		return nil, err
+	} else if cp != nil {
+		s.pending = cp
 	}
 	if err := s.loadScenes(); err != nil {
 		return nil, err
@@ -238,6 +223,114 @@ func (s *Session) persistScenes() error {
 		return err
 	}
 	return nil
+}
+
+// buildScenePointers builds a lean hot-tail summary of active scenes so full
+// raw JSON is never dumped on every turn (model calls read("scene://<id>") on demand).
+func (s *Session) buildScenePointers() string {
+	if s.Host == nil || s.Host.Viz == nil {
+		return ""
+	}
+	st, ok := s.Host.Viz.(host.SceneStoreHost)
+	if !ok {
+		return ""
+	}
+	raw, err := st.SnapshotScenes()
+	if err != nil || len(raw) == 0 {
+		return ""
+	}
+	var scenes map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &scenes); err != nil || len(scenes) == 0 {
+		return ""
+	}
+	ids := make([]string, 0, len(scenes))
+	for id := range scenes {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	var b strings.Builder
+	b.WriteString("\n[Active Interactive Scenes] (compact pointers; call read(\"scene://<id>\") for full state):")
+	for _, id := range ids {
+		var meta struct {
+			Title    string `json:"title"`
+			Revision uint64 `json:"revision"`
+			Rev      uint64 `json:"rev"`
+			Inputs   []struct {
+				ID    string  `json:"id"`
+				Value float64 `json:"value"`
+				Unit  string  `json:"unit"`
+			} `json:"inputs"`
+			Derived []struct {
+				ID        string  `json:"id"`
+				Formatted string  `json:"formatted"`
+				Value     float64 `json:"value"`
+				Unit      string  `json:"unit"`
+			} `json:"derived"`
+			Nodes []struct {
+				ID    string `json:"id"`
+				Label string `json:"label"`
+			} `json:"nodes"`
+		}
+		_ = json.Unmarshal(scenes[id], &meta)
+		rev := meta.Revision
+		if rev == 0 {
+			rev = meta.Rev
+		}
+		fmt.Fprintf(&b, "\n- scene_id=%s rev=%d", id, rev)
+		if meta.Title != "" {
+			fmt.Fprintf(&b, " title=%q", meta.Title)
+		}
+		if len(meta.Inputs) > 0 {
+			parts := make([]string, 0, min(len(meta.Inputs), 8))
+			for i, in := range meta.Inputs {
+				if i >= 8 {
+					parts = append(parts, fmt.Sprintf("+%d", len(meta.Inputs)-8))
+					break
+				}
+				if in.Unit != "" {
+					parts = append(parts, fmt.Sprintf("%s=%g %s", in.ID, in.Value, in.Unit))
+				} else {
+					parts = append(parts, fmt.Sprintf("%s=%g", in.ID, in.Value))
+				}
+			}
+			fmt.Fprintf(&b, " inputs=[%s]", strings.Join(parts, ", "))
+		}
+		if len(meta.Derived) > 0 {
+			parts := make([]string, 0, min(len(meta.Derived), 8))
+			for i, d := range meta.Derived {
+				if i >= 8 {
+					parts = append(parts, fmt.Sprintf("+%d", len(meta.Derived)-8))
+					break
+				}
+				val := strings.TrimSpace(d.Formatted)
+				if val == "" {
+					if d.Unit != "" {
+						val = fmt.Sprintf("%g %s", d.Value, d.Unit)
+					} else {
+						val = fmt.Sprintf("%g", d.Value)
+					}
+				}
+				parts = append(parts, fmt.Sprintf("%s=%s", d.ID, val))
+			}
+			fmt.Fprintf(&b, " derived=[%s]", strings.Join(parts, ", "))
+		}
+		if len(meta.Nodes) > 0 {
+			parts := make([]string, 0, min(len(meta.Nodes), 8))
+			for i, nd := range meta.Nodes {
+				if i >= 8 {
+					parts = append(parts, fmt.Sprintf("+%d", len(meta.Nodes)-8))
+					break
+				}
+				lbl := strings.TrimSpace(nd.Label)
+				if lbl == "" {
+					lbl = nd.ID
+				}
+				parts = append(parts, lbl)
+			}
+			fmt.Fprintf(&b, " nodes=[%s]", strings.Join(parts, ", "))
+		}
+	}
+	return b.String()
 }
 
 // PatchScene deterministically patches a live scene input (0 LLM calls),
@@ -355,72 +448,6 @@ func (s *Session) LedgerSnapshot() []WorkspaceEntry {
 	return out
 }
 
-func (s *Session) pendingPath() string {
-	return filepath.Join(s.Config.VaultRoot, ".asterlab", "sessions", s.Config.SessionID+".pending.json")
-}
-
-func (s *Session) loadPending() error {
-	b, err := os.ReadFile(s.pendingPath())
-	if err != nil {
-		if os.IsNotExist(err) {
-			return nil
-		}
-		return err
-	}
-	if len(b) == 0 {
-		return nil
-	}
-	var rec pendingApprovalRecord
-	if err := json.Unmarshal(b, &rec); err != nil {
-		return fmt.Errorf("corrupt pending approval file: %w", err)
-	}
-	s.pending = &rec
-	s.lastCPID = rec.CheckpointID
-	return nil
-}
-
-func (s *Session) persistPending(cpID string, appr *ApprovalRequest) error {
-	if appr == nil || appr.InterruptID == "" {
-		return nil
-	}
-	rec := &pendingApprovalRecord{
-		CheckpointID: cpID,
-		InterruptID:  appr.InterruptID,
-		URI:          appr.URI,
-		ExpectedHash: appr.ExpectedHash,
-		DiffPreview:  appr.DiffPreview,
-		IsACI:        appr.IsACI,
-	}
-	s.mu.Lock()
-	s.pending = rec
-	s.lastCPID = cpID
-	s.mu.Unlock()
-	path := s.pendingPath()
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		return err
-	}
-	b, err := json.Marshal(rec)
-	if err != nil {
-		return err
-	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, b, 0o644); err != nil {
-		return err
-	}
-	if err := os.Rename(tmp, path); err != nil {
-		_ = os.Remove(tmp)
-		return err
-	}
-	return nil
-}
-
-func (s *Session) deletePending() {
-	s.mu.Lock()
-	s.pending = nil
-	s.mu.Unlock()
-	_ = os.Remove(s.pendingPath())
-}
-
 // PendingApproval returns the suspended approval, if any (incl. recovered
 // from a previous process via OpenSession).
 func (s *Session) PendingApproval() *ApprovalRequest {
@@ -431,10 +458,10 @@ func (s *Session) PendingApproval() *ApprovalRequest {
 	}
 	return &ApprovalRequest{
 		InterruptID:  s.pending.InterruptID,
-		URI:          s.pending.URI,
-		ExpectedHash: s.pending.ExpectedHash,
-		DiffPreview:  s.pending.DiffPreview,
-		IsACI:        s.pending.IsACI,
+		URI:          s.pending.Pending.URI,
+		ExpectedHash: s.pending.Pending.ExpectedHash,
+		DiffPreview:  s.pending.Pending.DiffPreview,
+		ToolName:     s.pending.Pending.ToolName,
 	}
 }
 
@@ -454,207 +481,67 @@ func (s *Session) docHash() string {
 	return ""
 }
 
-// consume drains an ADK iterator, publishing deltas and collecting text/tokens.
-// Returns the result (with PendingApproval set when paused) and ctxErr non-nil
-// when the run failed/cancelled.
-func (s *Session) consume(turnCtx context.Context, iter *adk.AsyncIterator[*adk.AgentEvent], res *TurnResult, turnStart time.Time) error {
-	markFirst := func() {
-		if res.FirstTokenMs == 0 && !turnStart.IsZero() {
-			ms := time.Since(turnStart).Milliseconds()
-			if ms <= 0 {
-				ms = 1
-			}
-			res.FirstTokenMs = ms
-		}
-	}
-	for {
-		ev, ok := iter.Next()
-		if !ok {
-			break
-		}
-		if ev == nil {
-			continue
-		}
-		if ev.Err != nil {
-			return ev.Err
-		}
-		if mv := messageVariant(ev); mv != nil {
-			if mv.IsStreaming && mv.MessageStream != nil && mv.Role == schema.Assistant {
-				if err := s.drainStream(mv, res, turnStart); err != nil {
-					return err
-				}
-			} else if msg, err := mv.GetMessage(); err == nil && msg != nil && isAssistantVariant(mv, msg) {
-				if msg.Content != "" || msg.ReasoningContent != "" || len(msg.ToolCalls) > 0 {
-					markFirst()
-				}
-				if msg.Content != "" {
-					res.Text += msg.Content
-					s.publish(control.HarnessEvent{Kind: control.EventTextDelta, TurnID: res.TurnID, Text: msg.Content})
-				}
-				if msg.ReasoningContent != "" {
-					res.Reasoning += msg.ReasoningContent
-					s.publish(control.HarnessEvent{Kind: control.EventThinkingDelta, TurnID: res.TurnID, Text: msg.ReasoningContent})
-				}
-				if u := tokenUsage(msg); u != nil {
-					res.InputTokens += u.PromptTokens
-					res.CachedTokens += u.PromptTokenDetails.CachedTokens
-					res.OutputTokens += u.CompletionTokens
-				}
-				applyExtraTelemetry(msg, res, true)
-			}
-		}
-		if id := ExtractToolInterruptID(ev); id != "" {
-			appr := &ApprovalRequest{InterruptID: id}
-			if info := editPromptInfo(ev); info != nil {
-				appr.URI = info.URI
-				appr.ExpectedHash = info.ExpectedHash
-				appr.DiffPreview = info.DiffPreview
-			} else if aciInfo := aciPromptInfo(ev); aciInfo != nil {
-				appr.URI = aciInfo.URI
-				appr.ExpectedHash = aciInfo.ExpectedHash
-				appr.DiffPreview = aciInfo.DiffPreview
-				appr.IsACI = true
-			}
-			res.PendingApproval = appr
-			s.publish(control.HarnessEvent{
-				Kind:        control.EventApprovalRequired,
-				TurnID:      res.TurnID,
-				InterruptID: id,
-				DiffPreview: appr.DiffPreview,
-			})
-			break
-		}
-	}
-	return nil
-}
-
-// drainStream consumes incremental chunks, publishing each delta.
-func (s *Session) drainStream(mv *adk.TypedMessageVariant[*schema.Message], res *TurnResult, turnStart time.Time) error {
-	var streamIn, streamCached, streamOut int
-	var streamCost float64
-	for {
-		chunk, err := mv.MessageStream.Recv()
-		if err == io.EOF {
-			res.InputTokens += streamIn
-			res.CachedTokens += streamCached
-			res.OutputTokens += streamOut
-			res.CostUSD += streamCost
-			return nil
-		}
-		if err != nil {
-			return err
-		}
-		if chunk == nil {
-			continue
-		}
-		if (chunk.Content != "" || chunk.ReasoningContent != "" || len(chunk.ToolCalls) > 0) && res.FirstTokenMs == 0 && !turnStart.IsZero() {
-			ms := time.Since(turnStart).Milliseconds()
-			if ms <= 0 {
-				ms = 1
-			}
-			res.FirstTokenMs = ms
-		}
-		if chunk.Content != "" {
-			res.Text += chunk.Content
-			s.publish(control.HarnessEvent{Kind: control.EventTextDelta, TurnID: res.TurnID, Text: chunk.Content})
-		}
-		if chunk.ReasoningContent != "" {
-			res.Reasoning += chunk.ReasoningContent
-			s.publish(control.HarnessEvent{Kind: control.EventThinkingDelta, TurnID: res.TurnID, Text: chunk.ReasoningContent})
-		}
-		if u := tokenUsage(chunk); u != nil {
-			// Streaming usage arrives (at most) on the final chunk per LLM call;
-			// track within this stream and add once at EOF so multi-step tool turns
-			// accumulate accurately across LLM calls.
-			streamIn = u.PromptTokens
-			streamCached = u.PromptTokenDetails.CachedTokens
-			streamOut = u.CompletionTokens
-		}
-		if chunk.Extra != nil {
-			if c, ok := chunk.Extra["cost_usd"].(float64); ok && c > 0 {
-				streamCost = c
-			}
-			applyExtraTelemetry(chunk, res, false)
-		}
-	}
-}
-
-func applyExtraTelemetry(msg *schema.Message, res *TurnResult, addCost bool) {
-	if msg == nil || res == nil || msg.Extra == nil {
-		return
-	}
-	if addCost {
-		if c, ok := msg.Extra["cost_usd"].(float64); ok && c > 0 {
-			res.CostUSD += c
-		}
-	}
-	if p, ok := msg.Extra["provider"].(string); ok && p != "" {
-		res.Provider = p
-	}
-	if rm, ok := msg.Extra["resolved_model"].(string); ok && rm != "" {
-		res.ResolvedModel = rm
-	}
-}
-
-func messageVariant(ev *adk.AgentEvent) *adk.TypedMessageVariant[*schema.Message] {
-	if ev == nil || ev.Output == nil || ev.Output.MessageOutput == nil {
-		return nil
-	}
-	return ev.Output.MessageOutput
-}
-
-func isAssistantVariant(mv *adk.TypedMessageVariant[*schema.Message], msg *schema.Message) bool {
-	if mv.IsStreaming {
-		return mv.Role == schema.Assistant
-	}
-	return msg.Role == schema.Assistant
-}
-
-func tokenUsage(msg *schema.Message) *schema.TokenUsage {
-	if msg == nil || msg.ResponseMeta == nil {
-		return nil
-	}
-	return msg.ResponseMeta.Usage
-}
-
-func aciPromptInfo(ev *adk.AgentEvent) *aci.DocApprovalPrompt {
-	if ev == nil || ev.Action == nil || ev.Action.Interrupted == nil || len(ev.Action.Interrupted.InterruptContexts) == 0 {
-		return nil
-	}
-	for c := ev.Action.Interrupted.InterruptContexts[0]; c != nil; c = c.Parent {
-		if info, ok := c.Info.(*aci.DocApprovalPrompt); ok {
-			return info
-		}
-	}
-	return nil
-}
-
-func editPromptInfo(ev *adk.AgentEvent) *EditPromptInfo {
-	if ev == nil || ev.Action == nil || ev.Action.Interrupted == nil || len(ev.Action.Interrupted.InterruptContexts) == 0 {
-		return nil
-	}
-	for c := ev.Action.Interrupted.InterruptContexts[0]; c != nil; c = c.Parent {
-		if info, ok := c.Info.(*EditPromptInfo); ok {
-			return info
-		}
-	}
-	return nil
-}
-
+// reconstructMessages scans backward to the latest persisted compaction node
+// and rebuilds full-fidelity messages (including tool_calls, tool_results,
+// reasoning, and pinned compaction invariants) from there so compaction is
+// persisted ONCE and reused — never recomputed every turn.
 func reconstructMessages(entries []tx.SessionEntry) []*schema.Message {
-	var msgs []*schema.Message
-	for _, e := range entries {
-		switch {
-		case e.Kind == "user" || e.Role == "user":
+	startIdx := 0
+	for i := len(entries) - 1; i >= 0; i-- {
+		if entries[i].Kind == "compaction" && strings.TrimSpace(entries[i].Content) != "" {
+			startIdx = i
+			break
+		}
+	}
+
+	msgs := make([]*schema.Message, 0, len(entries)-startIdx)
+	for _, e := range entries[startIdx:] {
+		switch e.Kind {
+		case "compaction":
+			var b strings.Builder
+			b.WriteString(strings.TrimSpace(e.Content))
+			if len(e.Invariants) > 0 && !strings.Contains(e.Content, "[Scientific Invariants Anchor]") {
+				b.WriteString("\n[Scientific Invariants Anchor]\n")
+				for _, inv := range e.Invariants {
+					b.WriteString("- " + inv + "\n")
+				}
+			}
+			msgs = append(msgs, schema.SystemMessage(strings.TrimSpace(b.String())))
+		case "user":
 			msgs = append(msgs, schema.UserMessage(e.Content))
-		case e.Kind == "assistant" || e.Role == "assistant":
-			msgs = append(msgs, schema.AssistantMessage(e.Content, nil))
-		case e.Role == "system":
-			msgs = append(msgs, schema.SystemMessage(e.Content))
-		case e.Role == "tool":
-			msgs = append(msgs, &schema.Message{Role: schema.Tool, Content: e.Content})
+		case "assistant":
+			var tcs []schema.ToolCall
+			for _, r := range e.ToolCalls {
+				tcs = append(tcs, schema.ToolCall{
+					ID:       r.ID,
+					Type:     r.Type,
+					Function: schema.FunctionCall{Name: r.Name, Arguments: r.Arguments},
+				})
+			}
+			msg := schema.AssistantMessage(e.Content, tcs)
+			msg.ReasoningContent = e.Reasoning
+			msgs = append(msgs, msg)
+		case "tool":
+			msgs = append(msgs, &schema.Message{
+				Role:       schema.Tool,
+				ToolCallID: e.ToolCallID,
+				ToolName:   e.ToolName,
+				Content:    e.Content,
+			})
+		case "branch", "approval_decision", "doc_snapshot", "rewind":
+			// control metadata records are not model messages.
 		default:
-			// branch / compaction / doc_snapshot control records are not model turns.
+			// Backwards compatibility for legacy entries lacking Kind.
+			switch e.Role {
+			case "user":
+				msgs = append(msgs, schema.UserMessage(e.Content))
+			case "assistant":
+				msgs = append(msgs, schema.AssistantMessage(e.Content, nil))
+			case "system":
+				msgs = append(msgs, schema.SystemMessage(e.Content))
+			case "tool":
+				msgs = append(msgs, &schema.Message{Role: schema.Tool, ToolCallID: e.ToolCallID, ToolName: e.ToolName, Content: e.Content})
+			}
 		}
 	}
 	return msgs
@@ -735,31 +622,69 @@ func (s *Session) SendContent(ctx context.Context, userText string, attachments 
 		if err != nil {
 			return nil, err
 		}
-		msgs = out.Messages
-		res.Compacted = true
-		s.publish(control.HarnessEvent{Kind: control.EventContextCompacted, TurnID: turnID})
-		summary := fmt.Sprintf("compacted %d message(s)", out.SummarizedCount)
+		// Persist the real compaction summary + pinned invariants into SessionTree
+		// so future turns reconstruct cleanly from this node without re-compacting!
+		var summaryParts []string
+		for _, m := range out.Messages {
+			if m != nil && m.Role == schema.System && strings.TrimSpace(m.Content) != "" {
+				summaryParts = append(summaryParts, strings.TrimSpace(m.Content))
+			}
+		}
+		var invLines []string
+		for _, inv := range out.Anchored {
+			invLines = append(invLines, fmt.Sprintf("%s: %s", inv.Kind, inv.Value))
+		}
+		compContent := strings.Join(summaryParts, "\n\n")
+		if compContent == "" {
+			compContent = fmt.Sprintf("[Compacted %d message(s)]", out.SummarizedCount)
+		}
 		if _, err := s.Harness.Tree.Append(tx.SessionEntry{
-			Kind: "compaction", Role: "system", Content: summary, DocHash: s.docHash(),
+			Kind:       "compaction",
+			Role:       "system",
+			Content:    compContent,
+			Invariants: invLines,
+			DocHash:    s.docHash(),
 		}); err != nil {
 			return nil, err
 		}
+		// Re-append the kept recent non-system entries after the compaction node
+		// so Lineage() scanning backward to compaction sees summary + recent tail cleanly.
+		for _, m := range out.Messages {
+			if m == nil || m.Role == schema.System {
+				continue
+			}
+			entry := tx.SessionEntry{
+				Kind:       string(m.Role),
+				Role:       string(m.Role),
+				Content:    m.Content,
+				Reasoning:  m.ReasoningContent,
+				ToolCallID: m.ToolCallID,
+				ToolName:   m.ToolName,
+				DocHash:    s.docHash(),
+			}
+			for _, tc := range m.ToolCalls {
+				entry.ToolCalls = append(entry.ToolCalls, tx.ToolCallRecord{
+					ID: tc.ID, Type: tc.Type, Name: tc.Function.Name, Arguments: tc.Function.Arguments,
+				})
+			}
+			if _, err := s.Harness.Tree.Append(entry); err != nil {
+				return nil, err
+			}
+		}
+		msgs = out.Messages
+		res.Compacted = true
+		s.publish(control.HarnessEvent{Kind: control.EventContextCompacted, TurnID: turnID})
 	}
 
-	// Hot tail + drained steering go on the last user message only; the static
-	// prefix (instruction) is never touched.
+	// Lean hot tail + drained initial steering + optional advisory hint go on the last user message only.
 	tail, _, err := BuildTailReminder(s.Workspace, s.Config.Doc, focusStep)
 	if err != nil {
 		return nil, err
 	}
 	var suffix strings.Builder
 	suffix.WriteString("\n" + tail)
-	if s.Host != nil && s.Host.Viz != nil {
-		if st, ok := s.Host.Viz.(host.SceneStoreHost); ok {
-			if snap, serr := st.SnapshotScenes(); serr == nil && len(snap) > 0 {
-				suffix.WriteString("\n[Active Interactive Scenes] Latest locally-patched scene state (current input/derived values; trust these over earlier tool outputs):\n" + string(snap))
-			}
-		}
+	if ptrs := s.buildScenePointers(); ptrs != "" {
+		suffix.WriteString(ptrs)
 	}
 	if s.Harness.Steering != nil {
 		for _, m := range s.Harness.Steering.Drain() {
@@ -794,35 +719,59 @@ func (s *Session) SendContent(ctx context.Context, userText string, attachments 
 	defer func() {
 		cancel()
 		s.mu.Lock()
-		if s.cancelFn != nil {
-			s.cancelFn = nil
-		}
+		s.cancelFn = nil
 		s.mu.Unlock()
 	}()
 
-	cpID := "cp-" + turnID
 	s.publish(control.HarnessEvent{Kind: control.EventTurnStarted, TurnID: turnID})
 	start := time.Now()
-	iter := s.Harness.Runner.Run(turnCtx, msgs, adk.WithCheckPointID(cpID))
-	runErr := s.consume(turnCtx, iter, res, start)
+	outcome, runErr := s.Harness.RunTurn(turnCtx, turnID, msgs, start)
 	res.TotalLatencyMs = time.Since(start).Milliseconds()
+	if outcome != nil {
+		res.Text = outcome.Text
+		res.Reasoning = outcome.Reasoning
+		res.InputTokens = outcome.InputTokens
+		res.CachedTokens = outcome.CachedTokens
+		res.OutputTokens = outcome.OutputTokens
+		res.CostUSD = outcome.CostUSD
+		res.Provider = outcome.Provider
+		res.ResolvedModel = outcome.ResolvedModel
+		res.FirstTokenMs = outcome.FirstTokenMs
+	}
 
-	if res.PendingApproval != nil {
+	if outcome != nil && outcome.Checkpoint != nil {
+		cp := outcome.Checkpoint
 		s.mu.Lock()
-		s.lastCPID = cpID
+		s.pending = cp
 		s.mu.Unlock()
-		if err := s.persistPending(cpID, res.PendingApproval); err != nil {
+		if err := saveLoopCheckpoint(s.Config.VaultRoot, s.Config.SessionID, cp); err != nil {
 			return nil, err
 		}
+		appr := &ApprovalRequest{
+			InterruptID:  cp.InterruptID,
+			URI:          cp.Pending.URI,
+			ExpectedHash: cp.Pending.ExpectedHash,
+			DiffPreview:  cp.Pending.DiffPreview,
+			ToolName:     cp.Pending.ToolName,
+		}
+		res.PendingApproval = appr
+		s.publish(control.HarnessEvent{
+			Kind:        control.EventApprovalRequired,
+			TurnID:      turnID,
+			ToolName:    appr.ToolName,
+			InterruptID: appr.InterruptID,
+			DiffPreview: appr.DiffPreview,
+		})
 		_ = s.Harness.Trace.Record(tx.TraceEvent{
-			Kind: "llm", TurnID: turnID, DurationMs: time.Since(start).Milliseconds(),
+			Kind: "llm", TurnID: turnID, DurationMs: res.TotalLatencyMs,
 			InputTokens: res.InputTokens, CachedTokens: res.CachedTokens, OutputTokens: res.OutputTokens,
 		})
 		return res, nil
 	}
+
 	if runErr != nil {
 		_ = s.Harness.Trace.Record(tx.TraceEvent{
-			Kind: "llm", TurnID: turnID, DurationMs: time.Since(start).Milliseconds(),
+			Kind: "llm", TurnID: turnID, DurationMs: res.TotalLatencyMs,
 			InputTokens: res.InputTokens, CachedTokens: res.CachedTokens, OutputTokens: res.OutputTokens,
 			IsError: true, ErrorCode: runErr.Error(),
 		})
@@ -835,7 +784,7 @@ func (s *Session) SendContent(ctx context.Context, userText string, attachments 
 	}
 
 	_ = s.Harness.Trace.Record(tx.TraceEvent{
-		Kind: "llm", TurnID: turnID, DurationMs: time.Since(start).Milliseconds(),
+		Kind: "llm", TurnID: turnID, DurationMs: res.TotalLatencyMs,
 		InputTokens: res.InputTokens, CachedTokens: res.CachedTokens, OutputTokens: res.OutputTokens,
 	})
 	if s.Harness != nil && s.Harness.Budget != nil {
@@ -844,11 +793,6 @@ func (s *Session) SendContent(ctx context.Context, userText string, attachments 
 		}
 	}
 	s.publish(control.HarnessEvent{Kind: control.EventTurnCompleted, TurnID: turnID})
-	if _, err := s.Harness.Tree.Append(tx.SessionEntry{
-		Kind: "assistant", Role: "assistant", Content: res.Text, DocHash: s.docHash(),
-	}); err != nil {
-		return nil, err
-	}
 	_ = s.persistScenes()
 	return res, nil
 }
@@ -867,64 +811,84 @@ func appendToLastUser(msgs []*schema.Message, suffix string) []*schema.Message {
 
 func (s *Session) RespondApproval(ctx context.Context, interruptID string, approved bool) (*TurnResult, error) {
 	s.mu.Lock()
-	cpID := s.lastCPID
-	pend := s.pending
+	cp := s.pending
 	s.mu.Unlock()
-	if cpID == "" && pend != nil {
-		cpID = pend.CheckpointID
-	}
-	if interruptID == "" && pend != nil {
-		interruptID = pend.InterruptID
-	}
-	if cpID == "" {
+	if cp == nil {
 		return nil, codedErr("NO_PENDING_APPROVAL", "no pending approval to resume", "call Send and wait for an approval request first")
 	}
-	// Consumed: clear the durable record now; re-persisted below if the
-	// resume pauses again on a further interrupt.
-	s.deletePending()
+	if interruptID != "" && cp.InterruptID != interruptID {
+		return nil, codedErr("INTERRUPT_MISMATCH", fmt.Sprintf("interrupt %q does not match pending %q", interruptID, cp.InterruptID), "use the interrupt_id returned by PendingApproval()")
+	}
+	s.mu.Lock()
+	s.pending = nil
+	s.mu.Unlock()
+	deleteLoopCheckpoint(s.Config.VaultRoot, s.Config.SessionID)
+
+	// Persist the user's explicit approval decision in SessionTree.
+	decision := approved
+	_, _ = s.Harness.Tree.Append(tx.SessionEntry{
+		Kind:     "approval_decision",
+		Role:     "user",
+		ToolName: cp.Pending.ToolName,
+		Approved: &decision,
+		Content:  fmt.Sprintf("approval=%v tool=%s interrupt=%s", approved, cp.Pending.ToolName, cp.InterruptID),
+		DocHash:  s.docHash(),
+	})
+
 	turnID := newTurnID()
 	s.Harness.SetActiveTurn(s.Config.SessionID, turnID)
 	defer s.Harness.SetActiveTurn(s.Config.SessionID, "")
 	res := &TurnResult{TurnID: turnID}
 	start := time.Now()
-
-	isACI := false
-	if pend != nil {
-		isACI = pend.IsACI
-	}
-	var targetPayload any = &ApprovalDecision{Approved: approved}
-	if isACI {
-		targetPayload = &aci.DocApprovalDecision{Approved: approved}
-	}
-	iter, err := s.Harness.Runner.ResumeWithParams(ctx, cpID, &adk.ResumeParams{
-		Targets: map[string]any{interruptID: targetPayload},
-	})
-	if err != nil {
-		_ = s.Harness.Trace.Record(tx.TraceEvent{
-			Kind: "approval", TurnID: turnID, DurationMs: time.Since(start).Milliseconds(),
-			IsError: true, ErrorCode: err.Error(),
-		})
-		s.publish(control.HarnessEvent{Kind: control.EventError, TurnID: turnID, Error: err.Error()})
-		return nil, err
-	}
 	s.publish(control.HarnessEvent{Kind: control.EventTurnStarted, TurnID: turnID})
-	runErr := s.consume(ctx, iter, res, start)
-	res.TotalLatencyMs = time.Since(start).Milliseconds()
 
-	if res.PendingApproval != nil {
-		// Paused again on a further interrupt; checkpoint stays resumable.
-		if err := s.persistPending(cpID, res.PendingApproval); err != nil {
+	outcome, runErr := s.Harness.ResumeTurn(ctx, turnID, cp, approved, start)
+	res.TotalLatencyMs = time.Since(start).Milliseconds()
+	if outcome != nil {
+		res.Text = outcome.Text
+		res.Reasoning = outcome.Reasoning
+		res.InputTokens = outcome.InputTokens
+		res.CachedTokens = outcome.CachedTokens
+		res.OutputTokens = outcome.OutputTokens
+		res.CostUSD = outcome.CostUSD
+		res.Provider = outcome.Provider
+		res.ResolvedModel = outcome.ResolvedModel
+		res.FirstTokenMs = outcome.FirstTokenMs
+	}
+
+	if outcome != nil && outcome.Checkpoint != nil {
+		nextCP := outcome.Checkpoint
+		s.mu.Lock()
+		s.pending = nextCP
+		s.mu.Unlock()
+		if err := saveLoopCheckpoint(s.Config.VaultRoot, s.Config.SessionID, nextCP); err != nil {
 			return nil, err
 		}
+		appr := &ApprovalRequest{
+			InterruptID:  nextCP.InterruptID,
+			URI:          nextCP.Pending.URI,
+			ExpectedHash: nextCP.Pending.ExpectedHash,
+			DiffPreview:  nextCP.Pending.DiffPreview,
+			ToolName:     nextCP.Pending.ToolName,
+		}
+		res.PendingApproval = appr
+		s.publish(control.HarnessEvent{
+			Kind:        control.EventApprovalRequired,
+			TurnID:      turnID,
+			ToolName:    appr.ToolName,
+			InterruptID: appr.InterruptID,
+			DiffPreview: appr.DiffPreview,
+		})
 		_ = s.Harness.Trace.Record(tx.TraceEvent{
-			Kind: "approval", TurnID: turnID, DurationMs: time.Since(start).Milliseconds(),
+			Kind: "approval", TurnID: turnID, DurationMs: res.TotalLatencyMs,
 			InputTokens: res.InputTokens, CachedTokens: res.CachedTokens, OutputTokens: res.OutputTokens,
 		})
 		return res, nil
 	}
+
 	if runErr != nil {
 		_ = s.Harness.Trace.Record(tx.TraceEvent{
-			Kind: "approval", TurnID: turnID, DurationMs: time.Since(start).Milliseconds(),
+			Kind: "approval", TurnID: turnID, DurationMs: res.TotalLatencyMs,
 			InputTokens: res.InputTokens, CachedTokens: res.CachedTokens, OutputTokens: res.OutputTokens,
 			IsError: true, ErrorCode: runErr.Error(),
 		})
@@ -937,19 +901,10 @@ func (s *Session) RespondApproval(ctx context.Context, interruptID string, appro
 	}
 
 	_ = s.Harness.Trace.Record(tx.TraceEvent{
-		Kind: "approval", TurnID: turnID, DurationMs: time.Since(start).Milliseconds(),
+		Kind: "approval", TurnID: turnID, DurationMs: res.TotalLatencyMs,
 		InputTokens: res.InputTokens, CachedTokens: res.CachedTokens, OutputTokens: res.OutputTokens,
 	})
-	s.mu.Lock()
-	s.lastCPID = ""
-	s.mu.Unlock()
-	s.deletePending()
 	s.publish(control.HarnessEvent{Kind: control.EventTurnCompleted, TurnID: turnID})
-	if _, err := s.Harness.Tree.Append(tx.SessionEntry{
-		Kind: "assistant", Role: "assistant", Content: res.Text, DocHash: s.docHash(),
-	}); err != nil {
-		return nil, err
-	}
 	return res, nil
 }
 
@@ -1030,7 +985,7 @@ func buildAdvisoryReminder(ctx context.Context, svc *aci.Service, userQuery stri
 	ranked := adv.RankTools(ctx, userQuery, cands, 3)
 	var b strings.Builder
 	b.WriteString("<semantic-assist advisor=\"" + adv.Name() + "\">\n")
-	b.WriteString("ADVISORY ONLY (non-binding): all 13 Scientific ACI tools and read/edit/calc/viz remain directly callable.\n")
+	b.WriteString("ADVISORY ONLY (non-binding): all 11 unified scientific tools remain directly callable.\n")
 	if sel := svc.ActiveSelection(); sel != "" {
 		b.WriteString("ActiveSelection: " + sel + "\n")
 	}
@@ -1049,11 +1004,10 @@ func buildAdvisoryReminder(ctx context.Context, svc *aci.Service, userQuery stri
 func (s *Session) Close() {
 	s.Cancel()
 	s.mu.Lock()
-	s.lastCPID = ""
 	s.cancelFn = nil
 	s.mu.Unlock()
-	// pendingApproval (durable file) intentionally survives Close for
-	// cross-process recovery in the next OpenSession.
+	// pending LoopCheckpoint (durable JSON file) intentionally survives Close
+	// for cross-process recovery in the next OpenSession.
 	if s.Harness != nil && s.Harness.Bus != nil {
 		s.Harness.Bus.Close()
 	}

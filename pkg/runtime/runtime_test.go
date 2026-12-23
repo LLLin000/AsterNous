@@ -9,8 +9,8 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
-	"github.com/cloudwego/eino/adk"
 	"github.com/cloudwego/eino/components/model"
 	"github.com/cloudwego/eino/schema"
 
@@ -129,26 +129,17 @@ func TestRuntime_EndToEnd_FourPrimitives_ApproveAndResumeFromDisk(t *testing.T) 
 
 	h1, err := NewScientificHarness(ctx, HarnessConfig{
 		VaultRoot: vault, SessionID: "s-rt-1", Model: llm1, Doc: doc, Gate: gate, Router: router,
+		ACIMode: ACILegacy,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	iter := h1.Runner.Query(ctx, "read asterml+skill, calc, viz, then edit replicates to 4", adk.WithCheckPointID("cp-rt-1"))
-	var toolIntID string
-	for {
-		ev, ok := iter.Next()
-		if !ok {
-			break
-		}
-		if ev.Err != nil {
-			t.Fatalf("unexpected error: %v", ev.Err)
-		}
-		if id := ExtractToolInterruptID(ev); id != "" {
-			toolIntID = id
-		}
+	out1, err := h1.RunTurn(ctx, "rt-1", []*schema.Message{schema.UserMessage("read asterml+skill, calc, viz, then edit replicates to 4")}, time.Now())
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
 	}
-	if toolIntID == "" {
-		t.Fatal("expected edit to trigger Harness Gate StatefulInterrupt")
+	if out1.Checkpoint == nil || out1.Checkpoint.InterruptID == "" {
+		t.Fatal("expected edit to trigger unified ApprovalGate checkpoint")
 	}
 	if gate.DiskWrites != 0 {
 		t.Fatalf("edit wrote to disk before approval!")
@@ -161,24 +152,17 @@ func TestRuntime_EndToEnd_FourPrimitives_ApproveAndResumeFromDisk(t *testing.T) 
 	}}
 	h2, err := NewScientificHarness(ctx, HarnessConfig{
 		VaultRoot: vault, SessionID: "s-rt-1", Model: llm2, Doc: doc2, Gate: gate2, Router: router,
+		ACIMode: ACILegacy,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	resIter, err := h2.Runner.ResumeWithParams(ctx, "cp-rt-1", &adk.ResumeParams{
-		Targets: map[string]any{toolIntID: &ApprovalDecision{Approved: true}},
-	})
+	out2, err := h2.ResumeTurn(ctx, "rt-1-resume", out1.Checkpoint, true, time.Now())
 	if err != nil {
-		t.Fatalf("ResumeWithParams: %v", err)
+		t.Fatalf("ResumeTurn: %v", err)
 	}
-	for {
-		ev, ok := resIter.Next()
-		if !ok {
-			break
-		}
-		if ev.Err != nil {
-			t.Fatalf("resume error: %v", ev.Err)
-		}
+	if out2.Checkpoint != nil {
+		t.Fatalf("unexpected second checkpoint: %+v", out2.Checkpoint)
 	}
 	if gate2.DiskWrites != 1 {
 		t.Fatalf("expected 1 disk write via Intent WAL, got %d", gate2.DiskWrites)
@@ -268,38 +252,24 @@ func TestRuntime_EditRejected_And_Guards(t *testing.T) {
 	}}
 	h, err := NewScientificHarness(ctx, HarnessConfig{
 		VaultRoot: vault, SessionID: "s-reject", Model: llm, Doc: docClean, Gate: gate, Router: router,
+		ACIMode: ACILegacy,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	iter := h.Runner.Query(ctx, "edit replicates", adk.WithCheckPointID("cp-rt-reject"))
-	var toolIntID string
-	for {
-		ev, ok := iter.Next()
-		if !ok {
-			break
-		}
-		if ev.Err != nil {
-			t.Fatal(ev.Err)
-		}
-		if id := ExtractToolInterruptID(ev); id != "" {
-			toolIntID = id
-		}
-	}
-	resIter, err := h.Runner.ResumeWithParams(ctx, "cp-rt-reject", &adk.ResumeParams{
-		Targets: map[string]any{toolIntID: &ApprovalDecision{Approved: false}},
-	})
+	out1, err := h.RunTurn(ctx, "rt-reject", []*schema.Message{schema.UserMessage("edit replicates")}, time.Now())
 	if err != nil {
 		t.Fatal(err)
 	}
-	for {
-		ev, ok := resIter.Next()
-		if !ok {
-			break
-		}
-		if ev.Err != nil {
-			t.Fatal(ev.Err)
-		}
+	if out1.Checkpoint == nil {
+		t.Fatal("expected approval checkpoint")
+	}
+	out2, err := h.ResumeTurn(ctx, "rt-reject-resume", out1.Checkpoint, false, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out2.Checkpoint != nil {
+		t.Fatalf("unexpected second checkpoint: %+v", out2.Checkpoint)
 	}
 	if gate.DiskWrites != 0 {
 		t.Fatalf("expected 0 disk writes on reject, got %d", gate.DiskWrites)

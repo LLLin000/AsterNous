@@ -29,7 +29,7 @@ type Config struct {
 	OnDraftUpdated  func(*DraftWidget)
 }
 
-// Service implements the 12 Scientific ACI actions strictly backed by
+// Service implements the 13 Scientific ACI actions strictly backed by
 // AsterCore (asterdoc/astercmd/scimath/analysis), Host, and HarnessGate.
 type Service struct {
 	cfg Config

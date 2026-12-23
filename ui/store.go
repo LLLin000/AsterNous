@@ -427,11 +427,27 @@ func (s *ChatStore) AuthStore() *auth.Store {
 	return s.authStore
 }
 
+func tryCurrentUIContext() (ctx *ui.Context) {
+	defer func() {
+		if recover() != nil {
+			ctx = nil
+		}
+	}()
+	return ui.Current()
+}
+
 // BumpAuthVersion triggers reactive refresh of auth badges, model lock state, and settings count.
 func (s *ChatStore) BumpAuthVersion() {
-	if s.AuthVersion != nil {
-		s.AuthVersion.Set(s.AuthVersion.Peek() + 1)
+	if s.AuthVersion == nil {
+		return
 	}
+	if c := tryCurrentUIContext(); c != nil {
+		c.Post(func() {
+			s.AuthVersion.Set(s.AuthVersion.Peek() + 1)
+		})
+		return
+	}
+	s.AuthVersion.Set(s.AuthVersion.Peek() + 1)
 }
 
 // SetSkillsRegistry injects the skills registry used by /skills.

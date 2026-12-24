@@ -144,38 +144,32 @@ func (wl *WorkspaceLedger) save() error {
 }
 
 // BuildStaticPrefix constructs the byte-immutable cold system prefix for
-// KV-cache stability: L0 rules + Level 1 Skill index only (no timestamps,
-// hashes, dirty flags, or mutable workspace entries).
+// KV-cache stability. Unified 5-primitive guidance is now the sole prefix path.
 func BuildStaticPrefix(skillIndex string) string {
-	var b strings.Builder
-	b.WriteString("## L0 · AsterNous Scientific Harness Rules\n")
-	b.WriteString("Use the 4 orthogonal primitives (read, edit, calc, viz).\n")
-	b.WriteString("Never fabricate numbers, citations, DOIs, or RRIDs. Never do unit conversions mentally; use calc.\n")
-	b.WriteString("Read built-in workspace state via read (calendar://, pantry://, vivarium://, timer://, vault://index, cmd://list, cmd://describe/<id>); execute structured document commands in-process via edit command_id ops (never shell/CLI).\n")
-	b.WriteString("Use read(\"ledger://current\") and edit(uri=\"ledger://current\", ...) to track facts, constraints, evidence, candidates, open questions, and confirmed decisions; use viz(action=\"schema\") before composing complex scenes.\n")
-	if strings.TrimSpace(skillIndex) != "" {
-		b.WriteString("\n")
-		b.WriteString(strings.TrimSpace(skillIndex))
-		b.WriteByte('\n')
-	}
-	return b.String()
+	return BuildStaticPrefixWithACI(skillIndex)
 }
 
-// BuildStaticPrefixWithACI extends the byte-immutable cold prefix with
-// identical converged Scientific ACI tool guidance across unified/B/C/D arms
-// so KV-cache stability and tool descriptions never diverge.
+// BuildStaticPrefixWithACI constructs the byte-immutable cold prefix for the
+// converged 5-primitive orthogonal scientific tool surface so KV-cache
+// stability and tool descriptions never diverge across arms or models.
 func BuildStaticPrefixWithACI(skillIndex string) string {
 	var b strings.Builder
 	b.WriteString("## L0 · AsterNous Scientific Harness Rules\n")
-	b.WriteString("Use the converged orthogonal scientific tool surface (11 tools):\n")
-	b.WriteString("- Observation & Discovery: read (unified URI: asterml://current/{raw|objects|graph|schedule|assess|outline}, obj://<id>, scene://<id>, ledger://current, capability://search?q=..., agent://<id>, skill://index, source://search/{web|lit}?q=..., doi://, pmid://, vault://, cmd://list, calendar://, pantry://, vivarium://, timer://active)\n")
-	b.WriteString("- Plate & Groups (SC-01/07): create_plate (edge_blank PBS guard & deterministic layout), assign_samples (groups + well assignment)\n")
-	b.WriteString("- Quantitative Prep (SC-11/13/14, Draft-first): prepare_solution (1:N ratio or C1*V1=C2*V2), serial_dilution, calculate_seeding (hemocytometer + cell seeding)\n")
-	b.WriteString("- Analysis (SC-24/25/26/28): fit_standard_curve, analyze_readout (cck8/dose_response/qpcr/plate_heatmap)\n")
-	b.WriteString("- Atomic Mutation & Visualization: edit (unified HarnessGate: action='insert' | 'update' | 'ops' | 'ledger', auto-returns SciGraph diagnostics), viz (declarative scene IR)\n")
-	b.WriteString("- Isolated Research/Audit Subagent: delegate (read-only child loop returning structured JSON at agent://<id>)\n")
+	b.WriteString("Use the 5 orthogonal scientific primitives:\n")
+	b.WriteString("- read: unified URI read & discovery (asterml://current/{raw|objects|graph|schedule|assess|outline}, obj://<id>, scene://<id>, ledger://{current|open_questions|decisions|evidence|constraints|facts}, capability://search?q=..., agent://<id>, skill://{index|<name>}, source://search/{web|lit}?q=..., doi://, pmid://, pmc://, vault://, cmd://list, calendar://, pantry://, vivarium://, reagent://, timer://active, mcp://, rrid://, pubchem://, https://)\n")
+	b.WriteString("- edit: atomic document & ledger mutation via HarnessGate + Intent WAL (action='insert' | 'update' | 'ops' | 'ledger', auto-returns SciGraph diagnostics)\n")
+	b.WriteString("- compute: unified typed scientific computation & plate layout dispatched by action:\n")
+	b.WriteString("  * create_plate (SC-01/07): title, format, topology, direction, edge_blank, groups (commits via approval gate)\n")
+	b.WriteString("  * assign_samples (SC-01/07): plate_id, group_id/group_name, wells, role, samples, replicates, pinned_wells (commits via approval gate)\n")
+	b.WriteString("  * prepare_solution (SC-11, Draft-first): mode (ratio_dilution|c1v1|mass_conc|molarity), ratio_denom, volume_per_target_ul, target_count, overage_pct, plate_id, target_scope, stock_conc/unit, target_conc/unit, final_volume/unit, mw, commit\n")
+	b.WriteString("  * serial_dilution (SC-13, Draft-first): top_concentration, concentration_unit, dilution_factor, steps, volume_per_well_ul, replicates_per_concentration, dead_volume_per_step_ul, include_zero, mode, commit\n")
+	b.WriteString("  * calculate_seeding (SC-14, Draft-first): target_well_count/plate_id, target_cells_per_well, volume_per_well_ul, overage_pct, actual_stock_cells_per_ml, square_counts, dead_counts, dilution_factor, commit\n")
+	b.WriteString("  * fit_standard_curve (SC-25, Draft-first): model (ols|wls_1_x|wls_1_x2|4pl), conc_unit, standards, unknowns, commit\n")
+	b.WriteString("  * analyze_readout (SC-24/26/28, read-only): kind (cck8|dose_response|qpcr|plate_heatmap), data_table_id/cells/dose_points, control_group, blank_mode, sample_linkage, target_gene, reference_gene\n")
+	b.WriteString("- viz: declarative interactive scene IR (catalog, schema, compose, patch, compile_to, get, patch_ir)\n")
+	b.WriteString("- delegate: isolated read-only subagent reusing the loop and persisting structured JSON at agent://<id>\n")
 	b.WriteString("Scientific Safety Rules:\n")
-	b.WriteString("1. Never fabricate numbers, citations, DOIs, RRIDs, or missing measurements (e.g. cell count); calculate_seeding returns draft_waiting_input when stock density is unknown.\n")
+	b.WriteString("1. Never fabricate numbers, citations, DOIs, RRIDs, or missing measurements (e.g. cell count); compute(action='calculate_seeding') returns draft_waiting_input when stock density is unknown.\n")
 	b.WriteString("2. Never clamp negative diluent volumes or out-of-range standard curve unknowns; report blocked/out-of-range diagnostics explicitly.\n")
 	b.WriteString("3. Never coerce missing, invalid, undetected, or excluded wells to 0.\n")
 	b.WriteString("4. Respect LOCKED_RECORDED_DATA, PINNED_WELLS_LOCKED, AMBIGUOUS_OBJECT (ask/list candidates instead of guessing), and ModeLab blocks.\n")

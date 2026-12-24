@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"strconv"
 	"strings"
 )
 
@@ -101,39 +102,312 @@ func (r *Router) readWebURL(ctx context.Context, rawURL string, o ReadOptions) (
 		title = rawURL
 	}
 	readable, ratio := ProbeTextReadability(text)
+	extra := map[string]any{
+		"content_type": ct,
+		"readable":     readable,
+		"pua_ratio":    ratio,
+	}
+	if meta := ExtractMetaTags(body); len(meta) > 0 {
+		extra["meta"] = meta
+	}
+	if products := ExtractJSONLDProducts(body); len(products) > 0 {
+		extra["jsonld_products"] = products
+	}
+	var excerpt string
+	if profile := ExtractReagentFromHTML(body, rawURL); reagentMeaningfulFieldCount(profile) >= 2 {
+		extra["reagent_profile"] = profile
+		if summary := formatReagentProfileSummary(profile); summary != "" {
+			excerpt = "[Reagent Profile]\n" + summary
+			if text != "" {
+				excerpt += "\n\n" + truncateRunes(text, DefaultExcerpt)
+			}
+		}
+	}
 	rec := &SourceRecord{
 		URI:       rawURL,
 		Kind:      "web_article",
 		Trust:     TrustUntrustedExternal,
 		FetchedAt: nowUTC(),
 		Title:     title,
-		Metadata: Metadata{Extra: map[string]any{
-			"content_type": ct,
-			"readable":     readable,
-			"pua_ratio":    ratio,
-		}},
-		FullText: text,
+		Excerpt:   excerpt,
+		Metadata:  Metadata{Extra: extra},
+		FullText:  text,
 	}
 	return r.finish(rec, o)
+}
+
+func reagentMeaningfulFieldCount(p ReagentProfile) int {
+	n := 0
+	if p.CatalogNo != "" {
+		n++
+	}
+	if p.CAS != "" {
+		n++
+	}
+	if p.RRID != "" {
+		n++
+	}
+	if p.StorageTemp != "" {
+		n++
+	}
+	if p.PackQty > 0 && p.PackUnit != "" {
+		n++
+	}
+	if p.MolecularWeight != "" {
+		n++
+	}
+	if p.MolecularFormula != "" {
+		n++
+	}
+	if p.ShelfLifeDays > 0 {
+		n++
+	}
+	if p.LotNo != "" {
+		n++
+	}
+	if p.ExpiresOn != "" {
+		n++
+	}
+	return n
+}
+
+func formatReagentProfileSummary(p ReagentProfile) string {
+	var lines []string
+	if p.Name != "" {
+		lines = append(lines, "Name: "+p.Name)
+	}
+	if p.Vendor != "" {
+		lines = append(lines, "Vendor: "+p.Vendor)
+	}
+	if p.CatalogNo != "" {
+		lines = append(lines, "CatalogNo: "+p.CatalogNo)
+	}
+	if p.CAS != "" {
+		lines = append(lines, "CAS: "+p.CAS)
+	}
+	if p.RRID != "" {
+		lines = append(lines, "RRID: "+p.RRID)
+	}
+	if p.MolecularFormula != "" {
+		lines = append(lines, "Formula: "+p.MolecularFormula)
+	}
+	if p.MolecularWeight != "" {
+		lines = append(lines, "MW: "+p.MolecularWeight)
+	}
+	if p.StorageTemp != "" {
+		st := p.StorageTemp
+		if p.LightSensitive {
+			st += " (light-sensitive)"
+		}
+		lines = append(lines, "StorageTemp: "+st)
+	} else if p.LightSensitive {
+		lines = append(lines, "LightSensitive: true")
+	}
+	if p.PackQty > 0 && p.PackUnit != "" {
+		pack := strconv.FormatFloat(p.PackQty, 'f', -1, 64) + " " + p.PackUnit
+		if p.VolumeNote != "" {
+			pack += " (" + p.VolumeNote + ")"
+		}
+		lines = append(lines, "PackQty: "+pack)
+	}
+	if p.ShelfLifeDays > 0 {
+		lines = append(lines, fmt.Sprintf("ShelfLife: %d days", p.ShelfLifeDays))
+	}
+	if p.LotNo != "" {
+		lines = append(lines, "LotNo: "+p.LotNo)
+	}
+	if p.ExpiresOn != "" {
+		lines = append(lines, "ExpiresOn: "+p.ExpiresOn)
+	}
+	if p.SourceLabel != "" {
+		lines = append(lines, "SourceLabel: "+p.SourceLabel)
+	}
+	lines = append(lines, fmt.Sprintf("FromCache: %t", p.FromCache))
+	if p.Notice != "" {
+		lines = append(lines, "Notice: "+p.Notice)
+	}
+	return strings.Join(lines, "\n")
 }
 
 // --- Stdlib HTML fallback extractor -------------------------------------------
 
 var (
-	reScriptStyle = regexp.MustCompile(`(?is)<script.*?</script>|<style.*?</style>`)
-	reTitleTag    = regexp.MustCompile(`(?is)<title[^>]*>(.*?)</title>`)
+	reScriptStyle  = regexp.MustCompile(`(?is)<script.*?</script>|<style.*?</style>`)
+	reJSONLDScript = regexp.MustCompile(`(?is)<script\b[^>]*type\s*=\s*["']?application/ld\+json["']?[^>]*>(.*?)</script>`)
+	reMetaTag      = regexp.MustCompile(`(?is)<meta\b[^>]*>`)
+	reHTMLAttr     = regexp.MustCompile(`(?is)([a-zA-Z_:][a-zA-Z0-9_.:-]*)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>` + "`" + `]+))`)
+	reTitleTag     = regexp.MustCompile(`(?is)<title[^>]*>(.*?)</title>`)
 )
 
-// DefaultHTMLExtract is the stdlib fallback extractor: drop script/style
-// blocks, take the <title>, strip remaining tags, unescape entities, and
-// collapse whitespace. Plug a richer extractor (e.g. trafilatura) in via
-// RouterConfig.HTMLExtractor when available.
+// ExtractJSONLDBlocks extracts raw JSON payloads from <script type="application/ld+json">
+// tags BEFORE script stripping removes them.
+func ExtractJSONLDBlocks(htmlBytes []byte) []string {
+	matches := reJSONLDScript.FindAllSubmatch(htmlBytes, -1)
+	if len(matches) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(matches))
+	for _, m := range matches {
+		raw := strings.TrimSpace(string(m[1]))
+		if raw == "" {
+			continue
+		}
+		// Strip optional HTML comment or CDATA wrappers used by legacy CMS templates.
+		raw = strings.TrimPrefix(raw, "<!--")
+		raw = strings.TrimSuffix(raw, "-->")
+		raw = strings.TrimPrefix(strings.TrimSpace(raw), "<![CDATA[")
+		raw = strings.TrimSuffix(strings.TrimSpace(raw), "]]>")
+		raw = strings.TrimSpace(raw)
+		if raw == "" {
+			continue
+		}
+		if !json.Valid([]byte(raw)) {
+			if unesc := strings.TrimSpace(html.UnescapeString(raw)); json.Valid([]byte(unesc)) {
+				raw = unesc
+			}
+		}
+		out = append(out, raw)
+	}
+	return out
+}
+
+// ExtractJSONLDProducts parses JSON-LD blocks and returns all schema.org/Product
+// objects found at top level, inside arrays, or inside @graph collections.
+func ExtractJSONLDProducts(htmlBytes []byte) []map[string]any {
+	blocks := ExtractJSONLDBlocks(htmlBytes)
+	if len(blocks) == 0 {
+		return nil
+	}
+	var products []map[string]any
+	var collect func(v any)
+	collect = func(v any) {
+		switch node := v.(type) {
+		case map[string]any:
+			if isSchemaProductType(node["@type"]) {
+				products = append(products, node)
+			}
+			if g, ok := node["@graph"]; ok {
+				collect(g)
+			}
+			if mainEntity, ok := node["mainEntity"]; ok {
+				collect(mainEntity)
+			}
+		case []any:
+			for _, item := range node {
+				collect(item)
+			}
+		}
+	}
+	for _, raw := range blocks {
+		var parsed any
+		if err := json.Unmarshal([]byte(raw), &parsed); err != nil {
+			continue
+		}
+		collect(parsed)
+	}
+	return products
+}
+
+func isSchemaProductType(t any) bool {
+	check := func(s string) bool {
+		s = strings.ToLower(strings.TrimSpace(s))
+		s = strings.TrimPrefix(s, "https://schema.org/")
+		s = strings.TrimPrefix(s, "http://schema.org/")
+		return s == "product" || s == "individualproduct" || s == "productmodel" || s == "chemicalsubstance"
+	}
+	switch v := t.(type) {
+	case string:
+		return check(v)
+	case []any:
+		for _, item := range v {
+			if s, ok := item.(string); ok && check(s) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// ExtractMetaTags extracts OpenGraph (og:*), product:*, twitter:*, and
+// description <meta> tag values BEFORE script/tag stripping removes them.
+func ExtractMetaTags(htmlBytes []byte) map[string]string {
+	tags := reMetaTag.FindAll(htmlBytes, -1)
+	if len(tags) == 0 {
+		return nil
+	}
+	out := make(map[string]string)
+	for _, tag := range tags {
+		attrs := parseHTMLAttrs(string(tag))
+		key := strings.ToLower(strings.TrimSpace(attrs["property"]))
+		if key == "" {
+			key = strings.ToLower(strings.TrimSpace(attrs["name"]))
+		}
+		if key == "" {
+			continue
+		}
+		if !strings.HasPrefix(key, "og:") &&
+			!strings.HasPrefix(key, "product:") &&
+			!strings.HasPrefix(key, "twitter:") &&
+			key != "description" &&
+			key != "keywords" {
+			continue
+		}
+		val := collapseSpaces(html.UnescapeString(strings.TrimSpace(attrs["content"])))
+		if val == "" {
+			continue
+		}
+		if _, exists := out[key]; !exists {
+			out[key] = val
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func parseHTMLAttrs(tag string) map[string]string {
+	matches := reHTMLAttr.FindAllStringSubmatch(tag, -1)
+	attrs := make(map[string]string, len(matches))
+	for _, m := range matches {
+		name := strings.ToLower(m[1])
+		val := m[2]
+		if val == "" && m[3] != "" {
+			val = m[3]
+		} else if val == "" && m[4] != "" {
+			val = m[4]
+		}
+		attrs[name] = val
+	}
+	return attrs
+}
+
+// DefaultHTMLExtract is the stdlib fallback extractor: preserve JSON-LD and
+// OpenGraph/description meta tags before dropping script/style blocks, take
+// the <title> (falling back to og:title), strip remaining tags, unescape
+// entities, and collapse whitespace. Plug a richer extractor (e.g. trafilatura)
+// in via RouterConfig.HTMLExtractor when available.
 func DefaultHTMLExtract(htmlBytes []byte, pageURL string) (title, text string, err error) {
+	meta := ExtractMetaTags(htmlBytes)
+	_ = ExtractJSONLDBlocks(htmlBytes) // extracted before reScriptStyle strips <script>
+
 	s := reScriptStyle.ReplaceAllString(string(htmlBytes), " ")
 	if m := reTitleTag.FindStringSubmatch(s); m != nil {
 		title = collapseSpaces(html.UnescapeString(stripHTMLTags(m[1])))
 	}
+	if title == "" && meta != nil {
+		if og := meta["og:title"]; og != "" {
+			title = og
+		}
+	}
 	text = collapseSpaces(html.UnescapeString(stripHTMLTags(s)))
+	if text == "" && meta != nil {
+		if desc := meta["og:description"]; desc != "" {
+			text = desc
+		} else if desc := meta["description"]; desc != "" {
+			text = desc
+		}
+	}
 	return title, text, nil
 }
 

@@ -193,11 +193,7 @@ func NewScientificHarness(ctx context.Context, cfg HarnessConfig) (*ScientificHa
 	}
 	instr := cfg.Instruction
 	if instr == "" {
-		if cfg.ACIMode.IsLegacy() {
-			instr = BuildStaticPrefix(skillIdx)
-		} else {
-			instr = BuildStaticPrefixWithACI(skillIdx)
-		}
+		instr = BuildStaticPrefixWithACI(skillIdx)
 	}
 
 	approvalMode := ResolveApprovalMode(cfg.ApprovalMode, cfg.AlwaysAskEdit, cfg.AutoApproveEdit)
@@ -232,47 +228,42 @@ func NewScientificHarness(ctx context.Context, cfg HarnessConfig) (*ScientificHa
 	tt := &toolTelemetry{Bus: bus, Doom: doom, Budget: budget, Trace: trace}
 	viz := &VizTool{Viz: effectiveHost.Viz}
 
-	var aciSvc *aci.Service
-	var draftStore *aci.DraftStore
-	var aciHooks *aci.TelemetryHooks
-	if !cfg.ACIMode.IsLegacy() {
-		draftStore, err = aci.OpenDraftStore(cfg.VaultRoot, sid)
-		if err != nil {
-			return nil, err
-		}
-		advisor := cfg.Advisor
-		switch cfg.ACIMode {
-		case ACIKeyword:
-			if advisor == nil {
-				advisor = aci.KeywordAdvisor{}
-			}
-		case ACINLRouter:
-			// Reserve KeywordAdvisor strictly for ACIKeyword; if ONNX advisor is
-			// nil or unavailable, degrade cleanly to no advisor.
-			if advisor != nil && !advisor.Available() {
-				advisor = nil
-			}
-		}
-		aciHooks = &aci.TelemetryHooks{
-			Bus:        bus,
-			Doom:       doom,
-			Budget:     budget,
-			Trace:      trace,
-			ActiveTurn: tt.activeTurn,
-		}
-		aciSvc = aci.NewService(aci.Config{
-			Host:            effectiveHost,
-			Doc:             cfg.Doc,
-			Gate:            cfg.Gate,
-			Drafts:          draftStore,
-			Advisor:         advisor,
-			ActiveSelection: cfg.ActiveSelection,
-			SessionID:       sid,
-			AlwaysAskEdit:   cfg.AlwaysAskEdit,
-			AutoApproveEdit: cfg.AutoApproveEdit,
-			OnDraftUpdated:  aciHooks.PublishDraftWidget,
-		})
+	draftStore, err := aci.OpenDraftStore(cfg.VaultRoot, sid)
+	if err != nil {
+		return nil, err
 	}
+	advisor := cfg.Advisor
+	switch cfg.ACIMode {
+	case ACIKeyword:
+		if advisor == nil {
+			advisor = aci.KeywordAdvisor{}
+		}
+	case ACINLRouter:
+		// Reserve KeywordAdvisor strictly for ACIKeyword; if ONNX advisor is
+		// nil or unavailable, degrade cleanly to no advisor.
+		if advisor != nil && !advisor.Available() {
+			advisor = nil
+		}
+	}
+	aciHooks := &aci.TelemetryHooks{
+		Bus:        bus,
+		Doom:       doom,
+		Budget:     budget,
+		Trace:      trace,
+		ActiveTurn: tt.activeTurn,
+	}
+	aciSvc := aci.NewService(aci.Config{
+		Host:            effectiveHost,
+		Doc:             cfg.Doc,
+		Gate:            cfg.Gate,
+		Drafts:          draftStore,
+		Advisor:         advisor,
+		ActiveSelection: cfg.ActiveSelection,
+		SessionID:       sid,
+		AlwaysAskEdit:   cfg.AlwaysAskEdit,
+		AutoApproveEdit: cfg.AutoApproveEdit,
+		OnDraftUpdated:  aciHooks.PublishDraftWidget,
+	})
 
 	store := tx.NewDiskCheckPointStore(cfg.VaultRoot)
 	h := &ScientificHarness{
@@ -300,11 +291,7 @@ func NewScientificHarness(ctx context.Context, cfg HarnessConfig) (*ScientificHa
 		maxIterations: maxIterations,
 		telemetry:     tt,
 	}
-	if cfg.ACIMode.IsLegacy() {
-		h.Tools = buildLegacyTools(h, cfg, effectiveHost, reg, mcpReg)
-	} else {
-		h.Tools = buildUnifiedTools(h, cfg, effectiveHost, reg, mcpReg)
-	}
+	h.Tools = buildUnifiedTools(h, cfg, effectiveHost, reg, mcpReg)
 	return h, nil
 }
 

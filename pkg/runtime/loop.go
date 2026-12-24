@@ -408,8 +408,15 @@ func executeSingleTool(
 	}
 
 	tl, ok := toolByName[toolName]
+	if !ok && isLegacyComputeAlias(toolName) {
+		if computeTool, hasCompute := toolByName["compute"]; hasCompute {
+			tl = computeTool
+			ok = true
+			argsJSON = injectComputeAction(toolName, argsJSON)
+		}
+	}
 	if !ok {
-		err := codedErr("UNKNOWN_TOOL", fmt.Sprintf("unknown tool %q", toolName), "call read(\"capability://search\") or use a declared tool")
+		err := codedErr("UNKNOWN_TOOL", fmt.Sprintf("unknown tool %q", toolName), "call read(\"capability://search\") or use one of the 5 primitives: read, edit, compute, viz, delegate")
 		txt, _ := recordToolOutcome(cfg, toolName, callID, argsJSON, time.Now(), "", false, err)
 		return batchToolResult{callID: callID, toolName: toolName, content: txt}, nil, true
 	}

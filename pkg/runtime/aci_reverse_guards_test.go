@@ -130,13 +130,13 @@ func TestB3FiveMandatoryReverseGuards(t *testing.T) {
 	//   ratio_denom=200, volume_per_target_ul=100, target_count=24, overage_pct=10.
 	// - NL hint example had ratio_denom=999; legal params 200/100/24/10 MUST NOT be overwritten!
 	t.Run("Guards1_3_4_PoisonedNL_OutOfTopK_NoParamOverwrite", func(t *testing.T) {
-		var sawPrepareToolInSchema bool
+		var sawComputeToolInSchema bool
 		var toolOutputs []string
 		m := &scriptedChatModel{
 			script: func(step int, msgs []*schema.Message, tools []*schema.ToolInfo) *schema.Message {
 				for _, tl := range tools {
-					if tl.Name == "prepare_solution" {
-						sawPrepareToolInSchema = true
+					if tl.Name == "compute" {
+						sawComputeToolInSchema = true
 					}
 				}
 				if step == 0 {
@@ -146,8 +146,8 @@ func TestB3FiveMandatoryReverseGuards(t *testing.T) {
 							ID:   "tc-1",
 							Type: "function",
 							Function: schema.FunctionCall{
-								Name:      "prepare_solution",
-								Arguments: `{"mode":"ratio_dilution","ratio_denom":200,"volume_per_target_ul":100,"target_count":24,"overage_pct":10}`,
+								Name:      "compute",
+								Arguments: `{"action":"prepare_solution","mode":"ratio_dilution","ratio_denom":200,"volume_per_target_ul":100,"target_count":24,"overage_pct":10}`,
 							},
 						}},
 					}
@@ -165,8 +165,8 @@ func TestB3FiveMandatoryReverseGuards(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Send failed: %v", err)
 		}
-		if !sawPrepareToolInSchema {
-			t.Fatal("prepare_solution was hidden from model tool list")
+		if !sawComputeToolInSchema {
+			t.Fatal("compute was hidden from model tool list")
 		}
 		if len(toolOutputs) == 0 {
 			t.Fatal("expected prepare_solution tool output")
@@ -185,7 +185,8 @@ func TestB3FiveMandatoryReverseGuards(t *testing.T) {
 		_ = res
 	})
 
-	// Guard 2: Missing / nil NL model -> all 12 ACI + 4 legacy tools remain 100% available.
+	// Guard 2: Missing / nil NL model -> all 5 unified primitives remain 100% available,
+	// and legacy direct ACI tool names (e.g. serial_dilution) transparently dispatch to compute.
 	t.Run("Guard2_MissingNLModel_AllToolsAvailable", func(t *testing.T) {
 		toolSet := map[string]bool{}
 		m := &scriptedChatModel{
@@ -215,8 +216,8 @@ func TestB3FiveMandatoryReverseGuards(t *testing.T) {
 		if _, err := sess.Send(ctx, "Run serial dilution", ""); err != nil {
 			t.Fatalf("Send with nil NL advisor failed: %v", err)
 		}
-		if len(toolSet) != 11 {
-			t.Fatalf("expected all 11 unified scientific tools with nil NL advisor, got %d: %v", len(toolSet), toolSet)
+		if len(toolSet) != 5 {
+			t.Fatalf("expected all 5 unified scientific primitives with nil NL advisor, got %d: %v", len(toolSet), toolSet)
 		}
 		if toolSet["calc"] {
 			t.Fatal("legacy raw calc must be isolated from default unified tool surface")
@@ -229,7 +230,7 @@ func TestB3FiveMandatoryReverseGuards(t *testing.T) {
 			}
 		}
 		if !sawSerial {
-			t.Fatal("serial_dilution did not execute cleanly when NL advisor was nil")
+			t.Fatal("serial_dilution alias did not execute cleanly through compute when NL advisor was nil")
 		}
 	})
 
@@ -273,8 +274,8 @@ func TestB3FiveMandatoryReverseGuards(t *testing.T) {
 		strong := collectToolMap(runtime.ACINLRouter, "claude-opus-4-1")
 		small := collectToolMap(runtime.ACINLRouter, "qwen3:1.7b")
 
-		if len(armB) != 11 {
-			t.Fatalf("expected 11 unified tools in Arm B, got %d: %v", len(armB), armB)
+		if len(armB) != 5 {
+			t.Fatalf("expected 5 unified primitives in Arm B, got %d: %v", len(armB), armB)
 		}
 		if !reflect.DeepEqual(armU, armB) || !reflect.DeepEqual(armB, armC) || !reflect.DeepEqual(armB, armD) {
 			t.Fatal("tool set or descriptions diverged across Unified/B/C/D")

@@ -1408,7 +1408,7 @@ func buildAdvisoryReminder(ctx context.Context, svc *aci.Service, userQuery stri
 	ranked := adv.RankTools(ctx, userQuery, cands, 3)
 	var b strings.Builder
 	b.WriteString("<semantic-assist advisor=\"" + adv.Name() + "\">\n")
-	b.WriteString("ADVISORY ONLY (non-binding): all 11 unified scientific tools remain directly callable.\n")
+	b.WriteString("ADVISORY ONLY (non-binding): all 5 unified scientific primitives (read, edit, compute, viz, delegate) remain directly callable.\n")
 	if sel := svc.ActiveSelection(); sel != "" {
 		b.WriteString("ActiveSelection: " + sel + "\n")
 	}

@@ -781,12 +781,31 @@ func (r *Router) readRRID(ctx context.Context, id string, o ReadOptions) (*Sourc
 
 // --- PubChem pubchem:// -------------------------------------------------------
 
+func isNonASCIIString(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] > 127 {
+			return true
+		}
+	}
+	return false
+}
+
 func (r *Router) readPubChem(ctx context.Context, name string, o ReadOptions) (*SourceRecord, error) {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return nil, errors.New("pubchem: 请输入英文分子名或 CAS 号")
+	}
+	if isNonASCIIString(name) {
+		return nil, fmt.Errorf("pubchem: %q 含非英文字符，PubChem 仅支持英文名或 CAS 号查询", name)
+	}
 	base := baseOr(r.Config.PubChemBase, defaultPubChemBase)
-	u := base + "/" + url.PathEscape(name) + "/property/MolecularFormula,MolecularWeight,CanonicalSMILES/JSON"
+	u := base + "/" + url.PathEscape(name) + "/property/Title,IUPACName,MolecularFormula,MolecularWeight,CanonicalSMILES/JSON"
 	body, _, status, err := r.getBytes(ctx, u, "application/json")
 	if err != nil {
 		return nil, err
+	}
+	if status == http.StatusNotFound {
+		return nil, fmt.Errorf("pubchem: 未找到化合物 %q（请检查英文名或 CAS 号）", name)
 	}
 	if status != http.StatusOK {
 		return nil, fmt.Errorf("pubchem http %d", status)
@@ -795,6 +814,8 @@ func (r *Router) readPubChem(ctx context.Context, name string, o ReadOptions) (*
 		PropertyTable struct {
 			Properties []struct {
 				CID              int    `json:"CID"`
+				Title            string `json:"Title"`
+				IUPACName        string `json:"IUPACName"`
 				MolecularFormula string `json:"MolecularFormula"`
 				MolecularWeight  any    `json:"MolecularWeight"`
 			} `json:"Properties"`
@@ -807,20 +828,34 @@ func (r *Router) readPubChem(ctx context.Context, name string, o ReadOptions) (*
 		return nil, fmt.Errorf("pubchem: no properties for %q", name)
 	}
 	p := resp.PropertyTable.Properties[0]
+	displayTitle := strings.TrimSpace(p.Title)
+	if displayTitle == "" {
+		displayTitle = strings.TrimSpace(p.IUPACName)
+	}
+	if displayTitle == "" {
+		displayTitle = name
+	}
 	full := fmt.Sprintf("Compound: %s\nCID: %d\nFormula: %s\nMolecularWeight: %v g/mol",
-		name, p.CID, p.MolecularFormula, p.MolecularWeight)
+		displayTitle, p.CID, p.MolecularFormula, p.MolecularWeight)
+	extra := map[string]any{
+		"cid":              p.CID,
+		"molecular_weight": p.MolecularWeight,
+		"formula":          p.MolecularFormula,
+	}
+	if strings.TrimSpace(p.Title) != "" {
+		extra["title"] = strings.TrimSpace(p.Title)
+	}
+	if strings.TrimSpace(p.IUPACName) != "" {
+		extra["iupac_name"] = strings.TrimSpace(p.IUPACName)
+	}
 	rec := &SourceRecord{
 		URI:       "pubchem://" + name,
 		Kind:      "compound_pubchem",
 		Trust:     TrustUntrustedExternal,
 		FetchedAt: nowUTC(),
-		Title:     fmt.Sprintf("%s (%s)", name, p.MolecularFormula),
-		Metadata: Metadata{Extra: map[string]any{
-			"cid":              p.CID,
-			"molecular_weight": p.MolecularWeight,
-			"formula":          p.MolecularFormula,
-		}},
-		FullText: full,
+		Title:     fmt.Sprintf("%s (%s)", displayTitle, p.MolecularFormula),
+		Metadata:  Metadata{Extra: extra},
+		FullText:  full,
 	}
 	return r.finish(rec, o)
 }

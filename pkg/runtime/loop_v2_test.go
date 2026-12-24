@@ -367,8 +367,8 @@ func TestV2_ZeroValueDefaultIsUnified_LegacyIsExplicit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(hDefault.Tools) != 11 {
-		t.Fatalf("zero-value ACIMode must default to 11 unified scientific tools, got %d", len(hDefault.Tools))
+	if len(hDefault.Tools) != 5 {
+		t.Fatalf("zero-value ACIMode must default to 5 unified scientific primitives, got %d", len(hDefault.Tools))
 	}
 	names := map[string]bool{}
 	for _, tl := range hDefault.Tools {
@@ -377,10 +377,13 @@ func TestV2_ZeroValueDefaultIsUnified_LegacyIsExplicit(t *testing.T) {
 	if names["calc"] {
 		t.Fatal("legacy raw calc must NOT be in default unified toolset")
 	}
-	if !names["delegate"] || !names["read"] || !names["edit"] || !names["prepare_solution"] {
-		t.Fatalf("missing expected unified tools: %v", names)
+	for _, want := range []string{"read", "edit", "compute", "viz", "delegate"} {
+		if !names[want] {
+			t.Fatalf("missing expected unified primitive %q in %v", want, names)
+		}
 	}
 
+	// Deprecated ACILegacy alias now resolves to the exact same 5-primitive unified surface.
 	hLegacy, err := NewScientificHarness(context.Background(), HarnessConfig{
 		VaultRoot: vault, SessionID: "s-leg", Model: &hookScriptModel{handler: func(_ int, _ []*schema.Message) *schema.Message { return schema.AssistantMessage("ok", nil) }},
 		Doc: doc, Gate: gate, Router: router, ACIMode: ACILegacy,
@@ -388,8 +391,8 @@ func TestV2_ZeroValueDefaultIsUnified_LegacyIsExplicit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(hLegacy.Tools) != 4 {
-		t.Fatalf("explicit ACILegacy must have exactly 4 primitive tools, got %d", len(hLegacy.Tools))
+	if len(hLegacy.Tools) != 5 {
+		t.Fatalf("deprecated ACILegacy alias must map to the 5 unified primitives, got %d", len(hLegacy.Tools))
 	}
 }
 

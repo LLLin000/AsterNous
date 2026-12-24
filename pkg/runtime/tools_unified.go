@@ -69,20 +69,14 @@ func (s *AgentStore) ListIDs() []string {
 	return out
 }
 
-// buildUnifiedTools constructs the converged 11-tool orthogonal scientific
-// tool surface (legacy raw calc is isolated strictly in ACILegacy mode):
+// buildUnifiedTools constructs the converged 5-primitive orthogonal scientific
+// tool surface:
 //
-//  1. read               (unified URI namespace: asterml/obj/scene/viz/ledger/skill/source/capability/agent/cmd/calendar/pantry/vivarium/timer/vault/doi/pmid/pmc/mcp/rrid/pubchem/https)
-//  2. edit               (unified atomic doc edit: ops, ledger://current, insert, update -> single HarnessGate + post-write SciGraph diagnostics)
-//  3. viz                (declarative scene IR)
-//  4. create_plate       (SC-01/07)
-//  5. assign_samples     (SC-01/07)
-//  6. prepare_solution   (SC-11, Draft-first)
-//  7. serial_dilution    (SC-13, Draft-first)
-//  8. calculate_seeding  (SC-14, Draft-first)
-//  9. fit_standard_curve (SC-25, Draft-first)
-// 10. analyze_readout    (SC-24/26/28)
-// 11. delegate           (first-class read-only subagent reusing runLoop)
+//  1. read     (unified URI namespace: asterml/obj/scene/viz/ledger/skill/source/capability/agent/cmd/calendar/pantry/vivarium/reagent/timer/vault/doi/pmid/pmc/mcp/rrid/pubchem/https)
+//  2. edit     (unified atomic doc edit: ops, ledger://current, insert, update -> single HarnessGate + post-write SciGraph diagnostics)
+//  3. compute  (unified typed scientific ACI computation & layout dispatched by action: create_plate | assign_samples | prepare_solution | serial_dilution | calculate_seeding | fit_standard_curve | analyze_readout)
+//  4. viz      (declarative scene IR)
+//  5. delegate (first-class read-only subagent reusing runLoop)
 func buildUnifiedTools(h *ScientificHarness, cfg HarnessConfig, effectiveHost *host.Host, reg *skills.Registry, mcpReg *mcp.Registry) []LoopTool {
 	readTool := &ReadTool{
 		Router:          cfg.Router,
@@ -112,161 +106,11 @@ func buildUnifiedTools(h *ScientificHarness, cfg HarnessConfig, effectiveHost *h
 
 	readInfo, _ := readTool.Info(context.Background())
 	if readInfo != nil {
-		readInfo.Desc = "Unified read over ALL AsterLab URIs and scientific workspace discovery: asterml://current/{raw|objects|graph|schedule|assess|outline}, obj://<id|?q=...>, scene://<id>, viz://<id>, ledger://{current|open_questions|decisions|evidence|constraints|facts}, capability://search?q=...&wave=...&component=..., agent://<id>, skill://{index|<name>}, source://search/{web|lit}?q=..., doi://<doi>, pmid://<pmid>, pmc://<pmcid>, vault://{relpath|index}, cmd://{list|describe/<id>}, calendar://..., pantry://..., vivarium://..., timer://active, mcp://..., rrid://..., pubchem://..., https://..."
+		readInfo.Desc = "Unified read over ALL AsterLab URIs and scientific workspace discovery: asterml://current/{raw|objects|graph|schedule|assess|outline}, obj://<id|?q=...>, scene://<id>, viz://<id>, ledger://{current|open_questions|decisions|evidence|constraints|facts}, capability://search?q=...&wave=...&component=..., agent://<id>, skill://{index|<name>}, source://search/{web|lit}?q=..., doi://<doi>, pmid://<pmid>, pmc://<pmcid>, vault://{relpath|index}, cmd://{list|describe/<id>}, calendar://..., pantry://..., vivarium://..., reagent://..., timer://active, mcp://..., rrid://..., pubchem://..., https://..."
 	}
 
 	vizInfo, _ := vizTool.Info(context.Background())
 	editInfo := unifiedEditToolInfo()
-
-	// Helper to read catalog descriptions cleanly from pkg/aci.
-	descByName := map[string]string{}
-	for _, entry := range aci.ToolCatalog() {
-		descByName[entry.ToolName] = entry.Description
-	}
-
-	// Build Eino ToolInfo map for ACI tools by reusing aci.BuildTools schemas.
-	aciInfo := map[string]*schema.ToolInfo{}
-	for _, bt := range aci.BuildTools(h.ACI, nil) {
-		if info, err := bt.Info(context.Background()); err == nil && info != nil {
-			aciInfo[info.Name] = info
-		}
-	}
-
-	makeACIReadTool := func(name string, run func(ctx context.Context, argsJSON string) (aci.Response, error)) LoopTool {
-		return LoopTool{
-			Name:     name,
-			Info:     aciInfo[name],
-			ReadOnly: true,
-			Run: func(ctx context.Context, _ string, argsJSON string) (string, error) {
-				resp, err := run(ctx, argsJSON)
-				if err != nil {
-					return "", fmt.Errorf("[INVALID_ARGS] %w", err)
-				}
-				if resp.DraftWidget != nil && h.ACIHooks != nil && h.ACI != nil {
-					h.ACIHooks.PublishDraftWidget(resp.DraftWidget)
-				}
-				out := resp.ToModelResult().CompactJSON()
-				if !resp.OK && resp.Error != nil && resp.Status == aci.StatusError {
-					return out, fmt.Errorf("[%s] %s", resp.Error.Code, resp.Error.Message)
-				}
-				return out, nil
-			},
-		}
-	}
-
-	makeACIComputeTool := func(name string) LoopTool {
-		return LoopTool{
-			Name:       name,
-			Info:       aciInfo[name],
-			ReadOnly:   false,
-			MutatesDoc: true,
-			PrepareWrite: func(ctx context.Context, callID, argsJSON string) (*PendingWrite, error) {
-				var probe struct {
-					Commit bool `json:"commit"`
-				}
-				_ = json.Unmarshal([]byte(argsJSON), &probe)
-				if !probe.Commit {
-					// Draft-first path: run immediately in chat_draft mode without approval.
-					resp, err := h.ACI.RunComputeAction(ctx, name, argsJSON)
-					if err != nil {
-						return nil, fmt.Errorf("[INVALID_ARGS] %w", err)
-					}
-					if resp.DraftWidget != nil && h.ACIHooks != nil {
-						h.ACIHooks.PublishDraftWidget(resp.DraftWidget)
-					}
-					return &PendingWrite{ToolName: name, CallID: callID, ArgsJSON: argsJSON, BlockedOutput: resp.ToModelResult().CompactJSON()}, nil
-				}
-				pe, err := h.ACI.PrepareAction(ctx, name, argsJSON)
-				if err != nil {
-					return nil, err
-				}
-				if pe.Blocked != nil {
-					return &PendingWrite{ToolName: name, CallID: callID, ArgsJSON: argsJSON, BlockedOutput: pe.Blocked.ToModelResult().CompactJSON()}, nil
-				}
-				return &PendingWrite{
-					ToolName:       name,
-					CallID:         callID,
-					ArgsJSON:       argsJSON,
-					URI:            pe.URI,
-					ExpectedHash:   pe.ExpectedHash,
-					IdempotencyKey: pe.IdempotencyKey,
-					DiffPreview:    pe.DiffPreview,
-					IsComputeDraft: true,
-					IsACI:          true,
-					SkipApproval:   h.ACI.AutoApproveEdit(),
-				}, nil
-			},
-			CommitWrite: func(ctx context.Context, pw *PendingWrite) (string, error) {
-				resp, err := h.ACI.CommitPreparedAction(ctx, &aci.PreparedEdit{
-					Action:         pw.ToolName,
-					URI:            pw.URI,
-					ExpectedHash:   pw.ExpectedHash,
-					IdempotencyKey: pw.IdempotencyKey,
-					DiffPreview:    pw.DiffPreview,
-					ArgsJSON:       pw.ArgsJSON,
-					IsComputeDraft: true,
-				})
-				if err != nil {
-					return "", err
-				}
-				if resp.DraftWidget != nil && h.ACIHooks != nil {
-					h.ACIHooks.PublishDraftWidget(resp.DraftWidget)
-				}
-				return resp.ToModelResult().CompactJSON(), nil
-			},
-			DeclineWrite: func(_ context.Context, pw *PendingWrite) (string, error) {
-				return fmt.Sprintf(`{"ok":false,"status":"blocked","action":%q,"error":{"code":"DECLINED_BY_USER","message":"document write declined by user","hint":"kept as chat_draft without mutating formal document"}}`, pw.ToolName), nil
-			},
-		}
-	}
-
-	makeACIMutatingTool := func(name string) LoopTool {
-		return LoopTool{
-			Name:       name,
-			Info:       aciInfo[name],
-			ReadOnly:   false,
-			MutatesDoc: true,
-			PrepareWrite: func(ctx context.Context, callID, argsJSON string) (*PendingWrite, error) {
-				pe, err := h.ACI.PrepareAction(ctx, name, argsJSON)
-				if err != nil {
-					return nil, err
-				}
-				if pe.Blocked != nil {
-					return &PendingWrite{ToolName: name, CallID: callID, ArgsJSON: argsJSON, BlockedOutput: pe.Blocked.ToModelResult().CompactJSON()}, nil
-				}
-				return &PendingWrite{
-					ToolName:       name,
-					CallID:         callID,
-					ArgsJSON:       argsJSON,
-					URI:            pe.URI,
-					ExpectedHash:   pe.ExpectedHash,
-					IdempotencyKey: pe.IdempotencyKey,
-					DiffPreview:    pe.DiffPreview,
-					OpsJSON:        pe.OpsJSON,
-					IsACI:          true,
-					SkipApproval:   h.ACI.AutoApproveEdit(),
-				}, nil
-			},
-			CommitWrite: func(ctx context.Context, pw *PendingWrite) (string, error) {
-				resp, err := h.ACI.CommitPreparedAction(ctx, &aci.PreparedEdit{
-					Action:         pw.ToolName,
-					URI:            pw.URI,
-					ExpectedHash:   pw.ExpectedHash,
-					IdempotencyKey: pw.IdempotencyKey,
-					DiffPreview:    pw.DiffPreview,
-					OpsJSON:        pw.OpsJSON,
-					ArgsJSON:       pw.ArgsJSON,
-				})
-				if err != nil {
-					return "", err
-				}
-				return resp.ToModelResult().CompactJSON(), nil
-			},
-			DeclineWrite: func(_ context.Context, pw *PendingWrite) (string, error) {
-				return fmt.Sprintf(`{"ok":false,"status":"blocked","action":%q,"error":{"code":"DECLINED_BY_USER","message":"document write declined by user","hint":"no changes committed"}}`, pw.ToolName), nil
-			},
-		}
-	}
 
 	tools := []LoopTool{
 		{
@@ -278,6 +122,7 @@ func buildUnifiedTools(h *ScientificHarness, cfg HarnessConfig, effectiveHost *h
 			},
 		},
 		buildUnifiedEditTool(h, editTool, editInfo, cfg),
+		buildUnifiedComputeTool(h),
 		{
 			Name:     "viz",
 			Info:     vizInfo,
@@ -314,84 +159,266 @@ func buildUnifiedTools(h *ScientificHarness, cfg HarnessConfig, effectiveHost *h
 				return out, err
 			},
 		},
-		makeACIMutatingTool("create_plate"),
-		makeACIMutatingTool("assign_samples"),
-		makeACIComputeTool("prepare_solution"),
-		makeACIComputeTool("serial_dilution"),
-		makeACIComputeTool("calculate_seeding"),
-		makeACIComputeTool("fit_standard_curve"),
-		makeACIReadTool("analyze_readout", func(ctx context.Context, argsJSON string) (aci.Response, error) {
-			var req aci.AnalyzeReadoutReq
-			if err := json.Unmarshal([]byte(argsJSON), &req); err != nil {
-				return aci.Response{}, err
-			}
-			return h.ACI.AnalyzeReadout(ctx, req), nil
-		}),
 		buildDelegateTool(h, cfg, readTool),
 	}
 
-	_ = descByName
 	return tools
 }
 
-// buildLegacyTools builds the explicit historical 4-primitive tool surface
-// (read, calc, viz, edit) reserved strictly for historical benchmark tests.
-func buildLegacyTools(h *ScientificHarness, cfg HarnessConfig, effectiveHost *host.Host, reg *skills.Registry, mcpReg *mcp.Registry) []LoopTool {
-	readTool := &ReadTool{
-		Router:          cfg.Router,
-		Doc:             cfg.Doc,
-		Docs:            effectiveHost.Docs,
-		Viz:             effectiveHost.Viz,
-		Workspace:       effectiveHost.Workspace,
-		WorkspaceLedger: cfg.Workspace,
-		Skills:          reg,
-		MCP:             mcpReg,
-		SpillMaxByte:    16384,
+// isLegacyComputeAlias reports whether name is one of the 7 previously
+// top-level scientific ACI tool names now converged under compute(action=...).
+func isLegacyComputeAlias(name string) bool {
+	switch strings.TrimSpace(name) {
+	case "create_plate", "assign_samples",
+		"prepare_solution", "serial_dilution", "calculate_seeding", "fit_standard_curve",
+		"analyze_readout":
+		return true
+	default:
+		return false
 	}
-	calcTool := &CalcTool{Compute: effectiveHost.Compute}
-	vizTool := h.Viz
-	if vizTool != nil {
-		vizTool.Telemetry = nil
-	}
-	editTool := &EditTool{
-		Doc:             cfg.Doc,
-		Docs:            effectiveHost.Docs,
-		Gate:            cfg.Gate,
-		WorkspaceLedger: cfg.Workspace,
-		AlwaysAskEdit:   cfg.AlwaysAskEdit,
-		AutoApproveEdit: cfg.AutoApproveEdit,
-	}
-	readInfo, _ := readTool.Info(context.Background())
-	calcInfo, _ := calcTool.Info(context.Background())
-	vizInfo, _ := vizTool.Info(context.Background())
-	editInfo, _ := editTool.Info(context.Background())
+}
 
-	return []LoopTool{
-		{
-			Name:     "read",
-			Info:     readInfo,
-			ReadOnly: true,
-			Run: func(ctx context.Context, _ string, argsJSON string) (string, error) {
-				return runUnifiedRead(ctx, h, readTool, argsJSON)
-			},
+// injectComputeAction injects "action": action into a JSON arguments object if
+// absent so legacy direct tool-name calls route cleanly through compute.
+func injectComputeAction(action, argsJSON string) string {
+	trimmed := strings.TrimSpace(argsJSON)
+	if trimmed == "" || trimmed == "{}" {
+		b, _ := json.Marshal(map[string]string{"action": action})
+		return string(b)
+	}
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(trimmed), &obj); err != nil || obj == nil {
+		return argsJSON
+	}
+	if _, exists := obj["action"]; !exists {
+		ab, _ := json.Marshal(action)
+		obj["action"] = ab
+		if out, err := json.Marshal(obj); err == nil {
+			return string(out)
+		}
+	}
+	return argsJSON
+}
+
+func extractComputeAction(argsJSON string) (string, error) {
+	var probe struct {
+		Action string `json:"action"`
+	}
+	if err := json.Unmarshal([]byte(argsJSON), &probe); err != nil {
+		return "", codedErr("INVALID_ARGS", "malformed JSON arguments: "+err.Error(), "resend compute args as a JSON object with action")
+	}
+	act := strings.TrimSpace(probe.Action)
+	if !isLegacyComputeAlias(act) {
+		return "", codedErr("INVALID_ARGS", fmt.Sprintf("unsupported compute action %q", act), "set action to one of: create_plate, assign_samples, prepare_solution, serial_dilution, calculate_seeding, fit_standard_curve, analyze_readout")
+	}
+	return act, nil
+}
+
+func computeToolInfo() *schema.ToolInfo {
+	return &schema.ToolInfo{
+		Name: "compute",
+		Desc: "Unified typed scientific computation & plate layout primitive. Dispatches by required 'action': (1) create_plate (SC-01/07, commits via approval gate: title, format, topology, direction, edge_blank, groups), (2) assign_samples (SC-01/07, commits via approval gate: plate_id, group_id/group_name, wells, role, samples, replicates, pinned_wells), (3) prepare_solution (SC-11, Draft-first: mode=ratio_dilution|c1v1|mass_conc|molarity, ratio_denom, volume_per_target_ul, target_count, overage_pct, plate_id, target_scope, group_ids, stock_conc/unit, target_conc/unit, final_volume/unit, mw, commit), (4) serial_dilution (SC-13, Draft-first: top_concentration, concentration_unit, dilution_factor, steps, volume_per_well_ul, replicates_per_concentration, dead_volume_per_step_ul, include_zero, mode, commit), (5) calculate_seeding (SC-14, Draft-first: target_well_count/plate_id, target_cells_per_well, volume_per_well_ul, overage_pct, actual_stock_cells_per_ml, square_counts, dead_counts, dilution_factor, commit), (6) fit_standard_curve (SC-25, Draft-first: model=ols|wls_1_x|wls_1_x2|4pl, conc_unit, signal_label, standards, unknowns, commit), (7) analyze_readout (SC-24/26/28, read-only: kind=cck8|dose_response|qpcr|plate_heatmap, data_table_id, plate_id, value_column, control_group, blank_mode, blank_group, blank_value, sample_linkage, normalization_mode, target_gene, reference_gene, calibrator_sample, group, dose_unit, cells, dose_points).",
+		ParamsOneOf: schema.NewParamsOneOfByParams(map[string]*schema.ParameterInfo{
+			"action":                       {Type: schema.String, Required: true, Desc: "One of: create_plate | assign_samples | prepare_solution | serial_dilution | calculate_seeding | fit_standard_curve | analyze_readout"},
+			"draft_id":                     {Type: schema.String, Desc: "Optional existing draft ID for in-place revision (prepare_solution/serial_dilution/calculate_seeding)"},
+			"title":                        {Type: schema.String, Desc: "Human-readable title"},
+			"step_id":                      {Type: schema.String, Desc: "Optional enclosing step ID"},
+			"commit":                       {Type: schema.Boolean, Desc: "Default false (Draft-first chat_draft); set true to commit calculator block to formal document"},
+			"expected_hash":                {Type: schema.String, Desc: "Optional expected document SHA-256 hash"},
+			"idempotency_key":              {Type: schema.String, Desc: "Optional idempotency key for mutating actions"},
+			"plate_id":                     {Type: schema.String, Desc: "Target plate ID"},
+			"format":                       {Type: schema.Integer, Desc: "create_plate: 4, 6, 12, 24, 48, 96, or 384"},
+			"topology":                     {Type: schema.String, Desc: "create_plate: plate | dish | rack_1d | cohort"},
+			"direction":                    {Type: schema.String, Desc: "create_plate: row | col"},
+			"edge_blank":                   {Type: schema.Boolean, Desc: "create_plate: reserve perimeter wells as edge_pbs"},
+			"sample_linkage":               {Type: schema.String, Desc: "shared_units | independent_units"},
+			"groups":                       {Type: schema.Array, Desc: "create_plate: [{id, name, role, condition, independent_n, technical_repeats, wells_needed}]", ElemInfo: &schema.ParameterInfo{Type: schema.Object}},
+			"group_id":                     {Type: schema.String, Desc: "assign_samples: existing group ID"},
+			"group_ids":                    {Type: schema.Array, Desc: "Target group IDs subset", ElemInfo: &schema.ParameterInfo{Type: schema.String}},
+			"group_name":                   {Type: schema.String, Desc: "assign_samples: group name"},
+			"group_role":                   {Type: schema.String, Desc: "assign_samples: control | treatment | vehicle | blank | comparator | reference"},
+			"independent_n":                {Type: schema.Integer, Desc: "assign_samples: biological independent unit count"},
+			"technical_repeats":            {Type: schema.Integer, Desc: "assign_samples: technical replicate count"},
+			"wells":                        {Type: schema.Array, Desc: "assign_samples: well coordinates e.g. [\"B2\",\"B3\"]", ElemInfo: &schema.ParameterInfo{Type: schema.String}},
+			"explicit_wells":               {Type: schema.Array, Desc: "Explicit well subset", ElemInfo: &schema.ParameterInfo{Type: schema.String}},
+			"pinned_wells":                 {Type: schema.Array, Desc: "Wells pinned against auto-relayout", ElemInfo: &schema.ParameterInfo{Type: schema.String}},
+			"role":                         {Type: schema.String, Desc: "assign_samples well role: sample | blank | vehicle | positive_control | negative_control | standard | ntc | edge_pbs"},
+			"sample_id":                    {Type: schema.String, Desc: "assign_samples: single sample ID"},
+			"samples":                      {Type: schema.Object, Desc: "assign_samples: per-well sample_id map"},
+			"replicates":                   {Type: schema.Object, Desc: "assign_samples: per-well replicate index map"},
+			"factors":                      {Type: schema.Object, Desc: "assign_samples: orthogonal factor key-value strings"},
+			"target_scope":                 {Type: schema.String, Desc: "cell_seeded_wells | all_occupied_wells | specific_groups | explicit_selection"},
+			"mode":                         {Type: schema.String, Desc: "prepare_solution: ratio_dilution|c1v1|mass_conc|molarity; serial_dilution: minimal_waste|equal_volume_discard"},
+			"stock_name":                   {Type: schema.String},
+			"diluent_name":                 {Type: schema.String},
+			"ratio_denom":                  {Type: schema.Number, Desc: "prepare_solution: N in 1:N dilution"},
+			"volume_per_target_ul":         {Type: schema.Number, Desc: "prepare_solution: per-target volume in uL"},
+			"target_count":                 {Type: schema.Integer, Desc: "prepare_solution: target well/sample count"},
+			"overage_pct":                  {Type: schema.Number},
+			"stock_conc":                   {Type: schema.Number},
+			"stock_unit":                   {Type: schema.String},
+			"target_conc":                  {Type: schema.Number},
+			"target_unit":                  {Type: schema.String},
+			"final_volume":                 {Type: schema.Number},
+			"final_volume_unit":            {Type: schema.String},
+			"mw":                           {Type: schema.Number, Desc: "Molecular weight (g/mol)"},
+			"top_concentration":            {Type: schema.Number, Desc: "serial_dilution: highest concentration"},
+			"concentration_unit":           {Type: schema.String, Desc: "serial_dilution: concentration unit"},
+			"dilution_factor":              {Type: schema.Number, Desc: "Fold dilution factor"},
+			"steps":                        {Type: schema.Integer, Desc: "serial_dilution: non-zero levels"},
+			"volume_per_well_ul":           {Type: schema.Number, Desc: "Volume per single well in uL"},
+			"replicates_per_concentration": {Type: schema.Integer, Desc: "serial_dilution: replicates per level"},
+			"dead_volume_per_step_ul":      {Type: schema.Number, Desc: "serial_dilution: dead volume per step in uL"},
+			"include_zero":                 {Type: schema.Boolean, Desc: "serial_dilution: include 0 vehicle blank"},
+			"target_wells":                 {Type: schema.Array, ElemInfo: &schema.ParameterInfo{Type: schema.String}},
+			"target_well_count":            {Type: schema.Integer, Desc: "calculate_seeding: target wells"},
+			"target_cells_per_well":        {Type: schema.Number, Desc: "calculate_seeding: target cells/well"},
+			"actual_stock_cells_per_ml":    {Type: schema.Number, Desc: "calculate_seeding: measured stock cells/mL"},
+			"available_stock_volume_ul":    {Type: schema.Number},
+			"square_counts":                {Type: schema.Array, Desc: "calculate_seeding: hemocytometer live counts", ElemInfo: &schema.ParameterInfo{Type: schema.Integer}},
+			"dead_counts":                  {Type: schema.Array, Desc: "calculate_seeding: hemocytometer dead counts", ElemInfo: &schema.ParameterInfo{Type: schema.Integer}},
+			"model":                        {Type: schema.String, Desc: "fit_standard_curve: ols | wls_1_x | wls_1_x2 | 4pl"},
+			"conc_unit":                    {Type: schema.String},
+			"signal_label":                 {Type: schema.String},
+			"standards":                    {Type: schema.Array, Desc: "fit_standard_curve: [{conc, signal, excluded}]", ElemInfo: &schema.ParameterInfo{Type: schema.Object}},
+			"unknowns":                     {Type: schema.Array, Desc: "fit_standard_curve: [{sample_id, signal, dilution_factor}]", ElemInfo: &schema.ParameterInfo{Type: schema.Object}},
+			"kind":                         {Type: schema.String, Desc: "analyze_readout: cck8 | dose_response | qpcr | plate_heatmap"},
+			"data_table_id":                {Type: schema.String},
+			"value_column":                 {Type: schema.String},
+			"control_group":                {Type: schema.String},
+			"blank_mode":                   {Type: schema.String, Desc: "none | already_subtracted | group | fixed_value"},
+			"blank_group":                  {Type: schema.String},
+			"blank_value":                  {Type: schema.Number},
+			"normalization_mode":           {Type: schema.String, Desc: "ratio_to_control | blank_subtracted_viability"},
+			"target_gene":                  {Type: schema.String},
+			"reference_gene":               {Type: schema.String},
+			"calibrator_sample":            {Type: schema.String},
+			"group":                        {Type: schema.String},
+			"dose_unit":                    {Type: schema.String},
+			"cells":                        {Type: schema.Array, Desc: "analyze_readout: [{plate_id, group, sample_id, gene, value, status}]", ElemInfo: &schema.ParameterInfo{Type: schema.Object}},
+			"dose_points":                  {Type: schema.Array, Desc: "analyze_readout: [{dose, response, group, replicate, excluded}]", ElemInfo: &schema.ParameterInfo{Type: schema.Object}},
+		}),
+	}
+}
+
+func buildUnifiedComputeTool(h *ScientificHarness) LoopTool {
+	return LoopTool{
+		Name:       "compute",
+		Info:       computeToolInfo(),
+		ReadOnly:   false,
+		MutatesDoc: true,
+		PrepareWrite: func(ctx context.Context, callID, argsJSON string) (*PendingWrite, error) {
+			action, err := extractComputeAction(argsJSON)
+			if err != nil {
+				return nil, err
+			}
+			if h == nil || h.ACI == nil {
+				return nil, codedErr("ACI_UNAVAILABLE", "ACI service is not initialized", "open a session via NewScientificHarness")
+			}
+			switch action {
+			case "analyze_readout":
+				var req aci.AnalyzeReadoutReq
+				if err := json.Unmarshal([]byte(argsJSON), &req); err != nil {
+					return nil, fmt.Errorf("[INVALID_ARGS] %w", err)
+				}
+				resp := h.ACI.AnalyzeReadout(ctx, req)
+				if resp.DraftWidget != nil && h.ACIHooks != nil {
+					h.ACIHooks.PublishDraftWidget(resp.DraftWidget)
+				}
+				out := resp.ToModelResult().CompactJSON()
+				if !resp.OK && resp.Error != nil && resp.Status == aci.StatusError {
+					return nil, fmt.Errorf("[%s] %s", resp.Error.Code, resp.Error.Message)
+				}
+				return &PendingWrite{ToolName: "compute", CallID: callID, ArgsJSON: argsJSON, BlockedOutput: out}, nil
+
+			case "prepare_solution", "serial_dilution", "calculate_seeding", "fit_standard_curve":
+				var probe struct {
+					Commit bool `json:"commit"`
+				}
+				_ = json.Unmarshal([]byte(argsJSON), &probe)
+				if !probe.Commit {
+					// Draft-first path: run immediately in chat_draft mode without approval.
+					resp, err := h.ACI.RunComputeAction(ctx, action, argsJSON)
+					if err != nil {
+						return nil, fmt.Errorf("[INVALID_ARGS] %w", err)
+					}
+					if resp.DraftWidget != nil && h.ACIHooks != nil {
+						h.ACIHooks.PublishDraftWidget(resp.DraftWidget)
+					}
+					return &PendingWrite{ToolName: "compute", CallID: callID, ArgsJSON: argsJSON, BlockedOutput: resp.ToModelResult().CompactJSON()}, nil
+				}
+				pe, err := h.ACI.PrepareAction(ctx, action, argsJSON)
+				if err != nil {
+					return nil, err
+				}
+				if pe.Blocked != nil {
+					return &PendingWrite{ToolName: "compute", CallID: callID, ArgsJSON: argsJSON, BlockedOutput: pe.Blocked.ToModelResult().CompactJSON()}, nil
+				}
+				return &PendingWrite{
+					ToolName:       "compute",
+					CallID:         callID,
+					ArgsJSON:       argsJSON,
+					URI:            pe.URI,
+					ExpectedHash:   pe.ExpectedHash,
+					IdempotencyKey: pe.IdempotencyKey,
+					DiffPreview:    pe.DiffPreview,
+					IsComputeDraft: true,
+					IsACI:          true,
+					SkipApproval:   h.ACI.AutoApproveEdit(),
+				}, nil
+
+			default: // create_plate, assign_samples
+				pe, err := h.ACI.PrepareAction(ctx, action, argsJSON)
+				if err != nil {
+					return nil, err
+				}
+				if pe.Blocked != nil {
+					return &PendingWrite{ToolName: "compute", CallID: callID, ArgsJSON: argsJSON, BlockedOutput: pe.Blocked.ToModelResult().CompactJSON()}, nil
+				}
+				return &PendingWrite{
+					ToolName:       "compute",
+					CallID:         callID,
+					ArgsJSON:       argsJSON,
+					URI:            pe.URI,
+					ExpectedHash:   pe.ExpectedHash,
+					IdempotencyKey: pe.IdempotencyKey,
+					DiffPreview:    pe.DiffPreview,
+					OpsJSON:        pe.OpsJSON,
+					IsACI:          true,
+					SkipApproval:   h.ACI.AutoApproveEdit(),
+				}, nil
+			}
 		},
-		{
-			Name:     "calc",
-			Info:     calcInfo,
-			ReadOnly: true,
-			Run: func(ctx context.Context, _ string, argsJSON string) (string, error) {
-				return calcTool.InvokableRun(ctx, argsJSON)
-			},
+		CommitWrite: func(ctx context.Context, pw *PendingWrite) (string, error) {
+			action, err := extractComputeAction(pw.ArgsJSON)
+			if err != nil {
+				return "", err
+			}
+			resp, err := h.ACI.CommitPreparedAction(ctx, &aci.PreparedEdit{
+				Action:         action,
+				URI:            pw.URI,
+				ExpectedHash:   pw.ExpectedHash,
+				IdempotencyKey: pw.IdempotencyKey,
+				DiffPreview:    pw.DiffPreview,
+				OpsJSON:        pw.OpsJSON,
+				ArgsJSON:       pw.ArgsJSON,
+				IsComputeDraft: pw.IsComputeDraft,
+			})
+			if err != nil {
+				return "", err
+			}
+			if resp.DraftWidget != nil && h.ACIHooks != nil {
+				h.ACIHooks.PublishDraftWidget(resp.DraftWidget)
+			}
+			return resp.ToModelResult().CompactJSON(), nil
 		},
-		{
-			Name:     "viz",
-			Info:     vizInfo,
-			ReadOnly: false,
-			Run: func(ctx context.Context, _ string, argsJSON string) (string, error) {
-				return vizTool.InvokableRun(ctx, argsJSON)
-			},
+		DeclineWrite: func(_ context.Context, pw *PendingWrite) (string, error) {
+			action, _ := extractComputeAction(pw.ArgsJSON)
+			if action == "" {
+				action = "compute"
+			}
+			return fmt.Sprintf(`{"ok":false,"status":"blocked","action":%q,"error":{"code":"DECLINED_BY_USER","message":"document write declined by user","hint":"no changes committed"}}`, action), nil
 		},
-		buildLegacyEditTool(editTool, editInfo, cfg),
 	}
 }
 
@@ -612,42 +639,6 @@ func buildUnifiedEditTool(h *ScientificHarness, et *EditTool, info *schema.ToolI
 				}
 				return resp.ToModelResult().CompactJSON(), nil
 			}
-			return commitRawEdit(et, pw)
-		},
-		DeclineWrite: func(_ context.Context, _ *PendingWrite) (string, error) {
-			return "edit_declined_by_user", nil
-		},
-	}
-}
-
-func buildLegacyEditTool(et *EditTool, info *schema.ToolInfo, cfg HarnessConfig) LoopTool {
-	return LoopTool{
-		Name:       "edit",
-		Info:       info,
-		ReadOnly:   false,
-		MutatesDoc: true,
-		PrepareWrite: func(_ context.Context, callID, argsJSON string) (*PendingWrite, error) {
-			var probe struct {
-				URI string       `json:"uri"`
-				Ops []editOpJSON `json:"ops"`
-			}
-			if err := json.Unmarshal([]byte(argsJSON), &probe); err != nil {
-				return nil, codedErr("INVALID_ARGS", "malformed JSON arguments: "+err.Error(), "resend edit args as valid JSON")
-			}
-			if strings.HasPrefix(probe.URI, "ledger://") {
-				ops := make([]tx.EditOp, len(probe.Ops))
-				for i, o := range probe.Ops {
-					ops[i] = o.toEditOp()
-				}
-				out, err := et.runLedgerEdit(argsJSON, time.Now(), probe.URI, ops)
-				if err != nil {
-					return nil, err
-				}
-				return &PendingWrite{ToolName: "edit", CallID: callID, ArgsJSON: argsJSON, BlockedOutput: out}, nil
-			}
-			return prepareRawEdit(et, callID, argsJSON, cfg)
-		},
-		CommitWrite: func(_ context.Context, pw *PendingWrite) (string, error) {
 			return commitRawEdit(et, pw)
 		},
 		DeclineWrite: func(_ context.Context, _ *PendingWrite) (string, error) {

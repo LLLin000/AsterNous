@@ -119,7 +119,7 @@ func TestRuntime_EndToEnd_FourPrimitives_ApproveAndResumeFromDisk(t *testing.T) 
 		schema.AssistantMessage("", []schema.ToolCall{
 			{ID: "tc1", Function: schema.FunctionCall{Name: "read", Arguments: `{"uri":"asterml://current/raw"}`}},
 			{ID: "tc2", Function: schema.FunctionCall{Name: "read", Arguments: `{"uri":"skill://experimental-design/references/microplate-layout-rules.md"}`}},
-			{ID: "tc3", Function: schema.FunctionCall{Name: "calc", Arguments: `{"expr":"4 * 3 * 100 uL * 1.2","display_unit":"mL"}`}},
+			{ID: "tc3", Function: schema.FunctionCall{Name: "compute", Arguments: `{"action":"prepare_solution","mode":"ratio_dilution","ratio_denom":100,"volume_per_target_ul":100,"target_count":12,"overage_pct":20}`}},
 			{ID: "tc4", Function: schema.FunctionCall{Name: "viz", Arguments: vizArgs}},
 		}),
 		schema.AssistantMessage("", []schema.ToolCall{
@@ -129,7 +129,7 @@ func TestRuntime_EndToEnd_FourPrimitives_ApproveAndResumeFromDisk(t *testing.T) 
 
 	h1, err := NewScientificHarness(ctx, HarnessConfig{
 		VaultRoot: vault, SessionID: "s-rt-1", Model: llm1, Doc: doc, Gate: gate, Router: router,
-		ACIMode: ACILegacy, AlwaysAskEdit: true,
+		AlwaysAskEdit: true,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -152,7 +152,6 @@ func TestRuntime_EndToEnd_FourPrimitives_ApproveAndResumeFromDisk(t *testing.T) 
 	}}
 	h2, err := NewScientificHarness(ctx, HarnessConfig{
 		VaultRoot: vault, SessionID: "s-rt-1", Model: llm2, Doc: doc2, Gate: gate2, Router: router,
-		ACIMode: ACILegacy,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -252,7 +251,7 @@ func TestRuntime_EditRejected_And_Guards(t *testing.T) {
 	}}
 	h, err := NewScientificHarness(ctx, HarnessConfig{
 		VaultRoot: vault, SessionID: "s-reject", Model: llm, Doc: docClean, Gate: gate, Router: router,
-		ACIMode: ACILegacy, AlwaysAskEdit: true,
+		AlwaysAskEdit: true,
 	})
 	if err != nil {
 		t.Fatal(err)

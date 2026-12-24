@@ -41,9 +41,12 @@ const (
 	defaultOpenAlexBase  = "https://api.openalex.org/works"
 	defaultPubMedBase    = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/efetch.fcgi"
 	defaultEuropePMCBase = "https://www.ebi.ac.uk/europepmc/webservices/rest"
-	defaultSciCrunchBase = "https://scicrunch.org/resolver"
-	defaultPubChemBase   = "https://pubchem.ncbi.nlm.nih.gov/rest/pug/compound/name"
-	defaultIDConvBase    = "https://www.ncbi.nlm.nih.gov/pmc/utils/idconv/v1.0"
+	defaultSciCrunchBase   = "https://scicrunch.org/resolver"
+	defaultPubChemBase     = "https://pubchem.ncbi.nlm.nih.gov/rest/pug/compound/name"
+	defaultCellosaurusBase = "https://api.cellosaurus.org/search/cell-line"
+	defaultAddgeneBase     = "https://www.addgene.org"
+	defaultCSTBase         = "https://www.cellsignal.com"
+	defaultIDConvBase      = "https://www.ncbi.nlm.nih.gov/pmc/utils/idconv/v1.0"
 	defaultWebSearchBase = "https://html.duckduckgo.com/html"
 )
 
@@ -133,6 +136,7 @@ type RouterConfig struct {
 	ExaAPIKey           string
 	ExaBaseURL          string
 	PDFVisionFallback   func(ctx context.Context, raw []byte, uri string) (string, error)
+	ReagentLookup       *ReagentLookupService
 	// AllowPrivateIPs disables SSRF blocking and uses a plain transport.
 	// Intended only for tests against local httptest servers.
 	AllowPrivateIPs bool
@@ -144,9 +148,12 @@ type RouterConfig struct {
 	OpenAlexBase  string
 	PubMedBase    string
 	EuropePMCBase string
-	SciCrunchBase string
-	PubChemBase   string
-	IDConvBase    string
+	SciCrunchBase   string
+	PubChemBase     string
+	CellosaurusBase string
+	AddgeneBase     string
+	CSTBase         string
+	IDConvBase      string
 	WebSearchBase string
 }
 
@@ -154,18 +161,44 @@ type RouterConfig struct {
 type Router struct {
 	Config RouterConfig
 
-	mu          sync.Mutex
-	byID        map[string]*SourceRecord
-	seq         int
-	searchN     int
-	plainClient *http.Client
-	ssrfClient  *http.Client
+	mu            sync.Mutex
+	byID          map[string]*SourceRecord
+	seq           int
+	searchN       int
+	plainClient   *http.Client
+	ssrfClient    *http.Client
+	reagentLookup *ReagentLookupService
 }
 
 // NewRouter builds a Router from cfg.
 func NewRouter(cfg RouterConfig) *Router {
-	r := &Router{Config: cfg, byID: map[string]*SourceRecord{}}
+	r := &Router{
+		Config:        cfg,
+		byID:          map[string]*SourceRecord{},
+		reagentLookup: cfg.ReagentLookup,
+	}
 	return r
+}
+
+// SetReagentLookup attaches (or clears) the shared ReagentLookupService used by
+// reagent:// reads so the Harness shares cache, host rate limits, and offline mode.
+func (r *Router) SetReagentLookup(svc *ReagentLookupService) {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	r.reagentLookup = svc
+	r.mu.Unlock()
+}
+
+// ReagentLookup returns the currently attached shared ReagentLookupService, if any.
+func (r *Router) ReagentLookup() *ReagentLookupService {
+	if r == nil {
+		return nil
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.reagentLookup
 }
 
 func (r *Router) threshold() int {
@@ -354,6 +387,23 @@ func (r *Router) Read(ctx context.Context, rawURI string, opts ...ReadOptions) (
 			return r.handleSearch(ctx, kind, rawURI, o)
 		}
 		return r.readRef(rawURI, o)
+	}
+	if strings.HasPrefix(strings.ToLower(rawURI), "reagent://") {
+		return r.readReagent(ctx, strings.TrimSpace(uriRest(rawURI)), o)
+	}
+	// Route scientific lookup schemes before url.Parse so spaces, colons,
+	// and CJK characters (e.g. "pubchem://CCK-8 细胞活性验证" or
+	// "cellosaurus://RAW 264.7") never fail host parsing.
+	lowURI := strings.ToLower(rawURI)
+	switch {
+	case strings.HasPrefix(lowURI, "pubchem://"):
+		return r.readPubChem(ctx, strings.Trim(uriRest(rawURI), "/"), o)
+	case strings.HasPrefix(lowURI, "cellosaurus://"):
+		return r.readCellosaurus(ctx, strings.Trim(uriRest(rawURI), "/"), o)
+	case strings.HasPrefix(lowURI, "addgene://"):
+		return r.readAddgene(ctx, strings.Trim(uriRest(rawURI), "/"), o)
+	case strings.HasPrefix(lowURI, "rrid://"):
+		return r.readRRID(ctx, strings.Trim(uriRest(rawURI), "/"), o)
 	}
 
 	u, err := url.Parse(rawURI)
@@ -695,7 +745,9 @@ func (r *Router) finish(rec *SourceRecord, o ReadOptions) (*SourceRecord, error)
 		out.FullText = ""
 		out.Content = ""
 		out.Sections = headersOnly(stored.Sections)
-		out.Excerpt = truncateRunes(stored.FullText, DefaultExcerpt)
+		if out.Excerpt == "" {
+			out.Excerpt = truncateRunes(stored.FullText, DefaultExcerpt)
+		}
 		out.Truncated = true
 		return out, nil
 	}

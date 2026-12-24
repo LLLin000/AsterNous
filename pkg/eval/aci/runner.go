@@ -145,13 +145,13 @@ type EvalReport struct {
 func armDescription(arm EvalArm) string {
 	switch arm {
 	case ArmACIAll:
-		return "Full 16 tools (12 Scientific ACI + 4 legacy), no recommendation"
+		return "Unified 5 primitives (read/edit/compute/viz/delegate), no recommendation"
 	case ArmACIKeyword:
-		return "Full 16 tools + keyword Top-K recommendation (advisory)"
+		return "Unified 5 primitives + keyword Top-K recommendation (advisory)"
 	case ArmACINLRouter:
-		return "Full 16 tools + local INT8 ONNX NL semantic recommendation (advisory)"
+		return "Unified 5 primitives + local INT8 ONNX NL semantic recommendation (advisory)"
 	default:
-		return "Legacy Harness (read/edit/calc/viz only)"
+		return "Unified 5 primitives (read/edit/compute/viz/delegate)"
 	}
 }
 
@@ -164,7 +164,7 @@ func armToACIMode(arm EvalArm) asternous.ACIMode {
 	case ArmACINLRouter:
 		return asternous.ACINLRouter
 	default:
-		return asternous.ACILegacy
+		return asternous.ACIUnified
 	}
 }
 
@@ -879,14 +879,11 @@ func ComputeFixtureHash(tasks []TaskSpec) string {
 
 // ComputeToolSchemaHash computes a deterministic SHA-256 hash of all bound tool schemas for arm.
 func ComputeToolSchemaHash(ctx context.Context, arm EvalArm) string {
+	_ = arm
 	tools := []tool.BaseTool{
 		&runtime.ReadTool{},
-		&runtime.CalcTool{},
 		&runtime.VizTool{},
 		&runtime.EditTool{},
-	}
-	if arm != ArmLegacy {
-		tools = append(tools, aci.BuildTools(nil, nil)...)
 	}
 	type schemaEntry struct {
 		Name   string `json:"name"`
@@ -909,6 +906,14 @@ func ComputeToolSchemaHash(ctx context.Context, arm EvalArm) string {
 			Schema: js,
 		})
 	}
+	entries = append(entries, schemaEntry{
+		Name: "compute",
+		Desc: "Unified typed scientific computation primitive (create_plate, assign_samples, prepare_solution, serial_dilution, calculate_seeding, fit_standard_curve, analyze_readout)",
+	})
+	entries = append(entries, schemaEntry{
+		Name: "delegate",
+		Desc: "Isolated read-only subagent reusing the unified loop",
+	})
 	sort.Slice(entries, func(i, j int) bool { return entries[i].Name < entries[j].Name })
 	b, _ := json.Marshal(entries)
 	sum := sha256.Sum256(b)

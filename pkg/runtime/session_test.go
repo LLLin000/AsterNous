@@ -555,7 +555,6 @@ func (m *spyToolModel) Generate(_ context.Context, _ []*schema.Message, _ ...mod
 	case 1:
 		return schema.AssistantMessage("", []schema.ToolCall{
 			{ID: "c1", Function: schema.FunctionCall{Name: "read", Arguments: `{"uri":"asterml://current/objects"}`}},
-			{ID: "c2", Function: schema.FunctionCall{Name: "calc", Arguments: `{"expr":"1 + 1"}`}},
 			{ID: "c3", Function: schema.FunctionCall{Name: "viz", Arguments: `{"action":"catalog"}`}},
 		}), nil
 	default:
@@ -581,21 +580,28 @@ func TestCustomHostInjection(t *testing.T) {
 		Model:     &spyToolModel{},
 		Host:      &host.Host{Docs: spy, Compute: spy, Viz: spy},
 		Router:    router,
-		ACIMode:   ACILegacy,
 	})
 	if err != nil {
 		t.Fatalf("OpenSession: %v", err)
 	}
 	defer sess.Close()
 
-	res, err := sess.Send(ctx, "inspect, calc, and list viz catalog", "")
+	res, err := sess.Send(ctx, "inspect and list viz catalog", "")
 	if err != nil {
 		t.Fatalf("Send: %v", err)
 	}
 	if !strings.Contains(res.Text, "done via injected host") {
 		t.Fatalf("unexpected response: %q", res.Text)
 	}
-	if !spy.inspectCalled || !spy.calcCalled || !spy.vizCalled {
-		t.Fatalf("expected all injected host hooks called, got inspect=%v calc=%v viz=%v", spy.inspectCalled, spy.calcCalled, spy.vizCalled)
+	if !spy.inspectCalled || !spy.vizCalled {
+		t.Fatalf("expected injected Docs/Viz host hooks called, got inspect=%v viz=%v", spy.inspectCalled, spy.vizCalled)
+	}
+	// Verify standalone CalcTool also routes to injected ComputeHost.
+	ct := &CalcTool{Compute: spy}
+	if _, err := ct.InvokableRun(ctx, `{"expr":"1 + 1"}`); err != nil {
+		t.Fatalf("CalcTool with spy ComputeHost failed: %v", err)
+	}
+	if !spy.calcCalled {
+		t.Fatal("expected injected ComputeHost hook called via CalcTool")
 	}
 }

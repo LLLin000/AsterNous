@@ -17,6 +17,7 @@ import (
 	"github.com/LLLin000/AsterNous/pkg/auth"
 	asterhost "github.com/LLLin000/AsterNous/pkg/host"
 	"github.com/LLLin000/AsterNous/pkg/model"
+	"github.com/LLLin000/AsterNous/pkg/source"
 )
 
 // ControllerConfig configures a LiveController.
@@ -46,6 +47,9 @@ type ControllerConfig struct {
 	Advisor asternous.SemanticAdvisor
 	// ActiveSelection identifies the currently focused object ID in the Notebook UI.
 	ActiveSelection string
+	// ReagentLookup optionally supplies a shared ReagentLookupService so the
+	// Harness reuses the host app's Vault cache, per-host rate limiter, and offline mode.
+	ReagentLookup *source.ReagentLookupService
 }
 
 var errNoAPIKey = errors.New("未登录或未配置 API 密钥：请输入 /login 登录或配置服务商；本地 Ollama / LM Studio 可直接探测使用")
@@ -267,6 +271,21 @@ func (c *LiveController) UpdateContext(ctx LiveContext) {
 	}
 }
 
+// SetReagentLookup updates the shared ReagentLookupService used by this
+// controller and pushes it into the active session's Router immediately.
+func (c *LiveController) SetReagentLookup(svc *source.ReagentLookupService) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.cfg.ReagentLookup = svc
+	sess := c.sess
+	c.mu.Unlock()
+	if sess != nil && sess.Config.Router != nil {
+		sess.Config.Router.SetReagentLookup(svc)
+	}
+}
+
 // Context returns a snapshot of the controller's current live context.
 func (c *LiveController) Context() LiveContext {
 	if c == nil {
@@ -469,7 +488,10 @@ func (c *LiveController) ApplySettings(ctx context.Context, st SettingsState) er
 		m = asternous.NewFailoverModel(m, asternous.NewRetryingModel(fb, asternous.RetryConfig{}))
 	}
 
-	routerCfg := asternous.SourceConfig{VaultRoot: cfg.VaultRoot}
+	routerCfg := asternous.SourceConfig{
+		VaultRoot:     cfg.VaultRoot,
+		ReagentLookup: cfg.ReagentLookup,
+	}
 	if exaKey != "" {
 		routerCfg.SearchProvider = &asternous.ExaProvider{APIKey: exaKey}
 	}

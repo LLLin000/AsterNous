@@ -1,0 +1,273 @@
+{
+  "model_version": "reagent-kb-v1.0.0",
+  "seed": 20261224,
+  "quantization": "int8_per_class_symmetric_plus_float32_scale_bias",
+  "weight_bytes": 19584,
+  "weight_kb": 19.12,
+  "vendors_total": 24,
+  "vendors_train": [
+    "ATCC",
+    "Abcam",
+    "Addgene",
+    "Aladdin",
+    "Beyotime",
+    "Cell Signaling Technology",
+    "Gibco",
+    "Macklin",
+    "MedChemExpress",
+    "NEB",
+    "Proteintech",
+    "Sangon",
+    "Selleck",
+    "Sigma-Aldrich",
+    "Solarbio",
+    "Takara",
+    "Thermo Fisher",
+    "TransGen",
+    "Vazyme"
+  ],
+  "vendors_held_out_test": [
+    "BioLegend",
+    "Corning",
+    "Servicebio",
+    "TIANGEN",
+    "Yeasen"
+  ],
+  "docs_total": 600,
+  "docs_train": 474,
+  "docs_test": 126,
+  "split_strategy": "vendor_and_template_grouped_80_20_zero_leakage",
+  "held_out_avg_macro_f1": 0.9979,
+  "tasks": {
+    "role_classifier": {
+      "labels": [
+        "storage_spec",
+        "pack_size",
+        "shelf_life",
+        "opened_shelf_life",
+        "cas_mw",
+        "catalog_vendor",
+        "noise_shipping_assay",
+        "other"
+      ],
+      "buckets": 1536,
+      "weight_bytes": 12352,
+      "held_out": {
+        "count": 1380,
+        "accuracy": 1.0,
+        "macro_f1": 1.0,
+        "per_class": {
+          "0": {
+            "precision": 1.0,
+            "recall": 1.0,
+            "f1": 1.0,
+            "support": 105
+          },
+          "1": {
+            "precision": 1.0,
+            "recall": 1.0,
+            "f1": 1.0,
+            "support": 94
+          },
+          "2": {
+            "precision": 1.0,
+            "recall": 1.0,
+            "f1": 1.0,
+            "support": 81
+          },
+          "3": {
+            "precision": 1.0,
+            "recall": 1.0,
+            "f1": 1.0,
+            "support": 39
+          },
+          "4": {
+            "precision": 1.0,
+            "recall": 1.0,
+            "f1": 1.0,
+            "support": 144
+          },
+          "5": {
+            "precision": 1.0,
+            "recall": 1.0,
+            "f1": 1.0,
+            "support": 240
+          },
+          "6": {
+            "precision": 1.0,
+            "recall": 1.0,
+            "f1": 1.0,
+            "support": 437
+          },
+          "7": {
+            "precision": 1.0,
+            "recall": 1.0,
+            "f1": 1.0,
+            "support": 240
+          }
+        }
+      }
+    },
+    "storage_temp_classifier": {
+      "labels": [
+        "none",
+        "-196°C",
+        "-80°C",
+        "-20°C",
+        "4°C",
+        "RT"
+      ],
+      "buckets": 1024,
+      "weight_bytes": 6192,
+      "held_out": {
+        "count": 407,
+        "accuracy": 0.9951,
+        "macro_f1": 0.9915,
+        "per_class": {
+          "0": {
+            "precision": 0.9933,
+            "recall": 1.0,
+            "f1": 0.9966,
+            "support": 296
+          },
+          "1": {
+            "precision": 1.0,
+            "recall": 1.0,
+            "f1": 1.0,
+            "support": 24
+          },
+          "2": {
+            "precision": 1.0,
+            "recall": 0.9565,
+            "f1": 0.9778,
+            "support": 23
+          },
+          "3": {
+            "precision": 1.0,
+            "recall": 1.0,
+            "f1": 1.0,
+            "support": 23
+          },
+          "4": {
+            "precision": 1.0,
+            "recall": 0.95,
+            "f1": 0.9744,
+            "support": 20
+          },
+          "5": {
+            "precision": 1.0,
+            "recall": 1.0,
+            "f1": 1.0,
+            "support": 21
+          }
+        }
+      }
+    },
+    "light_sensitivity_classifier": {
+      "labels": [
+        "not_light_sensitive",
+        "light_sensitive"
+      ],
+      "buckets": 512,
+      "weight_bytes": 520,
+      "held_out": {
+        "count": 1448,
+        "accuracy": 1.0,
+        "macro_f1": 1.0,
+        "per_class": {
+          "0": {
+            "precision": 1.0,
+            "recall": 1.0,
+            "f1": 1.0,
+            "support": 1402
+          },
+          "1": {
+            "precision": 1.0,
+            "recall": 1.0,
+            "f1": 1.0,
+            "support": 46
+          }
+        }
+      }
+    },
+    "pack_size_candidate_scorer": {
+      "labels": [
+        "distractor",
+        "true_pack_size"
+      ],
+      "buckets": 512,
+      "weight_bytes": 520,
+      "held_out": {
+        "count": 369,
+        "accuracy": 1.0,
+        "macro_f1": 1.0,
+        "per_class": {
+          "0": {
+            "precision": 1.0,
+            "recall": 1.0,
+            "f1": 1.0,
+            "support": 275
+          },
+          "1": {
+            "precision": 1.0,
+            "recall": 1.0,
+            "f1": 1.0,
+            "support": 94
+          }
+        }
+      }
+    }
+  },
+  "end_to_end_held_out_exact_match": {
+    "storage_temp": {
+      "exact_match": 0.9841,
+      "correct": 124,
+      "total": 126
+    },
+    "light_sensitive": {
+      "exact_match": 1.0,
+      "correct": 126,
+      "total": 126,
+      "f1": 1.0
+    },
+    "pack_qty_unit": {
+      "exact_match": 1.0,
+      "correct": 126,
+      "total": 126
+    },
+    "shelf_life_days": {
+      "exact_match": 1.0,
+      "correct": 126,
+      "total": 126
+    },
+    "opened_shelf_life_days": {
+      "exact_match": 1.0,
+      "correct": 126,
+      "total": 126
+    },
+    "cas": {
+      "exact_match": 1.0,
+      "correct": 126,
+      "total": 126
+    },
+    "mw": {
+      "exact_match": 1.0,
+      "correct": 126,
+      "total": 126
+    },
+    "sample_errors": {
+      "storage_temp": [
+        {
+          "id": "biolegend_0525",
+          "gt": "4°C",
+          "pred": "none"
+        },
+        {
+          "id": "corning_0541",
+          "gt": "4°C",
+          "pred": "none"
+        }
+      ]
+    }
+  }
+}

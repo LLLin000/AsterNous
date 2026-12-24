@@ -5,12 +5,15 @@ import (
 	"compress/zlib"
 	"context"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
+	"regexp"
 	"strconv"
 	"strings"
+	"unicode/utf16"
 )
 
 type PDFParseResult struct {
@@ -69,16 +72,338 @@ func (p *RemotePDFParser) ParsePDF(ctx context.Context, raw []byte, filename str
 	return result, nil
 }
 
+// --- Pure-Go PDF text extraction with UTF-16BE BOM & /ToUnicode CMap ---------
+
+type pdfStreamObj struct {
+	objNum int
+	dict   string
+	data   []byte
+}
+
+type pdfCMap struct {
+	// Keyed by (byteLen << 32) | code so 1-byte and 2-byte codes never collide.
+	entries   map[uint64]string
+	widths    []int // sorted descending (e.g. [2, 1])
+	hasWidth2 bool
+	hasWidth1 bool
+}
+
+func newPDFCMap() *pdfCMap {
+	return &pdfCMap{entries: map[uint64]string{}}
+}
+
+func (m *pdfCMap) set(width int, code uint32, val string) {
+	if width <= 0 || width > 4 || val == "" {
+		return
+	}
+	key := (uint64(width) << 32) | uint64(code)
+	m.entries[key] = val
+	if width == 2 && !m.hasWidth2 {
+		m.hasWidth2 = true
+		m.rebuildWidths()
+	} else if width == 1 && !m.hasWidth1 {
+		m.hasWidth1 = true
+		m.rebuildWidths()
+	}
+}
+
+func (m *pdfCMap) rebuildWidths() {
+	m.widths = m.widths[:0]
+	if m.hasWidth2 {
+		m.widths = append(m.widths, 2)
+	}
+	if m.hasWidth1 {
+		m.widths = append(m.widths, 1)
+	}
+}
+
+func (m *pdfCMap) empty() bool {
+	return m == nil || len(m.entries) == 0
+}
+
+func (m *pdfCMap) mergeFrom(other *pdfCMap) {
+	if other == nil {
+		return
+	}
+	for k, v := range other.entries {
+		if _, exists := m.entries[k]; !exists {
+			m.entries[k] = v
+			w := int(k >> 32)
+			if w == 2 && !m.hasWidth2 {
+				m.hasWidth2 = true
+			} else if w == 1 && !m.hasWidth1 {
+				m.hasWidth1 = true
+			}
+		}
+	}
+	m.rebuildWidths()
+}
+
+// decodeHexBytes maps raw hex-literal bytes using the CMap. Returns (text, matchedAny).
+func (m *pdfCMap) decodeHexBytes(b []byte) (string, bool) {
+	if m.empty() || len(b) == 0 {
+		return "", false
+	}
+	var out strings.Builder
+	matched := 0
+	total := 0
+	i := 0
+	for i < len(b) {
+		found := false
+		// Try 2-byte CID mapping first when available.
+		if m.hasWidth2 && i+1 < len(b) {
+			code := uint32(b[i])<<8 | uint32(b[i+1])
+			if s, ok := m.entries[(uint64(2)<<32)|uint64(code)]; ok {
+				out.WriteString(s)
+				matched++
+				total++
+				i += 2
+				found = true
+			}
+		}
+		if !found && m.hasWidth1 {
+			code := uint32(b[i])
+			if s, ok := m.entries[(uint64(1)<<32)|uint64(code)]; ok {
+				out.WriteString(s)
+				matched++
+				total++
+				i++
+				found = true
+			}
+		}
+		if !found {
+			// Preserve printable ASCII if unmapped in a 1-byte gap, otherwise advance 2 bytes for CID streams.
+			if m.hasWidth2 && !m.hasWidth1 && i+1 < len(b) {
+				total++
+				i += 2
+			} else {
+				c := b[i]
+				if c >= 0x20 && c < 0x7F {
+					out.WriteByte(c)
+				}
+				total++
+				i++
+			}
+		}
+	}
+	return out.String(), matched > 0
+}
+
+var (
+	rePDFObjNum    = regexp.MustCompile(`(\d+)\s+\d+\s+obj\b`)
+	rePDFToUnicode = regexp.MustCompile(`/ToUnicode\s+(\d+)\s+\d+\s+R`)
+	rePDFFontRef   = regexp.MustCompile(`/([A-Za-z0-9_+.-]+)\s+(\d+)\s+\d+\s+R`)
+	rePDFTF        = regexp.MustCompile(`/([A-Za-z0-9_+.-]+)\s+[+-]?\d+(?:\.\d+)?\s+Tf\b`)
+	reBFCharBlock  = regexp.MustCompile(`(?s)beginbfchar\s*(.*?)\s*endbfchar`)
+	reBFRangeBlock = regexp.MustCompile(`(?s)beginbfrange\s*(.*?)\s*endbfrange`)
+	reBFCharPair   = regexp.MustCompile(`<([0-9A-Fa-f\s]+)>\s*<([0-9A-Fa-f\s]+)>`)
+	reBFRangeEntry = regexp.MustCompile(`<([0-9A-Fa-f\s]+)>\s*<([0-9A-Fa-f\s]+)>\s*(?:<([0-9A-Fa-f\s]+)>|\[(.*?)\])`)
+	reHexToken     = regexp.MustCompile(`<([0-9A-Fa-f\s]+)>`)
+)
+
+func parsePDFHexRaw(hexStr string) ([]byte, int, bool) {
+	clean := strings.Map(func(r rune) rune {
+		if r == ' ' || r == '\n' || r == '\r' || r == '\t' {
+			return -1
+		}
+		return r
+	}, hexStr)
+	if len(clean) == 0 {
+		return nil, 0, false
+	}
+	if len(clean)%2 == 1 {
+		clean += "0"
+	}
+	out := make([]byte, 0, len(clean)/2)
+	for i := 0; i+1 < len(clean); i += 2 {
+		v, err := strconv.ParseUint(clean[i:i+2], 16, 8)
+		if err != nil {
+			return nil, 0, false
+		}
+		out = append(out, byte(v))
+	}
+	return out, len(out), true
+}
+
+func decodeUTF16BEBytes(b []byte) string {
+	if len(b) < 2 {
+		return ""
+	}
+	// Trim odd trailing byte if malformed.
+	n := len(b) &^ 1
+	u16 := make([]uint16, 0, n/2)
+	for i := 0; i < n; i += 2 {
+		u16 = append(u16, binary.BigEndian.Uint16(b[i:i+2]))
+	}
+	return string(utf16.Decode(u16))
+}
+
+func parseToUnicodeCMap(data []byte) *pdfCMap {
+	s := string(data)
+	if !strings.Contains(s, "beginbfchar") && !strings.Contains(s, "beginbfrange") {
+		return nil
+	}
+	cm := newPDFCMap()
+
+	// 1. beginbfchar ... endbfchar
+	for _, blk := range reBFCharBlock.FindAllStringSubmatch(s, -1) {
+		for _, m := range reBFCharPair.FindAllStringSubmatch(blk[1], -1) {
+			srcBytes, srcLen, ok1 := parsePDFHexRaw(m[1])
+			dstBytes, _, ok2 := parsePDFHexRaw(m[2])
+			if !ok1 || !ok2 || srcLen == 0 || srcLen > 4 || len(dstBytes) < 2 {
+				continue
+			}
+			var code uint32
+			for _, by := range srcBytes {
+				code = (code << 8) | uint32(by)
+			}
+			if str := decodeUTF16BEBytes(dstBytes); str != "" {
+				cm.set(srcLen, code, str)
+			}
+		}
+	}
+
+	// 2. beginbfrange ... endbfrange
+	for _, blk := range reBFRangeBlock.FindAllStringSubmatch(s, -1) {
+		// Normalize newlines inside array brackets for matching.
+		body := strings.ReplaceAll(strings.ReplaceAll(blk[1], "\r", " "), "\n", " ")
+		for _, m := range reBFRangeEntry.FindAllStringSubmatch(body, -1) {
+			loBytes, loLen, ok1 := parsePDFHexRaw(m[1])
+			hiBytes, hiLen, ok2 := parsePDFHexRaw(m[2])
+			if !ok1 || !ok2 || loLen == 0 || loLen > 4 || loLen != hiLen {
+				continue
+			}
+			var lo, hi uint32
+			for _, by := range loBytes {
+				lo = (lo << 8) | uint32(by)
+			}
+			for _, by := range hiBytes {
+				hi = (hi << 8) | uint32(by)
+			}
+			if hi < lo || hi-lo > 4096 {
+				continue
+			}
+			if m[3] != "" {
+				// Sequential range: <lo> <hi> <dstStart>
+				dstBytes, _, ok3 := parsePDFHexRaw(m[3])
+				if !ok3 || len(dstBytes) < 2 || len(dstBytes)%2 != 0 {
+					continue
+				}
+				if len(dstBytes) == 2 {
+					base := uint32(binary.BigEndian.Uint16(dstBytes))
+					for c := lo; c <= hi; c++ {
+						uv := uint16(base + (c - lo))
+						var pair [2]byte
+						binary.BigEndian.PutUint16(pair[:], uv)
+						cm.set(loLen, c, decodeUTF16BEBytes(pair[:]))
+					}
+				} else {
+					// Multi-unit UTF-16BE target: increment final 16-bit code unit.
+					last := binary.BigEndian.Uint16(dstBytes[len(dstBytes)-2:])
+					buf := append([]byte(nil), dstBytes...)
+					for c := lo; c <= hi; c++ {
+						binary.BigEndian.PutUint16(buf[len(buf)-2:], last+uint16(c-lo))
+						cm.set(loLen, c, decodeUTF16BEBytes(buf))
+					}
+				}
+			} else if m[4] != "" {
+				// Array form: <lo> <hi> [ <d1> <d2> ... ]
+				toks := reHexToken.FindAllStringSubmatch(m[4], -1)
+				for idx, tok := range toks {
+					c := lo + uint32(idx)
+					if c > hi {
+						break
+					}
+					dstBytes, _, ok3 := parsePDFHexRaw(tok[1])
+					if !ok3 || len(dstBytes) < 2 {
+						continue
+					}
+					cm.set(loLen, c, decodeUTF16BEBytes(dstBytes))
+				}
+			}
+		}
+	}
+
+	if cm.empty() {
+		return nil
+	}
+	return cm
+}
+
+func isCMapStream(data []byte) bool {
+	return bytes.Contains(data, []byte("beginbfchar")) ||
+		bytes.Contains(data, []byte("beginbfrange")) ||
+		bytes.Contains(data, []byte("begincmap"))
+}
+
+// buildFontCMapTable maps PDF font resource names (e.g. "F1", "F2") to their
+// parsed /ToUnicode CMaps using indirect object references.
+func buildFontCMapTable(raw []byte, cmapsByObj map[int]*pdfCMap) map[string]*pdfCMap {
+	if len(cmapsByObj) == 0 {
+		return nil
+	}
+	// First locate Font objects that declare /ToUnicode <obj> 0 R.
+	fontObjToCMap := map[int]*pdfCMap{}
+	allObjs := rePDFObjNum.FindAllSubmatchIndex(raw, -1)
+	for idx, loc := range allObjs {
+		objNum, err := strconv.Atoi(string(raw[loc[2]:loc[3]]))
+		if err != nil {
+			continue
+		}
+		start := loc[1]
+		end := len(raw)
+		if idx+1 < len(allObjs) {
+			end = allObjs[idx+1][0]
+		}
+		seg := raw[start:end]
+		if st := bytes.Index(seg, []byte("stream")); st >= 0 {
+			seg = seg[:st]
+		}
+		if len(seg) > 4096 {
+			seg = seg[:4096]
+		}
+		if m := rePDFToUnicode.FindSubmatch(seg); m != nil {
+			if target, err := strconv.Atoi(string(m[1])); err == nil {
+				if cm, ok := cmapsByObj[target]; ok {
+					fontObjToCMap[objNum] = cm
+				}
+			}
+		}
+	}
+	if len(fontObjToCMap) == 0 {
+		return nil
+	}
+	// Next bind resource names (e.g. /F2 7 0 R) to those Font objects.
+	byName := map[string]*pdfCMap{}
+	for _, m := range rePDFFontRef.FindAllSubmatch(raw, -1) {
+		fName := string(m[1])
+		refNum, err := strconv.Atoi(string(m[2]))
+		if err != nil {
+			continue
+		}
+		if cm, ok := fontObjToCMap[refNum]; ok {
+			byName[fName] = cm
+		}
+	}
+	return byName
+}
+
 // ExtractPDFText extracts text from BT..ET Tj/TJ operators in stream blocks,
-// decompressing /FlateDecode streams with zlib.
+// decompressing /FlateDecode streams with zlib and decoding UTF-16BE BOM
+// strings and /ToUnicode CMaps (beginbfchar / beginbfrange) for CJK vendor PDFs.
 func ExtractPDFText(raw []byte) (string, bool, float64) {
-	var sb strings.Builder
+	var streams []pdfStreamObj
+	cmapsByObj := map[int]*pdfCMap{}
+	mergedCMap := newPDFCMap()
+
 	rest := raw
+	offset := 0
 	for {
 		i := bytes.Index(rest, []byte("stream"))
 		if i < 0 {
 			break
 		}
+		absPos := offset + i
 		after := i + len("stream")
 		// skip CRLF or LF after 'stream' keyword
 		if after < len(rest) && rest[after] == '\r' {
@@ -92,18 +417,22 @@ func ExtractPDFText(raw []byte) (string, bool, float64) {
 			break
 		}
 		data := rest[after : after+end]
-		// dictionary immediately before stream determines filter
-		dictStart := i - 2048
+		dictStart := absPos - 2048
 		if dictStart < 0 {
 			dictStart = 0
 		}
-		dict := string(rest[dictStart:i])
+		dict := string(raw[dictStart:absPos])
+		objNum := 0
+		if matches := rePDFObjNum.FindAllStringSubmatch(dict, -1); len(matches) > 0 {
+			last := matches[len(matches)-1]
+			objNum, _ = strconv.Atoi(last[1])
+		}
+
 		stream := data
 		if strings.Contains(dict, "/FlateDecode") {
 			if dec, err := decompressZlib(data); err == nil {
 				stream = dec
 			} else {
-				// try trimming trailing newline before endstream
 				trimmed := bytes.TrimRight(data, "\r\n")
 				if dec2, err2 := decompressZlib(trimmed); err2 == nil {
 					stream = dec2
@@ -113,9 +442,26 @@ func ExtractPDFText(raw []byte) (string, bool, float64) {
 			}
 		}
 		if stream != nil {
-			extractBTText(stream, &sb)
+			if isCMapStream(stream) {
+				if cm := parseToUnicodeCMap(stream); cm != nil {
+					if objNum > 0 {
+						cmapsByObj[objNum] = cm
+					}
+					mergedCMap.mergeFrom(cm)
+				}
+			} else {
+				streams = append(streams, pdfStreamObj{objNum: objNum, dict: dict, data: stream})
+			}
 		}
-		rest = rest[after+end+len("endstream"):]
+		advance := after + end + len("endstream")
+		rest = rest[advance:]
+		offset += advance
+	}
+
+	fontCMaps := buildFontCMapTable(raw, cmapsByObj)
+	var sb strings.Builder
+	for _, st := range streams {
+		extractBTTextWithCMaps(st.data, fontCMaps, mergedCMap, &sb)
 	}
 	text := sb.String()
 	readable, ratio := ProbeTextReadability(text)
@@ -132,8 +478,13 @@ func decompressZlib(data []byte) ([]byte, error) {
 }
 
 func extractBTText(stream []byte, sb *strings.Builder) {
+	extractBTTextWithCMaps(stream, nil, nil, sb)
+}
+
+func extractBTTextWithCMaps(stream []byte, fontCMaps map[string]*pdfCMap, mergedCMap *pdfCMap, sb *strings.Builder) {
 	s := string(stream)
 	var pending []string
+	var activeCMap *pdfCMap
 	flushSingle := func() {
 		for _, p := range pending {
 			sb.WriteString(p)
@@ -143,15 +494,28 @@ func extractBTText(stream []byte, sb *strings.Builder) {
 	i := 0
 	for i < len(s) {
 		c := s[i]
+		// Detect font switch: /F2 10 Tf
+		if c == '/' && len(fontCMaps) > 0 {
+			if loc := rePDFTF.FindStringSubmatchIndex(s[i:]); loc != nil && loc[0] == 0 {
+				fName := s[i+loc[2] : i+loc[3]]
+				if cm, ok := fontCMaps[fName]; ok {
+					activeCMap = cm
+				} else {
+					activeCMap = nil
+				}
+				i += loc[1]
+				continue
+			}
+		}
 		switch {
 		case c == '(':
 			str, n := parsePDFLiteral(s[i:])
-			pending = append(pending, str)
+			pending = append(pending, decodePDFStringBytes([]byte(str), activeCMap, mergedCMap, false))
 			i += n
 		case c == '<' && i+1 < len(s) && s[i+1] != '<':
-			str, n := parsePDFHex(s[i:])
+			rawBytes, n := parsePDFHexBytes(s[i:])
 			if n > 0 {
-				pending = append(pending, str)
+				pending = append(pending, decodePDFStringBytes(rawBytes, activeCMap, mergedCMap, true))
 				i += n
 			} else {
 				i++
@@ -180,6 +544,30 @@ func extractBTText(stream []byte, sb *strings.Builder) {
 			i++
 		}
 	}
+}
+
+func decodePDFStringBytes(b []byte, activeCMap, mergedCMap *pdfCMap, isHex bool) string {
+	if len(b) == 0 {
+		return ""
+	}
+	// 1. Explicit UTF-16BE BOM (FE FF) works for both hex and literal strings.
+	if len(b) >= 2 && b[0] == 0xFE && b[1] == 0xFF {
+		return decodeUTF16BEBytes(b[2:])
+	}
+	// 2. For hex strings, prefer active font's /ToUnicode CMap, then merged fallback CMap.
+	if isHex {
+		if !activeCMap.empty() {
+			if txt, ok := activeCMap.decodeHexBytes(b); ok {
+				return txt
+			}
+		}
+		if !mergedCMap.empty() {
+			if txt, ok := mergedCMap.decodeHexBytes(b); ok {
+				return txt
+			}
+		}
+	}
+	return string(b)
 }
 
 func wordBoundary(s string, i, n int) bool {
@@ -273,32 +661,44 @@ func parsePDFLiteral(s string) (string, int) {
 	return b.String(), len(s)
 }
 
-func parsePDFHex(s string) (string, int) {
+func parsePDFHexBytes(s string) ([]byte, int) {
 	end := strings.IndexByte(s, '>')
 	if end < 0 {
-		return "", 0
+		return nil, 0
 	}
-	hexStr := strings.Map(func(r rune) rune {
-		if r == ' ' || r == '\n' || r == '\r' || r == '\t' {
-			return -1
-		}
-		return r
-	}, s[1:end])
-	if len(hexStr)%2 == 1 {
-		hexStr += "0"
+	b, _, ok := parsePDFHexRaw(s[1:end])
+	if !ok {
+		return nil, 0
 	}
-	var b []byte
-	for i := 0; i+1 < len(hexStr); i += 2 {
-		v, err := strconv.ParseUint(hexStr[i:i+2], 16, 8)
-		if err != nil {
-			return "", 0
-		}
-		b = append(b, byte(v))
-	}
-	return string(b), end + 1
+	return b, end + 1
 }
 
-// applyPDFText populates rec FullText/Content-related metadata from raw PDF bytes.
+func parsePDFHex(s string) (string, int) {
+	b, n := parsePDFHexBytes(s)
+	if n == 0 {
+		return "", 0
+	}
+	return string(b), n
+}
+
+func attachReagentProfileFromPDFText(rec *SourceRecord, text, uri string) {
+	if rec == nil || strings.TrimSpace(text) == "" {
+		return
+	}
+	prof := extractReagentProfileFromPDFText(text, uri)
+	if reagentMeaningfulFieldCount(prof) < 2 {
+		return
+	}
+	if rec.Metadata.Extra == nil {
+		rec.Metadata.Extra = map[string]any{}
+	}
+	rec.Metadata.Extra["reagent_profile"] = prof
+	if summary := formatReagentProfileSummary(prof); summary != "" {
+		rec.Excerpt = "[Reagent Profile]\n" + summary + "\n\n" + truncateRunes(text, DefaultExcerpt)
+	}
+}
+
+// finishPDF populates rec FullText/Content-related metadata from raw PDF bytes.
 // Returns finished record via r.finish.
 func (r *Router) finishPDF(ctx context.Context, rec *SourceRecord, raw []byte, uri string, o ReadOptions) (*SourceRecord, error) {
 	if rec.Metadata.Extra == nil {
@@ -310,6 +710,7 @@ func (r *Router) finishPDF(ctx context.Context, rec *SourceRecord, raw []byte, u
 			rec.Metadata.Extra["pdf_extraction"] = parsed.Engine
 			rec.Metadata.Extra["pdf_pages"] = parsed.Pages
 			rec.Metadata.Extra["pdf_confidence"] = parsed.Confidence
+			attachReagentProfileFromPDFText(rec, parsed.Markdown, uri)
 			return r.finish(rec, o)
 		}
 	}
@@ -319,6 +720,7 @@ func (r *Router) finishPDF(ctx context.Context, rec *SourceRecord, raw []byte, u
 	if readable && strings.TrimSpace(text) != "" {
 		rec.FullText = text
 		rec.Metadata.Extra["pdf_extraction"] = "text"
+		attachReagentProfileFromPDFText(rec, text, uri)
 		// ByteLen/SHA from text (not raw) so extracted text is not spilled-truncated.
 		return r.finish(rec, o)
 	} else {
@@ -334,6 +736,7 @@ func (r *Router) finishPDF(ctx context.Context, rec *SourceRecord, raw []byte, u
 		if !resolved {
 			rec.FullText = fmt.Sprintf("[PDF binary %d bytes cached; extract via text probe or page-level VLM]", len(raw))
 		} else {
+			attachReagentProfileFromPDFText(rec, rec.FullText, uri)
 			return r.finish(rec, o)
 		}
 	}

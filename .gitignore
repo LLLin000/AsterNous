@@ -21,3 +21,7 @@ Thumbs.db
 
 # AsterLab disposable cache
 .asterlab/cache/
+
+# Python bytecode
+__pycache__/
+*.pyc

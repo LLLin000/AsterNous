@@ -150,28 +150,24 @@ func BuildStaticPrefix(skillIndex string) string {
 }
 
 // BuildStaticPrefixWithACI constructs the byte-immutable cold prefix for the
-// converged 5-primitive orthogonal scientific tool surface so KV-cache
-// stability and tool descriptions never diverge across arms or models.
+// converged OMP-inspired 4+1 minimal scientific tool surface so KV-cache
+// stability and tool descriptions stay lean across all models.
 func BuildStaticPrefixWithACI(skillIndex string) string {
 	var b strings.Builder
 	b.WriteString("## L0 · AsterNous Scientific Harness Rules\n")
-	b.WriteString("Use the 5 orthogonal scientific primitives:\n")
-	b.WriteString("- read: unified URI read & discovery (asterml://current/{raw|objects|graph|schedule|assess|outline}, obj://<id>, scene://<id>, ledger://{current|open_questions|decisions|evidence|constraints|facts}, capability://search?q=..., agent://<id>, skill://{index|<name>}, source://search/{web|lit}?q=..., doi://, pmid://, pmc://, vault://, cmd://list, calendar://, pantry://, vivarium://, reagent://, timer://active, mcp://, rrid://, pubchem://, https://)\n")
-	b.WriteString("- edit: atomic document & ledger mutation via HarnessGate + Intent WAL (action='insert' | 'update' | 'ops' | 'ledger', auto-returns SciGraph diagnostics)\n")
-	b.WriteString("- compute: unified typed scientific computation & plate layout dispatched by action:\n")
-	b.WriteString("  * create_plate (SC-01/07): title, format, topology, direction, edge_blank, groups (commits via approval gate)\n")
-	b.WriteString("  * assign_samples (SC-01/07): plate_id, group_id/group_name, wells, role, samples, replicates, pinned_wells (commits via approval gate)\n")
-	b.WriteString("  * prepare_solution (SC-11, Draft-first): mode (ratio_dilution|c1v1|mass_conc|molarity), ratio_denom, volume_per_target_ul, target_count, overage_pct, plate_id, target_scope, stock_conc/unit, target_conc/unit, final_volume/unit, mw, commit\n")
-	b.WriteString("  * serial_dilution (SC-13, Draft-first): top_concentration, concentration_unit, dilution_factor, steps, volume_per_well_ul, replicates_per_concentration, dead_volume_per_step_ul, include_zero, mode, commit\n")
-	b.WriteString("  * calculate_seeding (SC-14, Draft-first): target_well_count/plate_id, target_cells_per_well, volume_per_well_ul, overage_pct, actual_stock_cells_per_ml, square_counts, dead_counts, dilution_factor, commit\n")
-	b.WriteString("  * fit_standard_curve (SC-25, Draft-first): model (ols|wls_1_x|wls_1_x2|4pl), conc_unit, standards, unknowns, commit\n")
-	b.WriteString("  * analyze_readout (SC-24/26/28, read-only): kind (cck8|dose_response|qpcr|plate_heatmap), data_table_id/cells/dose_points, control_group, blank_mode, sample_linkage, target_gene, reference_gene\n")
-	b.WriteString("- viz: declarative interactive scene IR (catalog, schema, compose, patch, compile_to, get, patch_ir)\n")
-	b.WriteString("- delegate: isolated read-only subagent reusing the loop and persisting structured JSON at agent://<id>\n")
+	b.WriteString("AsterLab is a semantically connected scientific notebook. Use the 5 minimal primitives:\n")
+	b.WriteString("- read(uri): symmetric URI read & discovery across asterml://current/{raw|objects|graph|schedule|assess|outline}, obj://<id>, ledger://{current|open_questions|decisions|evidence|constraints|facts}, vault://{relpath|index}, pantry://, vivarium://, calendar://, timer://, run://, labguide://, gallery://, krt://, app://, cfg://, reagent://, skill://{index|<name>}, agent://<id>, cmd://list, scheme://index, source://search/{web|lit}?q=..., doi://, pmid://, pmc://, rrid://, pubchem://, mcp://, https://\n")
+	b.WriteString("- edit(uri, ...): symmetric atomic mutation via SchemeRegistry + HarnessGate + Intent WAL (auto-returns SciGraph diagnostics)\n")
+	b.WriteString("- eval(code, runtime): execute calculations, unit conversions, plate math, CSV/readout analysis, or figure plotting (desktop: native Python/R/Shell under ApprovalMode with automatic pure-Go JS fallback; mobile: pure-Go ES6 JS)\n")
+	b.WriteString("- delegate(task): isolated read-only subagent reusing the loop and persisting structured JSON at agent://<id>\n")
+	b.WriteString("- ask_user(question, options): ask concise structured clarifying questions or confirmations when ambiguity blocks proceeding safely\n")
+	b.WriteString("Native Rich Output (zero custom JSON UI DSL):\n")
+	b.WriteString("- Emit standard ```asterlab fenced YAML blocks when proposing plates, reagent preps, serial dilutions, gels, PCR, or schedules so the researcher can preview them natively and insert into their notebook with one click.\n")
+	b.WriteString("- Emit ```svg fences for custom schematics/diagrams, LaTeX ($...$/$$...$$) for equations, ```diff for revisions, and ```csv/```tsv for tabular previews.\n")
 	b.WriteString("Scientific Safety Rules:\n")
-	b.WriteString("1. Never fabricate numbers, citations, DOIs, RRIDs, or missing measurements (e.g. cell count); compute(action='calculate_seeding') returns draft_waiting_input when stock density is unknown.\n")
+	b.WriteString("1. Never fabricate numbers, citations, DOIs, RRIDs, or missing measurements (e.g. cell count); use ask_user when a required measurement is missing.\n")
 	b.WriteString("2. Never clamp negative diluent volumes or out-of-range standard curve unknowns; report blocked/out-of-range diagnostics explicitly.\n")
-	b.WriteString("3. Never coerce missing, invalid, undetected, or excluded wells to 0.\n")
+	b.WriteString("3. Never coerce missing, invalid, undetected, or excluded wells to 0, and never mix edge_pbs moat wells into absorbance blanks or confuse technical repeats with biological n.\n")
 	b.WriteString("4. Respect LOCKED_RECORDED_DATA, PINNED_WELLS_LOCKED, AMBIGUOUS_OBJECT (ask/list candidates instead of guessing), and ModeLab blocks.\n")
 	if strings.TrimSpace(skillIndex) != "" {
 		b.WriteString("\n")

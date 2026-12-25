@@ -90,6 +90,14 @@ type WorkspaceHost interface {
 	ReadWorkspace(uri string, query string, offset, limit int) (string, error)
 }
 
+// WorkspaceMutateHost is an optional WorkspaceHost extension providing
+// symmetric preview/commit mutations for AsterLab workspace schemes
+// (pantry://, vivarium://, calendar://, timer://, run://, app://, cfg://).
+type WorkspaceMutateHost interface {
+	PrepareWorkspaceEdit(uri string, argsJSON string) (diffPreview string, autoApprove bool, err error)
+	CommitWorkspaceEdit(uri string, argsJSON string) (string, error)
+}
+
 // Host bundles the capability interfaces injected into the core.
 type Host struct {
 	Docs      DocumentHost

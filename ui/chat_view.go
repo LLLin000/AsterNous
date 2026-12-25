@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/LLLin000/AsterCore/vizui/chatfence"
 	"github.com/LLLin000/AsterUI/agent"
 	"github.com/LLLin000/AsterUI/components"
 	"github.com/LLLin000/AsterUI/craft"
@@ -33,6 +34,7 @@ type ChatCallbacks struct {
 	OnNewSession    func()
 	OnSwitchSession func(sessionID string)
 	OnInsertAsterML func(asterml string)
+	OnZoomSVG       func(svgSource string)
 	StaticOrb       bool
 }
 
@@ -61,10 +63,23 @@ func RenderChat(store *ChatStore, cb ChatCallbacks) ui.Element {
 	if cb.OnInsertAsterML != nil {
 		store.OnInsertAsterML = cb.OnInsertAsterML
 	}
-	mdOpts := &markdown.Options{
+	mdOpts := chatfence.Apply(&markdown.Options{
 		Reveal:         &markdown.Reveal{Unit: markdown.ByWord},
 		ShareSelection: true,
-	}
+	}, chatfence.Config{
+		Tokens:          tok,
+		OnInsertAsterML: cb.OnInsertAsterML,
+		OnZoomSVG:       cb.OnZoomSVG,
+		OnOpenLink: func(dest string) {
+			if cb.OnOpenCitation != nil {
+				cb.OnOpenCitation(agent.CitationItem{
+					ID:    dest,
+					Label: dest,
+					URI:   dest,
+				})
+			}
+		},
+	})
 
 	return ui.Box().Style(
 		s.Position(s.Relative),

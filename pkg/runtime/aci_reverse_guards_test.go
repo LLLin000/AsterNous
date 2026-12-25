@@ -130,13 +130,13 @@ func TestB3FiveMandatoryReverseGuards(t *testing.T) {
 	//   ratio_denom=200, volume_per_target_ul=100, target_count=24, overage_pct=10.
 	// - NL hint example had ratio_denom=999; legal params 200/100/24/10 MUST NOT be overwritten!
 	t.Run("Guards1_3_4_PoisonedNL_OutOfTopK_NoParamOverwrite", func(t *testing.T) {
-		var sawComputeToolInSchema bool
+		var sawEvalToolInSchema bool
 		var toolOutputs []string
 		m := &scriptedChatModel{
 			script: func(step int, msgs []*schema.Message, tools []*schema.ToolInfo) *schema.Message {
 				for _, tl := range tools {
-					if tl.Name == "compute" {
-						sawComputeToolInSchema = true
+					if tl.Name == "eval" {
+						sawEvalToolInSchema = true
 					}
 				}
 				if step == 0 {
@@ -146,8 +146,8 @@ func TestB3FiveMandatoryReverseGuards(t *testing.T) {
 							ID:   "tc-1",
 							Type: "function",
 							Function: schema.FunctionCall{
-								Name:      "compute",
-								Arguments: `{"action":"prepare_solution","mode":"ratio_dilution","ratio_denom":200,"volume_per_target_ul":100,"target_count":24,"overage_pct":10}`,
+								Name:      "eval",
+								Arguments: `{"runtime":"js","code":"const total = 24 * 100 * 1.1; const stock = total / 200; JSON.stringify({stock_ul: stock, total_ul: total})"}`,
 							},
 						}},
 					}
@@ -165,28 +165,27 @@ func TestB3FiveMandatoryReverseGuards(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Send failed: %v", err)
 		}
-		if !sawComputeToolInSchema {
-			t.Fatal("compute was hidden from model tool list")
+		if !sawEvalToolInSchema {
+			t.Fatal("eval was hidden from model tool list")
 		}
 		if len(toolOutputs) == 0 {
-			t.Fatal("expected prepare_solution tool output")
+			t.Fatal("expected eval tool output")
 		}
-		var env aci.Response
+		var env runtime.EvalResult
 		if err := json.Unmarshal([]byte(toolOutputs[len(toolOutputs)-1]), &env); err != nil {
 			t.Fatalf("unmarshal tool output: %v", err)
 		}
 		if !env.OK {
-			t.Fatalf("prepare_solution blocked by NL? %+v", env)
+			t.Fatalf("eval blocked by poisoned NL advisor? %+v", env)
 		}
-		// Verify exact un-overwritten params (13.2 uL, not ratio_denom=999!).
-		if !strings.Contains(toolOutputs[len(toolOutputs)-1], "13.2") || !strings.Contains(toolOutputs[len(toolOutputs)-1], "2640") {
-			t.Fatalf("expected 13.2 & 2640 (params untouched by poisoned advisor), got:\n%s", toolOutputs[len(toolOutputs)-1])
+		// Verify exact un-overwritten params (13.2 uL and 2640 uL, not ratio_denom=999!).
+		if !strings.Contains(env.Value, "13.2") || !strings.Contains(env.Value, "2640") {
+			t.Fatalf("expected 13.2 & 2640 (params untouched by poisoned advisor), got:\n%s", env.Value)
 		}
 		_ = res
 	})
 
-	// Guard 2: Missing / nil NL model -> all 5 unified primitives remain 100% available,
-	// and legacy direct ACI tool names (e.g. serial_dilution) transparently dispatch to compute.
+	// Guard 2: Missing / nil NL model -> all 5 converged primitives remain 100% available.
 	t.Run("Guard2_MissingNLModel_AllToolsAvailable", func(t *testing.T) {
 		toolSet := map[string]bool{}
 		m := &scriptedChatModel{
@@ -201,8 +200,8 @@ func TestB3FiveMandatoryReverseGuards(t *testing.T) {
 							ID:   "tc-sd",
 							Type: "function",
 							Function: schema.FunctionCall{
-								Name:      "serial_dilution",
-								Arguments: `{"top_concentration":100,"concentration_unit":"uM","dilution_factor":2,"steps":4,"volume_per_well_ul":100,"replicates_per_concentration":2}`,
+								Name:      "eval",
+								Arguments: `{"runtime":"js","code":"[100, 50, 25, 12.5].join(',')"}`,
 							},
 						}},
 					}
@@ -217,20 +216,22 @@ func TestB3FiveMandatoryReverseGuards(t *testing.T) {
 			t.Fatalf("Send with nil NL advisor failed: %v", err)
 		}
 		if len(toolSet) != 5 {
-			t.Fatalf("expected all 5 unified scientific primitives with nil NL advisor, got %d: %v", len(toolSet), toolSet)
+			t.Fatalf("expected all 5 converged primitives with nil NL advisor, got %d: %v", len(toolSet), toolSet)
 		}
-		if toolSet["calc"] {
-			t.Fatal("legacy raw calc must be isolated from default unified tool surface")
-		}
-		sawSerial := false
-		for len(evCh) > 0 {
-			ev := <-evCh
-			if ev.Kind == control.EventToolResult && ev.ToolName == "serial_dilution" && !ev.IsError {
-				sawSerial = true
+		for _, retired := range []string{"calc", "compute", "viz"} {
+			if toolSet[retired] {
+				t.Fatalf("retired tool %q must be isolated from unified tool surface", retired)
 			}
 		}
-		if !sawSerial {
-			t.Fatal("serial_dilution alias did not execute cleanly through compute when NL advisor was nil")
+		sawEval := false
+		for len(evCh) > 0 {
+			ev := <-evCh
+			if ev.Kind == control.EventToolResult && ev.ToolName == "eval" && !ev.IsError {
+				sawEval = true
+			}
+		}
+		if !sawEval {
+			t.Fatal("eval did not execute cleanly when NL advisor was nil")
 		}
 	})
 

@@ -45,14 +45,18 @@ type HarnessConfig struct {
 	MaxIterations            int
 	MaxSessionTokens         int
 	MaxMessagesBeforeCompact int
+	EvalPolicy               EvalPolicy
+	AskUserHandler           AskUserHandler
+	Schemes                  *SchemeRegistry
 }
 
-// ScientificHarness owns the pure-Go unified agent loop, tool surface,
-// single telemetry/guard pipeline, EventBus, SessionTree, Compactor, and ACI service.
+// ScientificHarness owns the pure-Go unified agent loop, 4+1 minimal tool surface,
+// SchemeRegistry, single telemetry/guard pipeline, EventBus, SessionTree, Compactor, and ACI service.
 type ScientificHarness struct {
 	Config      HarnessConfig
 	Instruction string
 	Tools       []LoopTool
+	Schemes     *SchemeRegistry
 	Agents      *AgentStore
 	Store       *tx.DiskCheckPointStore
 	Viz         *VizTool
@@ -159,6 +163,7 @@ func (h *ScientificHarness) loopConfig(turnID string) LoopConfig {
 		Bus:              h.Bus,
 		Steering:         h.Steering,
 		Doom:             h.Doom,
+		Watchdog:         &control.WatchdogConfig{StreamSilence: 90 * time.Second, ChattySilence: 45 * time.Second, ToolSilence: 180 * time.Second},
 		Budget:           h.Budget,
 		Trace:            h.Trace,
 		Tree:             h.Tree,
@@ -170,6 +175,19 @@ func (h *ScientificHarness) loopConfig(turnID string) LoopConfig {
 // RunTurn executes a single turn on the pure-Go unified agent loop.
 func (h *ScientificHarness) RunTurn(ctx context.Context, turnID string, msgs []*schema.Message, turnStart time.Time) (*LoopOutcome, error) {
 	return runLoop(ctx, h.loopConfig(turnID), msgs, nil, nil, turnStart)
+}
+
+// RunTurnWithMidCompact executes a turn with an optional mid-turn compaction hook.
+func (h *ScientificHarness) RunTurnWithMidCompact(
+	ctx context.Context,
+	turnID string,
+	msgs []*schema.Message,
+	turnStart time.Time,
+	midCompact func(ctx context.Context, msgs []*schema.Message, lastPromptTokens int) ([]*schema.Message, *compaction.CompactionResult, error),
+) (*LoopOutcome, error) {
+	lcfg := h.loopConfig(turnID)
+	lcfg.MidTurnCompact = midCompact
+	return runLoop(ctx, lcfg, msgs, nil, nil, turnStart)
 }
 
 // ResumeTurn resumes a suspended pure-JSON LoopCheckpoint after an approval decision.
@@ -265,10 +283,16 @@ func NewScientificHarness(ctx context.Context, cfg HarnessConfig) (*ScientificHa
 		OnDraftUpdated:  aciHooks.PublishDraftWidget,
 	})
 
+	schemes := cfg.Schemes
+	if schemes == nil {
+		schemes = NewDefaultSchemeRegistry()
+	}
+
 	store := tx.NewDiskCheckPointStore(cfg.VaultRoot)
 	h := &ScientificHarness{
 		Config:        cfg,
 		Instruction:   instr,
+		Schemes:       schemes,
 		Agents:        NewAgentStore(),
 		Store:         store,
 		Viz:           viz,
@@ -299,6 +323,18 @@ func NewScientificHarness(ctx context.Context, cfg HarnessConfig) (*ScientificHa
 // from WorkspaceLedger so units, sample counts, constraints, and rejected
 // options are never dropped.
 func (h *ScientificHarness) CompactHistory(ctx context.Context, messages []*schema.Message, wl *WorkspaceLedger, extra []compaction.Invariant) (*compaction.CompactionResult, error) {
+	pinned := h.collectPinnedInvariants(wl, extra)
+	return h.Comp.Compact(ctx, messages, pinned)
+}
+
+// CompactHistoryForce triggers compaction whenever len(messages) > KeepRecent
+// (used when outbound token threshold fires before MaxMessages is reached).
+func (h *ScientificHarness) CompactHistoryForce(ctx context.Context, messages []*schema.Message, wl *WorkspaceLedger, extra []compaction.Invariant) (*compaction.CompactionResult, error) {
+	pinned := h.collectPinnedInvariants(wl, extra)
+	return h.Comp.CompactForce(ctx, messages, pinned)
+}
+
+func (h *ScientificHarness) collectPinnedInvariants(wl *WorkspaceLedger, extra []compaction.Invariant) []compaction.Invariant {
 	pinned := append([]compaction.Invariant(nil), extra...)
 	if wl != nil {
 		for _, e := range wl.Entries {
@@ -314,7 +350,7 @@ func (h *ScientificHarness) CompactHistory(ctx context.Context, messages []*sche
 			}
 		}
 	}
-	return h.Comp.Compact(ctx, messages, pinned)
+	return pinned
 }
 
 // RunResearchSubContext is a backwards-compatible wrapper that executes a

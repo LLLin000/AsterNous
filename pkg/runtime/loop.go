@@ -16,6 +16,7 @@ import (
 	"github.com/cloudwego/eino/schema"
 
 	"github.com/LLLin000/AsterNous/pkg/aci"
+	"github.com/LLLin000/AsterNous/pkg/compaction"
 	"github.com/LLLin000/AsterNous/pkg/control"
 	modelpkg "github.com/LLLin000/AsterNous/pkg/model"
 	"github.com/LLLin000/AsterNous/pkg/tx"
@@ -110,36 +111,58 @@ type LoopConfig struct {
 	Bus              *control.EventBus
 	Steering         *control.SteeringQueue
 	Doom             *control.DoomLoopGuard
+	Repeat           *control.RepeatCallGuard
+	ValGuard         *control.ValidationErrorGuard
+	Watchdog         *control.WatchdogConfig
 	Budget           *control.BudgetGuard
 	Trace            *tx.TraceLogger
 	Tree             *tx.SessionTree
 	DiagnosePostEdit func() []aci.DiagnosticItem
 	DocHashFn        func() string
+	// MidTurnCompact optionally checks and trims/compacts msgs between loop steps.
+	// When it returns a non-nil CompactionResult with SummarizedCount > 0, the
+	// loop records it on LoopOutcome.MidTurnCompactions so the caller persists it
+	// across ALL exit paths (normal, cancel, watchdog, error, approval pause).
+	MidTurnCompact func(ctx context.Context, msgs []*schema.Message, lastPromptTokens int) ([]*schema.Message, *compaction.CompactionResult, error)
 }
 
 // LoopOutcome describes the final or suspended state of a runLoop invocation.
 type LoopOutcome struct {
-	Text           string
-	Reasoning      string
-	InputTokens    int
-	CachedTokens   int
-	OutputTokens   int
-	CostUSD        float64
-	Provider       string
-	ResolvedModel  string
-	FirstTokenMs   int64
-	TotalLatencyMs int64
-	Checkpoint     *LoopCheckpoint // non-nil when paused awaiting user approval
+	Text               string
+	Reasoning          string
+	InputTokens        int
+	CachedTokens       int
+	OutputTokens       int
+	CostUSD            float64
+	Provider           string
+	ResolvedModel      string
+	FirstTokenMs       int64
+	TotalLatencyMs     int64
+	Checkpoint         *LoopCheckpoint                // non-nil when paused awaiting user approval
+	MidTurnCompactions []*compaction.CompactionResult // compactions occurred mid-turn for guaranteed persistence
 }
 
 // runLoop executes the pure-Go deterministic agent loop modeled on pi-mono's
 // agent-loop.ts spine:
 //
-//	turn_start -> stream LLM (with empty-reply retry guard) ->
+//	turn_start -> stream LLM (with empty-reply, runaway & reasoning-loop guards) ->
 //	parallel read-only tools + serial mutating tools via ONE middleware ->
 //	mid-turn SteeringQueue.Drain() -> repeat until stop / approval / budget / abort.
 func runLoop(ctx context.Context, cfg LoopConfig, initialMsgs []*schema.Message, resume *LoopCheckpoint, approved *bool, turnStart time.Time) (*LoopOutcome, error) {
 	out := &LoopOutcome{}
+	if cfg.Repeat == nil {
+		cfg.Repeat = control.NewRepeatCallGuard(3)
+	}
+	if cfg.ValGuard == nil {
+		cfg.ValGuard = control.NewValidationErrorGuard(3)
+	}
+	var wd *control.StreamWatchdog
+	if cfg.Watchdog != nil {
+		var cleanup context.CancelFunc
+		ctx, wd, cleanup = control.WatchContext(ctx, *cfg.Watchdog)
+		defer cleanup()
+	}
+
 	toolByName := make(map[string]LoopTool, len(cfg.Tools))
 	toolInfos := make([]*schema.ToolInfo, 0, len(cfg.Tools))
 	for _, tl := range cfg.Tools {
@@ -168,6 +191,7 @@ func runLoop(ctx context.Context, cfg LoopConfig, initialMsgs []*schema.Message,
 		maxIter = 24
 	}
 	emptyRetried := false
+	streamGuardRetried := false
 	lastStepHadToolError := false
 
 	// If resuming from a suspended approval checkpoint, finish the pending write
@@ -230,13 +254,42 @@ func runLoop(ctx context.Context, cfg LoopConfig, initialMsgs []*schema.Message,
 		if err := ctx.Err(); err != nil {
 			return out, err
 		}
+		if iter > 0 && cfg.MidTurnCompact != nil {
+			if nextMsgs, cres, cerr := cfg.MidTurnCompact(ctx, msgs, out.InputTokens); cerr == nil && len(nextMsgs) > 0 {
+				msgs = nextMsgs
+				if cfg.Instruction != "" && (len(msgs) == 0 || msgs[0] == nil || msgs[0].Role != schema.System) {
+					msgs = append([]*schema.Message{schema.SystemMessage(cfg.Instruction)}, msgs...)
+				}
+				if cres != nil && cres.SummarizedCount > 0 {
+					out.MidTurnCompactions = append(out.MidTurnCompactions, cres)
+					if rem := compaction.PostCompactionReminder(cres); rem != "" {
+						msgs = append(msgs, schema.UserMessage(rem))
+					}
+				}
+			}
+		}
 		if cfg.ModelProfile != nil && cfg.ModelProfile.InjectStepReminder && lastStepHadToolError {
 			msgs = append(msgs, schema.UserMessage("[Step Reminder] A previous tool call returned an error. Inspect the exact error/diagnostics and correct the parameters before retrying."))
 		}
 		lastStepHadToolError = false
 
-		assistantMsg, err := invokeModel(ctx, boundModel, msgs, cfg, out, turnStart)
+		wd.ResetForNextStream()
+		assistantMsg, err := invokeModel(ctx, boundModel, msgs, cfg, out, turnStart, wd)
 		if err != nil {
+			if !streamGuardRetried && (err == control.ErrRunawayToolArgs || err == control.ErrReasoningLoop) {
+				streamGuardRetried = true
+				publishLoopEvent(cfg, control.HarnessEvent{
+					Kind:  control.EventDoomLoopTriggered,
+					Error: err.Error(),
+				})
+				msgs = append(msgs, schema.UserMessage("[System] Your previous generation entered a repetitive loop ("+err.Error()+") and was stopped. Emit a concise, non-repetitive response or corrected tool call now."))
+				continue
+			}
+			if wd != nil {
+				if tripped, reason := wd.Tripped(); tripped {
+					return out, fmt.Errorf("%w: %s", control.ErrWatchdogTimeout, reason)
+				}
+			}
 			return out, err
 		}
 		if assistantMsg == nil {
@@ -262,7 +315,9 @@ func runLoop(ctx context.Context, cfg LoopConfig, initialMsgs []*schema.Message,
 		msgs = append(msgs, assistantMsg)
 
 		// Execute tool batch: read-only calls in parallel, mutating calls serially.
+		wd.EnterTool()
 		batchResults, paused, hadErr := executeToolBatch(ctx, cfg, toolByName, assistantMsg.ToolCalls, msgs)
+		wd.ExitTool()
 		for _, br := range batchResults {
 			msgs = appendToolResult(cfg, msgs, br.callID, br.toolName, br.content)
 		}
@@ -270,6 +325,7 @@ func runLoop(ctx context.Context, cfg LoopConfig, initialMsgs []*schema.Message,
 			lastStepHadToolError = true
 		}
 		if paused != nil {
+			wd.Pause()
 			paused.CheckpointID = "cp-" + cfg.TurnID
 			out.Checkpoint = paused
 			return out, nil
@@ -416,7 +472,7 @@ func executeSingleTool(
 		}
 	}
 	if !ok {
-		err := codedErr("UNKNOWN_TOOL", fmt.Sprintf("unknown tool %q", toolName), "call read(\"capability://search\") or use one of the 5 primitives: read, edit, compute, viz, delegate")
+		err := codedErr("UNKNOWN_TOOL", fmt.Sprintf("unknown tool %q", toolName), `use one of the 5 primitives: read, edit, eval, delegate, ask_user (call read("scheme://index") to inspect available URI schemes)`)
 		txt, _ := recordToolOutcome(cfg, toolName, callID, argsJSON, time.Now(), "", false, err)
 		return batchToolResult{callID: callID, toolName: toolName, content: txt}, nil, true
 	}
@@ -560,6 +616,20 @@ func recordToolOutcome(cfg LoopConfig, toolName, callID, argsJSON string, start 
 			finalErr = fmt.Errorf("doom loop circuit breaker: %s", hint)
 		}
 	}
+	if cfg.ValGuard != nil && finalErr == err {
+		tripped, hint := cfg.ValGuard.Record(toolName, errCode)
+		if tripped {
+			publishLoopEvent(cfg, control.HarnessEvent{Kind: control.EventDoomLoopTriggered, ToolName: toolName, Error: hint})
+			finalErr = fmt.Errorf("%s", hint)
+		}
+	}
+	if cfg.Repeat != nil && finalErr == nil {
+		tripped, hint := cfg.Repeat.Record(toolName, argsJSON, false, outStr)
+		if tripped {
+			publishLoopEvent(cfg, control.HarnessEvent{Kind: control.EventDoomLoopTriggered, ToolName: toolName, Error: hint})
+			finalErr = fmt.Errorf("%s", hint)
+		}
+	}
 	if finalErr != nil {
 		return fmt.Sprintf("[TOOL_ERROR] %s", finalErr.Error()), finalErr
 	}
@@ -591,7 +661,7 @@ func attachPostEditDiagnostics(outStr string, diagnoseFn func() []aci.Diagnostic
 	return string(b)
 }
 
-func invokeModel(ctx context.Context, m einomodel.ToolCallingChatModel, msgs []*schema.Message, cfg LoopConfig, out *LoopOutcome, turnStart time.Time) (*schema.Message, error) {
+func invokeModel(ctx context.Context, m einomodel.ToolCallingChatModel, msgs []*schema.Message, cfg LoopConfig, out *LoopOutcome, turnStart time.Time, wd *control.StreamWatchdog) (*schema.Message, error) {
 	if m == nil {
 		return nil, fmt.Errorf("no model configured")
 	}
@@ -614,6 +684,8 @@ func invokeModel(ctx context.Context, m einomodel.ToolCallingChatModel, msgs []*
 		var chunks []*schema.Message
 		var streamIn, streamCached, streamOut int
 		var streamCost float64
+		var runawayGuard control.RunawayArgsDetector
+		var reasoningGuard control.ReasoningLoopDetector
 		for {
 			chunk, rerr := sr.Recv()
 			if rerr == io.EOF {
@@ -625,8 +697,10 @@ func invokeModel(ctx context.Context, m einomodel.ToolCallingChatModel, msgs []*
 			if chunk == nil {
 				continue
 			}
-			if chunk.Content != "" || chunk.ReasoningContent != "" || len(chunk.ToolCalls) > 0 {
+			hasPayload := chunk.Content != "" || chunk.ReasoningContent != "" || len(chunk.ToolCalls) > 0
+			if hasPayload {
 				markFirst()
+				wd.TouchActivity(true)
 			}
 			if chunk.Content != "" {
 				out.Text += chunk.Content
@@ -635,6 +709,14 @@ func invokeModel(ctx context.Context, m einomodel.ToolCallingChatModel, msgs []*
 			if chunk.ReasoningContent != "" {
 				out.Reasoning += chunk.ReasoningContent
 				publishLoopEvent(cfg, control.HarnessEvent{Kind: control.EventThinkingDelta, Text: chunk.ReasoningContent})
+				if reasoningGuard.Feed(chunk.ReasoningContent) {
+					return nil, control.ErrReasoningLoop
+				}
+			}
+			for _, tc := range chunk.ToolCalls {
+				if tc.Function.Arguments != "" && runawayGuard.Feed(tc.Function.Arguments) {
+					return nil, control.ErrRunawayToolArgs
+				}
 			}
 			if chunk.ResponseMeta != nil && chunk.ResponseMeta.Usage != nil {
 				u := chunk.ResponseMeta.Usage

@@ -69,14 +69,18 @@ func (s *AgentStore) ListIDs() []string {
 	return out
 }
 
-// buildUnifiedTools constructs the converged 5-primitive orthogonal scientific
-// tool surface:
+// buildUnifiedTools constructs the converged OMP-inspired 4+1 minimal
+// scientific tool surface:
 //
-//  1. read     (unified URI namespace: asterml/obj/scene/viz/ledger/skill/source/capability/agent/cmd/calendar/pantry/vivarium/reagent/timer/vault/doi/pmid/pmc/mcp/rrid/pubchem/https)
-//  2. edit     (unified atomic doc edit: ops, ledger://current, insert, update -> single HarnessGate + post-write SciGraph diagnostics)
-//  3. compute  (unified typed scientific ACI computation & layout dispatched by action: create_plate | assign_samples | prepare_solution | serial_dilution | calculate_seeding | fit_standard_curve | analyze_readout)
-//  4. viz      (declarative scene IR)
-//  5. delegate (first-class read-only subagent reusing runLoop)
+//  1. read     (unified URI namespace via SchemeRegistry: asterml/obj/ledger/vault/pantry/vivarium/calendar/timer/run/labguide/gallery/krt/app/cfg/skill/source/capability/agent/cmd/doi/pmid/pmc/mcp/rrid/pubchem/reagent/scheme/https)
+//  2. edit     (symmetric URI mutations governed by SchemeRegistry + HarnessGate + post-write SciGraph diagnostics)
+//  3. eval     (desktop native Python/R/Shell under ApprovalMode with seamless pure-Go goja JS fallback; mobile pure-Go goja JS only; side-channel media artifact discovery)
+//  4. delegate (first-class read-only subagent reusing runLoop)
+//  5. ask_user (structured human-in-the-loop confirmation/choice card)
+//
+// Legacy 75-param `compute` and 10.8 KB 69-component `viz` JSON DSL tools are
+// retired from the LLM tool surface to eliminate cold-prefix prompt tax and
+// high schema-error rates.
 func buildUnifiedTools(h *ScientificHarness, cfg HarnessConfig, effectiveHost *host.Host, reg *skills.Registry, mcpReg *mcp.Registry) []LoopTool {
 	readTool := &ReadTool{
 		Router:          cfg.Router,
@@ -99,17 +103,12 @@ func buildUnifiedTools(h *ScientificHarness, cfg HarnessConfig, effectiveHost *h
 		AlwaysAskEdit:   cfg.AlwaysAskEdit,
 		AutoApproveEdit: cfg.AutoApproveEdit,
 	}
-	vizTool := h.Viz
-	if vizTool != nil {
-		vizTool.Telemetry = nil
-	}
 
 	readInfo, _ := readTool.Info(context.Background())
 	if readInfo != nil {
-		readInfo.Desc = "Unified read over ALL AsterLab URIs and scientific workspace discovery: asterml://current/{raw|objects|graph|schedule|assess|outline}, obj://<id|?q=...>, scene://<id>, viz://<id>, ledger://{current|open_questions|decisions|evidence|constraints|facts}, capability://search?q=...&wave=...&component=..., agent://<id>, skill://{index|<name>}, source://search/{web|lit}?q=..., doi://<doi>, pmid://<pmid>, pmc://<pmcid>, vault://{relpath|index}, cmd://{list|describe/<id>}, calendar://..., pantry://..., vivarium://..., reagent://..., timer://active, mcp://..., rrid://..., pubchem://..., https://..."
+		readInfo.Desc = "Unified read over ALL AsterLab URIs (symmetric with edit): asterml://current/{raw|objects|graph|schedule|assess|outline}, obj://<id|?q=...>, ledger://{current|open_questions|decisions|evidence|constraints|facts}, vault://{relpath|index}, pantry://..., vivarium://..., calendar://..., timer://..., run://..., labguide://..., gallery://..., krt://..., app://..., cfg://..., reagent://..., skill://{index|<name>}, agent://<id>, cmd://{list|describe/<id>}, capability://search?q=..., scheme://index, source://search/{web|lit}?q=..., doi://..., pmid://..., pmc://..., rrid://..., pubchem://..., mcp://..., https://..."
 	}
 
-	vizInfo, _ := vizTool.Info(context.Background())
 	editInfo := unifiedEditToolInfo()
 
 	tools := []LoopTool{
@@ -122,44 +121,9 @@ func buildUnifiedTools(h *ScientificHarness, cfg HarnessConfig, effectiveHost *h
 			},
 		},
 		buildUnifiedEditTool(h, editTool, editInfo, cfg),
-		buildUnifiedComputeTool(h),
-		{
-			Name:     "viz",
-			Info:     vizInfo,
-			ReadOnly: false,
-			Run: func(ctx context.Context, _ string, argsJSON string) (string, error) {
-				out, err := vizTool.InvokableRun(ctx, argsJSON)
-				if err == nil && h.Bus != nil {
-					var req struct {
-						Action  string `json:"action"`
-						SceneID string `json:"scene_id"`
-					}
-					if json.Unmarshal([]byte(argsJSON), &req) == nil && (req.Action == "compose" || req.Action == "patch" || req.Action == "patch_ir") && req.SceneID != "" {
-						var meta struct {
-							Revision uint64 `json:"revision"`
-							Rev      uint64 `json:"rev"`
-						}
-						_ = json.Unmarshal([]byte(out), &meta)
-						rev := meta.Revision
-						if rev == 0 {
-							rev = meta.Rev
-						}
-						sid, tid := h.telemetry.activeTurn()
-						h.Bus.Publish(control.HarnessEvent{
-							Kind:          control.EventSceneUpdated,
-							SessionID:     sid,
-							TurnID:        tid,
-							ToolName:      "viz",
-							SceneID:       req.SceneID,
-							SceneRevision: rev,
-							SceneJSON:     out,
-						})
-					}
-				}
-				return out, err
-			},
-		},
+		buildEvalTool(cfg),
 		buildDelegateTool(h, cfg, readTool),
+		buildAskUserTool(cfg.AskUserHandler),
 	}
 
 	return tools
@@ -438,6 +402,27 @@ func runUnifiedRead(ctx context.Context, h *ScientificHarness, rt *ReadTool, arg
 		return "", codedErr("INVALID_ARGS", "uri is required", `set uri, e.g. "asterml://current/outline"`)
 	}
 
+	// Unified URI: scheme://index or scheme://<name> -> SchemeRegistry introspection
+	if strings.HasPrefix(uri, "scheme://") && h != nil && h.Schemes != nil {
+		target := strings.Trim(strings.TrimPrefix(uri, "scheme://"), "/")
+		if target == "" || target == "index" {
+			return h.Schemes.SummaryJSON(), nil
+		}
+		sp, ok := h.Schemes.Resolve(target)
+		if !ok {
+			return "", codedErr("UNKNOWN_SCHEME", fmt.Sprintf("unknown scheme %q", target), `call read("scheme://index") to list registered URI schemes`)
+		}
+		b, _ := json.Marshal(sp)
+		return string(b), nil
+	}
+
+	// Custom SchemeRegistry ReadHandler hook (OMP internal-urls symmetry).
+	if h != nil && h.Schemes != nil {
+		if sp, ok := h.Schemes.Resolve(uri); ok && sp.ReadHandler != nil {
+			return sp.ReadHandler(ctx, uri, argsJSON)
+		}
+	}
+
 	// Unified URI: asterml://current/outline -> aci.ObserveWorkspace
 	if (uri == "asterml://current/outline" || strings.HasPrefix(uri, "asterml://current/outline?")) && h != nil && h.ACI != nil {
 		includeRaw := strings.Contains(uri, "raw=true")
@@ -502,11 +487,11 @@ func runUnifiedRead(ctx context.Context, h *ScientificHarness, rt *ReadTool, arg
 func unifiedEditToolInfo() *schema.ToolInfo {
 	return &schema.ToolInfo{
 		Name: "edit",
-		Desc: "Unified atomic document edit tool governed by HarnessGate + Intent WAL with automatic post-write SciGraph diagnostics. Supports: (1) action='insert' (component kind/title/preset/props), (2) action='update' (module_id/lab_action/props), (3) raw ops batches ({uri, expected_hash, idempotency_key, ops}), or (4) ledger://current state updates (ledger.upsert/resolve/remove).",
+		Desc: "Symmetric atomic edit across AsterLab URI schemes governed by SchemeRegistry + HarnessGate + Intent WAL with automatic post-write SciGraph diagnostics. Supports: (1) asterml:// / vault:// document edits (action='insert'|'update' or raw ops batch), (2) ledger://current state updates, and (3) workspace/app schemes (pantry://, vivarium://, calendar://, timer://, run://, gallery://, krt://, app://, cfg://).",
 		ParamsOneOf: schema.NewParamsOneOfByParams(map[string]*schema.ParameterInfo{
 			"action":          {Type: schema.String, Desc: "Optional mode: 'insert' | 'update' | 'ops' | 'ledger' (auto-inferred when omitted)"},
-			"uri":             {Type: schema.String, Desc: "Target document URI (e.g. vault://exp.asterml or ledger://current)"},
-			"expected_hash":   {Type: schema.String, Desc: "SHA-256 of current on-disk content (optional for ACI insert/update and ledger://current)"},
+			"uri":             {Type: schema.String, Desc: "Target URI (e.g. asterml://current, vault://exp.asterml, ledger://current, pantry://..., calendar://..., timer://..., app://..., cfg://...)"},
+			"expected_hash":   {Type: schema.String, Desc: "SHA-256 of current on-disk content (optional for ACI insert/update, workspace schemes, and ledger://current)"},
 			"idempotency_key": {Type: schema.String, Desc: "Unique idempotency key per edit intent"},
 			"kind":            {Type: schema.String, Desc: "For action='insert': step | param_table | checklist | timer | data_table | group_table | calculator | prose | plate | figure | attachment | subflow"},
 			"title":           {Type: schema.String, Desc: "For action='insert': human-readable component title"},
@@ -515,7 +500,7 @@ func unifiedEditToolInfo() *schema.ToolInfo {
 			"index":           {Type: schema.Integer, Desc: "Optional insertion index"},
 			"module_id":       {Type: schema.String, Desc: "For action='update': target module ID"},
 			"lab_action":      {Type: schema.String, Desc: "For action='update': lab.check | lab.param_actual | lab.plate_exclude | doc.append_note"},
-			"props":           {Type: schema.Object, Desc: "Component fields for insert/update"},
+			"props":           {Type: schema.Object, Desc: "Component or subsystem fields for insert/update"},
 			"ops": {
 				Type: schema.Array,
 				Desc: "For raw ops or ledger://current edits: [{command_id, args, client_ref, anchor, replacement, target_block_id, field, value}]",
@@ -553,6 +538,44 @@ func buildUnifiedEditTool(h *ScientificHarness, et *EditTool, info *schema.ToolI
 			}
 			if err := json.Unmarshal([]byte(argsJSON), &probe); err != nil {
 				return nil, codedErr("INVALID_ARGS", "malformed JSON arguments: "+err.Error(), "resend edit args as valid JSON")
+			}
+
+			// 0. Symmetric SchemeRegistry dispatch & write-tier enforcement.
+			if h != nil && h.Schemes != nil && probe.URI != "" {
+				if sp, ok := h.Schemes.Resolve(probe.URI); ok {
+					if sp.WriteTier == WriteTierReadOnly {
+						return nil, codedErr("READ_ONLY_SCHEME", fmt.Sprintf("scheme %q is read-only", sp.Scheme), `inspect read("scheme://index") for writable schemes`)
+					}
+					if sp.EditPrepare != nil {
+						unlock := h.Schemes.LockRewrite(probe.URI)
+						defer unlock()
+						return sp.EditPrepare(ctx, callID, probe.URI, argsJSON)
+					}
+					if (sp.Backing == "workspace" || sp.Backing == "ui") && h.effectiveHost != nil && h.effectiveHost.Workspace != nil {
+						if mut, ok := h.effectiveHost.Workspace.(host.WorkspaceMutateHost); ok {
+							unlock := h.Schemes.LockRewrite(probe.URI)
+							defer unlock()
+							preview, autoOK, err := mut.PrepareWorkspaceEdit(probe.URI, argsJSON)
+							if err != nil {
+								return nil, err
+							}
+							if autoOK || sp.WriteTier == WriteTierAuto {
+								out, cerr := mut.CommitWorkspaceEdit(probe.URI, argsJSON)
+								if cerr != nil {
+									return nil, cerr
+								}
+								return &PendingWrite{ToolName: "edit", CallID: callID, ArgsJSON: argsJSON, URI: probe.URI, BlockedOutput: out}, nil
+							}
+							return &PendingWrite{
+								ToolName:    "edit",
+								CallID:      callID,
+								ArgsJSON:    argsJSON,
+								URI:         probe.URI,
+								DiffPreview: preview,
+							}, nil
+						}
+					}
+				}
 			}
 
 			// 1. Ledger edits execute immediately (do not touch .asterml).
@@ -621,9 +644,27 @@ func buildUnifiedEditTool(h *ScientificHarness, et *EditTool, info *schema.ToolI
 			}
 
 			// 3. Raw hybrid / astercmd ops route.
+			if h != nil && h.Schemes != nil {
+				unlock := h.Schemes.LockRewrite(probe.URI)
+				defer unlock()
+			}
 			return prepareRawEdit(et, callID, argsJSON, cfg)
 		},
 		CommitWrite: func(ctx context.Context, pw *PendingWrite) (string, error) {
+			if h != nil && h.Schemes != nil && pw.URI != "" {
+				if sp, ok := h.Schemes.Resolve(pw.URI); ok {
+					unlock := h.Schemes.LockRewrite(pw.URI)
+					defer unlock()
+					if sp.EditCommit != nil {
+						return sp.EditCommit(ctx, pw)
+					}
+					if (sp.Backing == "workspace" || sp.Backing == "ui") && h.effectiveHost != nil && h.effectiveHost.Workspace != nil {
+						if mut, ok := h.effectiveHost.Workspace.(host.WorkspaceMutateHost); ok {
+							return mut.CommitWorkspaceEdit(pw.URI, pw.ArgsJSON)
+						}
+					}
+				}
+			}
 			if pw.IsACI && h != nil && h.ACI != nil {
 				resp, err := h.ACI.CommitPreparedAction(ctx, &aci.PreparedEdit{
 					Action:         pw.ToolName,

@@ -54,6 +54,9 @@ type SessionConfig struct {
 	MaxToolSteps             int
 	MaxIterations            int
 	MaxSessionTokens         int
+	EvalPolicy               EvalPolicy
+	AskUserHandler           AskUserHandler
+	Schemes                  *SchemeRegistry
 }
 
 type ApprovalRequest struct {
@@ -94,9 +97,12 @@ type Session struct {
 	Harness   *ScientificHarness
 	Workspace *WorkspaceLedger
 
-	mu       sync.Mutex
-	cancelFn context.CancelFunc
-	pending  *LoopCheckpoint
+	mu                 sync.Mutex
+	cancelFn           context.CancelFunc
+	pending            *LoopCheckpoint
+	estimator          *compaction.OutboundEstimator
+	compGate           *compaction.CompactionGate
+	toolClearedThrough int
 }
 
 func newTurnID() string {
@@ -166,11 +172,22 @@ func OpenSession(ctx context.Context, cfg SessionConfig) (*Session, error) {
 		MaxIterations:            cfg.MaxIterations,
 		MaxSessionTokens:         cfg.MaxSessionTokens,
 		MaxMessagesBeforeCompact: cfg.MaxMessagesBeforeCompact,
+		EvalPolicy:               cfg.EvalPolicy,
+		AskUserHandler:           cfg.AskUserHandler,
+		Schemes:                  cfg.Schemes,
 	})
 	if err != nil {
 		return nil, err
 	}
-	s := &Session{Config: cfg, Host: effectiveHost, Harness: h, Workspace: wl}
+	s := &Session{
+		Config:             cfg,
+		Host:               effectiveHost,
+		Harness:            h,
+		Workspace:          wl,
+		estimator:          compaction.NewOutboundEstimator(),
+		compGate:           compaction.NewCompactionGate(),
+		toolClearedThrough: -1,
+	}
 	if cp, err := loadLoopCheckpoint(cfg.VaultRoot, cfg.SessionID); err != nil {
 		return nil, err
 	} else if cp != nil {
@@ -612,83 +629,62 @@ func (s *Session) SendContent(ctx context.Context, userText string, attachments 
 	}
 	msgs := reconstructMessages(lineage)
 
+	modelKey := s.modelCalibrationKey()
+	ctxWindow := 0
+	compactRatio := 0.0
+	if s.Config.ModelProfile != nil {
+		ctxWindow = s.Config.ModelProfile.ContextWindow
+		compactRatio = s.Config.ModelProfile.CompactThresholdRatio
+	}
+
+	// Stage 1 (pre-compaction): cursor-anchored toolclear trims old verbose tool
+	// outputs (>600 chars outside latest 3) while locking prefix indices for KV-Cache.
+	if tcRes, tcErr := compaction.ClearOldToolOutputs(msgs, compaction.ToolClearConfig{
+		KeepLatest:     3,
+		MinChars:       600,
+		ClearedThrough: s.toolClearedThrough,
+		ArchiveFn:      compaction.FileToolArchiver(s.Config.VaultRoot, s.Config.SessionID),
+	}); tcErr == nil && tcRes != nil {
+		msgs = tcRes.Messages
+		s.toolClearedThrough = tcRes.NewClearedThrough
+	}
+
+	sysPrompt := ""
+	if s.Harness != nil {
+		sysPrompt = s.Harness.Instruction
+	}
+	estTokens := s.estimator.Estimate(modelKey, msgs, sysPrompt)
 	needCompact := s.Config.MaxMessagesBeforeCompact > 0 && len(msgs) > s.Config.MaxMessagesBeforeCompact
-	if !needCompact && s.Config.ModelProfile != nil && s.Config.ModelProfile.ContextWindow > 0 && s.Config.ModelProfile.CompactThresholdRatio > 0 && len(msgs) > 4 {
-		charSum := 0
-		for _, m := range msgs {
-			if m != nil {
-				charSum += len(m.Content)
-			}
-		}
-		approxTokens := charSum / 4
-		limit := int(float64(s.Config.ModelProfile.ContextWindow) * s.Config.ModelProfile.CompactThresholdRatio)
-		if approxTokens > limit {
+	tokenTriggered := false
+	if !needCompact && ctxWindow > 0 && compactRatio > 0 && len(msgs) > 4 {
+		if should, _ := s.compGate.ShouldCompact(estTokens, ctxWindow, compactRatio); should {
 			needCompact = true
+			tokenTriggered = true
 		}
 	}
+	var postCompactReminder string
 	if needCompact {
-		out, err := s.Harness.CompactHistory(ctx, msgs, s.Workspace, nil)
+		var out *compaction.CompactionResult
+		var err error
+		if tokenTriggered {
+			out, err = s.Harness.CompactHistoryForce(ctx, msgs, s.Workspace, nil)
+		} else {
+			out, err = s.Harness.CompactHistory(ctx, msgs, s.Workspace, nil)
+		}
 		if err != nil {
 			return nil, err
 		}
-		// Persist the real compaction summary + pinned invariants into SessionTree
-		// so future turns reconstruct cleanly from this node without re-compacting!
-		var summaryParts []string
-		for _, m := range out.Messages {
-			if m != nil && m.Role == schema.System && strings.TrimSpace(m.Content) != "" {
-				summaryParts = append(summaryParts, strings.TrimSpace(m.Content))
-			}
-		}
-		var invLines []string
-		for _, inv := range out.Anchored {
-			invLines = append(invLines, fmt.Sprintf("%s: %s", inv.Kind, inv.Value))
-		}
-		compContent := strings.Join(summaryParts, "\n\n")
-		if compContent == "" {
-			compContent = fmt.Sprintf("[Compacted %d message(s)]", out.SummarizedCount)
-		}
-		if _, err := s.Harness.Tree.Append(tx.SessionEntry{
-			Kind:       "compaction",
-			Role:       "system",
-			Content:    compContent,
-			Invariants: invLines,
-			DocHash:    s.docHash(),
-		}); err != nil {
-			return nil, err
-		}
-		// Re-append the kept recent non-system entries after the compaction node
-		// so Lineage() scanning backward to compaction sees summary + recent tail cleanly.
-		for _, m := range out.Messages {
-			if m == nil || m.Role == schema.System {
-				continue
-			}
-			entry := tx.SessionEntry{
-				Kind:       string(m.Role),
-				Role:       string(m.Role),
-				Content:    m.Content,
-				Reasoning:  m.ReasoningContent,
-				ToolCallID: m.ToolCallID,
-				ToolName:   m.ToolName,
-				DocHash:    s.docHash(),
-			}
-			for _, tc := range m.ToolCalls {
-				entry.ToolCalls = append(entry.ToolCalls, tx.ToolCallRecord{
-					ID: tc.ID, Type: tc.Type, Name: tc.Function.Name, Arguments: tc.Function.Arguments,
-				})
-			}
-			if _, err := s.Harness.Tree.Append(entry); err != nil {
+		if out != nil && out.SummarizedCount > 0 {
+			if err := s.persistCompactionUninterruptible(turnID, out); err != nil {
 				return nil, err
 			}
+			afterEst := s.estimator.Estimate(modelKey, out.Messages, sysPrompt)
+			s.compGate.RecordCompactionOutcome(s.compGate.EffectiveTokens(estTokens), afterEst, ctxWindow)
+			s.toolClearedThrough = -1
+			msgs = out.Messages
+			res.Compacted = true
+			postCompactReminder = compaction.PostCompactionReminder(out)
 		}
-		msgs = out.Messages
-		res.Compacted = true
-		s.publish(control.HarnessEvent{
-			Kind:                control.EventContextCompacted,
-			TurnID:              turnID,
-			CompactedCount:      out.SummarizedCount,
-			PreservedInvariants: invLines,
-			Text:                compContent,
-		})
 	}
 
 	// Lean hot tail + drained initial steering + optional advisory hint go on the last user message only.
@@ -698,6 +694,9 @@ func (s *Session) SendContent(ctx context.Context, userText string, attachments 
 	}
 	var suffix strings.Builder
 	suffix.WriteString("\n" + tail)
+	if postCompactReminder != "" {
+		suffix.WriteString("\n" + postCompactReminder)
+	}
 	if ptrs := s.buildScenePointers(); ptrs != "" {
 		suffix.WriteString(ptrs)
 	}
@@ -727,6 +726,8 @@ func (s *Session) SendContent(ctx context.Context, userText string, attachments 
 		}
 	}
 
+	rawPreTurnEst := compaction.EstimateRawTokens(msgs, sysPrompt)
+
 	turnCtx, cancel := context.WithCancel(ctx)
 	s.mu.Lock()
 	s.cancelFn = cancel
@@ -738,10 +739,58 @@ func (s *Session) SendContent(ctx context.Context, userText string, attachments 
 		s.mu.Unlock()
 	}()
 
+	midCompactFn := func(mctx context.Context, cur []*schema.Message, lastPrompt int) ([]*schema.Message, *compaction.CompactionResult, error) {
+		if lastPrompt > 0 {
+			s.compGate.RecordPromptUsage(lastPrompt)
+		}
+		// Always try cursor-anchored toolclear first.
+		working := cur
+		if tcRes, tcErr := compaction.ClearOldToolOutputs(working, compaction.ToolClearConfig{
+			KeepLatest:     3,
+			MinChars:       600,
+			ClearedThrough: s.toolClearedThrough,
+			ArchiveFn:      compaction.FileToolArchiver(s.Config.VaultRoot, s.Config.SessionID),
+		}); tcErr == nil && tcRes != nil {
+			working = tcRes.Messages
+			s.toolClearedThrough = tcRes.NewClearedThrough
+		}
+		if ctxWindow <= 0 || compactRatio <= 0 || len(working) <= 6 {
+			return working, nil, nil
+		}
+		curEst := s.estimator.Estimate(modelKey, working, sysPrompt)
+		if should, _ := s.compGate.ShouldCompact(curEst, ctxWindow, compactRatio); !should {
+			return working, nil, nil
+		}
+		// Strip leading system instruction before compacting so runLoop re-prepends cleanly.
+		body := working
+		if len(body) > 0 && body[0] != nil && body[0].Role == schema.System && body[0].Content == sysPrompt {
+			body = body[1:]
+		}
+		cres, cerr := s.Harness.CompactHistoryForce(mctx, body, s.Workspace, nil)
+		if cerr != nil || cres == nil || cres.SummarizedCount <= 0 {
+			return working, nil, cerr
+		}
+		afterEst := s.estimator.Estimate(modelKey, cres.Messages, sysPrompt)
+		s.compGate.RecordCompactionOutcome(s.compGate.EffectiveTokens(curEst), afterEst, ctxWindow)
+		s.toolClearedThrough = -1
+		return cres.Messages, cres, nil
+	}
+
 	s.publish(control.HarnessEvent{Kind: control.EventTurnStarted, TurnID: turnID})
 	start := time.Now()
-	outcome, runErr := s.Harness.RunTurn(turnCtx, turnID, msgs, start)
+	outcome, runErr := s.Harness.RunTurnWithMidCompact(turnCtx, turnID, msgs, start, midCompactFn)
 	res.TotalLatencyMs = time.Since(start).Milliseconds()
+
+	// All-exit-path guarantee: persist any mid-turn compactions regardless of
+	// normal return, user cancel, watchdog abort, approval checkpoint, or error,
+	// without reusing the potentially canceled turnCtx.
+	if outcome != nil && len(outcome.MidTurnCompactions) > 0 {
+		for _, cres := range outcome.MidTurnCompactions {
+			_ = s.persistCompactionUninterruptible(turnID, cres)
+			res.Compacted = true
+		}
+	}
+
 	if outcome != nil {
 		res.Text = outcome.Text
 		res.Reasoning = outcome.Reasoning
@@ -752,6 +801,10 @@ func (s *Session) SendContent(ctx context.Context, userText string, attachments 
 		res.Provider = outcome.Provider
 		res.ResolvedModel = outcome.ResolvedModel
 		res.FirstTokenMs = outcome.FirstTokenMs
+		if outcome.InputTokens > 0 {
+			s.estimator.ObserveActual(modelKey, rawPreTurnEst, outcome.InputTokens)
+			s.compGate.RecordPromptUsage(outcome.InputTokens)
+		}
 	}
 
 	if outcome != nil && outcome.Checkpoint != nil {
@@ -810,6 +863,75 @@ func (s *Session) SendContent(ctx context.Context, userText string, attachments 
 	s.publish(control.HarnessEvent{Kind: control.EventTurnCompleted, TurnID: turnID})
 	_ = s.persistScenes()
 	return res, nil
+}
+
+func (s *Session) modelCalibrationKey() string {
+	if s.Config.ModelProfile != nil && s.Config.ModelProfile.Name != "" {
+		return s.Config.ModelProfile.Name
+	}
+	return "default"
+}
+
+// persistCompactionUninterruptible writes a compaction node + kept tail to
+// SessionTree and emits EventContextCompacted without depending on turnCtx,
+// guaranteeing mid-turn compactions survive cancels, errors, and watchdogs.
+func (s *Session) persistCompactionUninterruptible(turnID string, out *compaction.CompactionResult) error {
+	if out == nil || s.Harness == nil || s.Harness.Tree == nil {
+		return nil
+	}
+	var summaryParts []string
+	for _, m := range out.Messages {
+		if m != nil && m.Role == schema.System && strings.TrimSpace(m.Content) != "" {
+			summaryParts = append(summaryParts, strings.TrimSpace(m.Content))
+		}
+	}
+	var invLines []string
+	for _, inv := range out.Anchored {
+		invLines = append(invLines, fmt.Sprintf("%s: %s", inv.Kind, inv.Value))
+	}
+	compContent := strings.Join(summaryParts, "\n\n")
+	if compContent == "" {
+		compContent = fmt.Sprintf("[Compacted %d message(s)]", out.SummarizedCount)
+	}
+	if _, err := s.Harness.Tree.Append(tx.SessionEntry{
+		Kind:       "compaction",
+		Role:       "system",
+		Content:    compContent,
+		Invariants: invLines,
+		DocHash:    s.docHash(),
+	}); err != nil {
+		return err
+	}
+	for _, m := range out.Messages {
+		if m == nil || m.Role == schema.System {
+			continue
+		}
+		entry := tx.SessionEntry{
+			Kind:       string(m.Role),
+			Role:       string(m.Role),
+			Content:    m.Content,
+			Reasoning:  m.ReasoningContent,
+			ToolCallID: m.ToolCallID,
+			ToolName:   m.ToolName,
+			DocHash:    s.docHash(),
+		}
+		for _, tc := range m.ToolCalls {
+			entry.ToolCalls = append(entry.ToolCalls, tx.ToolCallRecord{
+				ID: tc.ID, Type: tc.Type, Name: tc.Function.Name, Arguments: tc.Function.Arguments,
+			})
+		}
+		if _, err := s.Harness.Tree.Append(entry); err != nil {
+			return err
+		}
+	}
+	s.publish(control.HarnessEvent{
+		Kind:                control.EventContextCompacted,
+		TurnID:              turnID,
+		CompactedCount:      out.SummarizedCount,
+		PreservedInvariants: invLines,
+		Text:                compContent,
+	})
+	return nil
 }
 
 func appendToLastUser(msgs []*schema.Message, suffix string) []*schema.Message {

@@ -58,22 +58,29 @@ func NewCompactor(config Config) *Compactor {
 }
 
 var (
-	quantityRE = regexp.MustCompile(`(?i)(?:\d+(?:\.\d+)?\s*(?:mg\s*/\s*mL|ug\s*/\s*mL|µg\s*/\s*mL|ng\s*/\s*mL|uL|µL|mL|L|h|min|s|%|°C))`)
+	quantityRE = regexp.MustCompile(`(?i)(?:\d+(?:\.\d+)?\s*(?:mg\s*/\s*mL|ug\s*/\s*mL|µg\s*/\s*mL|ng\s*/\s*mL|mmol\s*/\s*L|mM|uM|µM|nM|uL|µL|mL|L|h|min|s|%|°C))`)
 	countRE    = regexp.MustCompile(`(?i)(?:\b\d+\s*(?:samples?|replicates?|groups?)\b|\bn\s*=\s*\d+\b)`)
 	timeRE     = regexp.MustCompile(`(?i)(?:\b(?:[01]?\d|2[0-3]):[0-5]\d\b|\bovernight\b)`)
+	doiRE      = regexp.MustCompile(`(?i)\b10\.\d{4,9}/[-._;()/:A-Za-z0-9]+`)
+	pmidRE     = regexp.MustCompile(`(?i)\bPMID[:\s]*\d{6,9}\b`)
+	catNoRE    = regexp.MustCompile(`(?i)\b(?:Cat\.?\s*#?|Catalog\s*#?|货号[:：]?)\s*[A-Za-z0-9][A-Za-z0-9._-]{2,24}`)
+	blockIDRE  = regexp.MustCompile(`\b(?:blk|plate|calc|step|grp|draft)_[A-Za-z0-9_-]{2,40}\b|\b(?:blk|draft)-[A-Za-z0-9_-]{2,40}\b`)
 )
 
-// ExtractInvariants finds quantities, counts, and time constraints in message text,
+// ExtractInvariants finds scientific identifiers (DOI, PMID, Cat#, BlockIDs),
+// quantities/concentrations, counts, and time constraints in message text,
 // preserving pinned invariants first and deduplicating by kind and value.
 func ExtractInvariants(messages []*schema.Message, pinned []Invariant) []Invariant {
 	result := make([]Invariant, 0, len(pinned))
 	seen := make(map[string]bool)
 	add := func(inv Invariant) {
-		key := strings.ToLower(inv.Kind) + "\x00" + strings.ToLower(strings.TrimSpace(inv.Value))
-		if strings.TrimSpace(inv.Value) == "" || seen[key] {
+		val := strings.TrimRight(strings.TrimSpace(inv.Value), ".,;)")
+		key := strings.ToLower(inv.Kind) + "\x00" + strings.ToLower(val)
+		if val == "" || seen[key] {
 			return
 		}
 		seen[key] = true
+		inv.Value = val
 		result = append(result, inv)
 	}
 	for _, inv := range pinned {
@@ -83,18 +90,44 @@ func ExtractInvariants(messages []*schema.Message, pinned []Invariant) []Invaria
 		if message == nil {
 			continue
 		}
+		src := string(message.Role)
+		for _, match := range doiRE.FindAllString(message.Content, -1) {
+			add(Invariant{Kind: "doi", Value: match, Source: src})
+		}
+		for _, match := range pmidRE.FindAllString(message.Content, -1) {
+			add(Invariant{Kind: "pmid", Value: match, Source: src})
+		}
+		for _, match := range catNoRE.FindAllString(message.Content, -1) {
+			add(Invariant{Kind: "catalog_no", Value: match, Source: src})
+		}
+		for _, match := range blockIDRE.FindAllString(message.Content, -1) {
+			add(Invariant{Kind: "block_id", Value: match, Source: src})
+		}
 		for _, match := range quantityRE.FindAllString(message.Content, -1) {
-			add(Invariant{Kind: "quantity", Value: match, Source: string(message.Role)})
+			add(Invariant{Kind: "quantity", Value: match, Source: src})
 		}
 		for _, match := range countRE.FindAllString(message.Content, -1) {
-			kind := "sample_count"
-			add(Invariant{Kind: kind, Value: match, Source: string(message.Role)})
+			add(Invariant{Kind: "sample_count", Value: match, Source: src})
 		}
 		for _, match := range timeRE.FindAllString(message.Content, -1) {
-			add(Invariant{Kind: "time_constraint", Value: match, Source: string(message.Role)})
+			add(Invariant{Kind: "time_constraint", Value: match, Source: src})
 		}
 	}
 	return result
+}
+
+// VerifyIdentifierFidelity performs verbatim verification strictly on scientific
+// identifiers (DOI, PMID, Cat#, quantities/concentrations, sample counts, BlockIDs)
+// rather than arbitrary free-form prose, avoiding false-positive compaction retries.
+func VerifyIdentifierFidelity(required []Invariant, compacted []*schema.Message) FidelityReport {
+	filtered := make([]Invariant, 0, len(required))
+	for _, inv := range required {
+		switch strings.ToLower(inv.Kind) {
+		case "doi", "pmid", "catalog_no", "block_id", "quantity", "sample_count", "time_constraint":
+			filtered = append(filtered, inv)
+		}
+	}
+	return VerifyFidelity(filtered, compacted)
 }
 
 func VerifyFidelity(required []Invariant, compacted []*schema.Message) FidelityReport {
@@ -139,16 +172,7 @@ func (c *Compactor) Compact(ctx context.Context, messages []*schema.Message, pin
 	preBytes := totalMessageBytes(messages)
 	recentBytes := totalMessageBytes(recent)
 
-	var anchor strings.Builder
-	anchor.WriteString("[Scientific Invariants Anchor]\n")
-	for _, invariant := range anchored {
-		fmt.Fprintf(&anchor, "- %s: %s", invariant.Kind, invariant.Value)
-		if invariant.Source != "" {
-			fmt.Fprintf(&anchor, " (source: %s)", invariant.Source)
-		}
-		anchor.WriteByte('\n')
-	}
-	anchorStr := anchor.String()
+	anchorStr := FormatScientificAnchor(anchored)
 
 	// Enforce post-compaction byte size strictly < pre-compaction byte size.
 	if preBytes > 0 && len(summary)+len(anchorStr)+recentBytes >= preBytes {
@@ -316,6 +340,7 @@ func DefaultScientificSummarizer(_ context.Context, old []*schema.Message) (stri
 
 	var b strings.Builder
 	b.WriteString("[Compacted Scientific State Digest]\n")
+	b.WriteString("## Active work\n")
 	if latestHash != "" {
 		short := latestHash
 		if len(short) > 12 {
@@ -343,9 +368,12 @@ func DefaultScientificSummarizer(_ context.Context, old []*schema.Message) (stri
 		sort.Strings(refs)
 		fmt.Fprintf(&b, "ObjectRefs: %s\n", strings.Join(refs, ", "))
 	}
+	b.WriteString("## Constraints\n")
 	if len(toolOps) > 0 {
 		fmt.Fprintf(&b, "PriorActions: %s\n", strings.Join(toolOps, "; "))
 	}
+	b.WriteString("## Decisions\n")
+	b.WriteString("## Context\n")
 	if len(decisions) > 0 {
 		b.WriteString("KeyContext:\n")
 		for _, d := range decisions {
@@ -353,6 +381,80 @@ func DefaultScientificSummarizer(_ context.Context, old []*schema.Message) (stri
 		}
 	}
 	return strings.TrimSpace(b.String()), nil
+}
+
+// CompactForce runs compaction whenever len(messages) > KeepRecent (used when
+// outbound token threshold triggers even if message count <= MaxMessages).
+func (c *Compactor) CompactForce(ctx context.Context, messages []*schema.Message, pinned []Invariant) (*CompactionResult, error) {
+	keep := c.config.KeepRecent
+	if keep <= 0 {
+		keep = 4
+	}
+	if len(messages) <= keep {
+		anchored := ExtractInvariants(messages, pinned)
+		return &CompactionResult{
+			Messages: messages,
+			Anchored: anchored,
+			Report:   VerifyIdentifierFidelity(anchored, messages),
+		}, nil
+	}
+	forced := *c
+	forced.config.MaxMessages = keep
+	return forced.Compact(ctx, messages, pinned)
+}
+
+// FormatScientificAnchor renders pinned & extracted invariants with explicit
+// "## Constraints" and "✗ 勿重试" rejected-option markers.
+func FormatScientificAnchor(anchored []Invariant) string {
+	var b strings.Builder
+	b.WriteString("[Scientific Invariants Anchor]\n")
+	for _, inv := range anchored {
+		if strings.EqualFold(inv.Kind, "rejected_option") {
+			fmt.Fprintf(&b, "- ✗ 勿重试 (%s): %s", inv.Kind, inv.Value)
+		} else {
+			fmt.Fprintf(&b, "- %s: %s", inv.Kind, inv.Value)
+		}
+		if inv.Source != "" {
+			fmt.Fprintf(&b, " (source: %s)", inv.Source)
+		}
+		b.WriteByte('\n')
+	}
+	return b.String()
+}
+
+// BuildScientificHandoffPrompt builds the 4-section scientific handoff prompt
+// for LLM-assisted compaction (Active work -> Constraints -> Decisions with ✗ -> Context).
+func BuildScientificHandoffPrompt(old []*schema.Message, pinned []Invariant) string {
+	var b strings.Builder
+	b.WriteString("Summarize the compacted scientific session into EXACTLY 4 concise markdown sections in this order:\n")
+	b.WriteString("1. ## Active work (current experiment goal, active document URI/hash, open block/draft IDs, immediate next action)\n")
+	b.WriteString("2. ## Constraints (user constraints, sample counts, concentrations/units, ModeLab/safety rules)\n")
+	b.WriteString("3. ## Decisions (confirmed choices AND rejected approaches explicitly prefixed with '✗ 勿重试')\n")
+	b.WriteString("4. ## Context (key literature/reagent identifiers: DOI, PMID, Cat#, BlockIDs — preserve verbatim)\n")
+	if len(pinned) > 0 {
+		b.WriteString("\nPinned invariants to preserve verbatim:\n")
+		for _, inv := range pinned {
+			if strings.EqualFold(inv.Kind, "rejected_option") {
+				fmt.Fprintf(&b, "- ✗ 勿重试: %s\n", inv.Value)
+			} else {
+				fmt.Fprintf(&b, "- [%s] %s\n", inv.Kind, inv.Value)
+			}
+		}
+	}
+	fmt.Fprintf(&b, "\nMessages to compact: %d\n", len(old))
+	return b.String()
+}
+
+// PostCompactionReminder returns the implicit <system-reminder> injected once on
+// the first model generation immediately after compaction.
+func PostCompactionReminder(res *CompactionResult) string {
+	if res == nil || res.SummarizedCount <= 0 {
+		return ""
+	}
+	return fmt.Sprintf(
+		"<system-reminder>Conversation history was compacted (%d earlier messages summarized; %d scientific invariants anchored). Continue directly from \"## Active work\", preserve all verbatim identifiers (DOI/PMID/Cat#/units/BlockIDs), and strictly obey every \"✗ 勿重试\" decision without re-asking the user.</system-reminder>",
+		res.SummarizedCount, len(res.Anchored),
+	)
 }
 
 // ReduceToolResult spills oversized content and returns a bounded notice and excerpt.

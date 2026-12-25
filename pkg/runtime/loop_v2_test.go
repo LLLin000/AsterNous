@@ -374,10 +374,12 @@ func TestV2_ZeroValueDefaultIsUnified_LegacyIsExplicit(t *testing.T) {
 	for _, tl := range hDefault.Tools {
 		names[tl.Name] = true
 	}
-	if names["calc"] {
-		t.Fatal("legacy raw calc must NOT be in default unified toolset")
+	for _, retired := range []string{"calc", "compute", "viz"} {
+		if names[retired] {
+			t.Fatalf("retired tool %q must NOT be in default unified toolset", retired)
+		}
 	}
-	for _, want := range []string{"read", "edit", "compute", "viz", "delegate"} {
+	for _, want := range []string{"read", "edit", "eval", "delegate", "ask_user"} {
 		if !names[want] {
 			t.Fatalf("missing expected unified primitive %q in %v", want, names)
 		}

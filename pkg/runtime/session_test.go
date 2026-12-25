@@ -555,7 +555,7 @@ func (m *spyToolModel) Generate(_ context.Context, _ []*schema.Message, _ ...mod
 	case 1:
 		return schema.AssistantMessage("", []schema.ToolCall{
 			{ID: "c1", Function: schema.FunctionCall{Name: "read", Arguments: `{"uri":"asterml://current/objects"}`}},
-			{ID: "c3", Function: schema.FunctionCall{Name: "viz", Arguments: `{"action":"catalog"}`}},
+			{ID: "c3", Function: schema.FunctionCall{Name: "read", Arguments: `{"uri":"viz://catalog"}`}},
 		}), nil
 	default:
 		return schema.AssistantMessage("done via injected host", nil), nil
@@ -593,15 +593,22 @@ func TestCustomHostInjection(t *testing.T) {
 	if !strings.Contains(res.Text, "done via injected host") {
 		t.Fatalf("unexpected response: %q", res.Text)
 	}
-	if !spy.inspectCalled || !spy.vizCalled {
-		t.Fatalf("expected injected Docs/Viz host hooks called, got inspect=%v viz=%v", spy.inspectCalled, spy.vizCalled)
+	if !spy.inspectCalled {
+		t.Fatalf("expected injected Docs host hook called, got inspect=%v", spy.inspectCalled)
 	}
-	// Verify standalone CalcTool also routes to injected ComputeHost.
+	// Verify standalone CalcTool & deprecated VizTool wrappers still route to injected hosts.
 	ct := &CalcTool{Compute: spy}
 	if _, err := ct.InvokableRun(ctx, `{"expr":"1 + 1"}`); err != nil {
 		t.Fatalf("CalcTool with spy ComputeHost failed: %v", err)
 	}
 	if !spy.calcCalled {
 		t.Fatal("expected injected ComputeHost hook called via CalcTool")
+	}
+	vt := &VizTool{Viz: spy}
+	if _, err := vt.InvokableRun(ctx, `{"action":"catalog"}`); err != nil {
+		t.Fatalf("VizTool with spy VizHost failed: %v", err)
+	}
+	if !spy.vizCalled {
+		t.Fatal("expected injected VizHost hook called via VizTool")
 	}
 }

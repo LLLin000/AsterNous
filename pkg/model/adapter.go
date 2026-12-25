@@ -80,8 +80,9 @@ func apiError(resp *http.Response, body []byte) *APIError {
 }
 
 type Adapter struct {
-	config Config
-	tools  []*schema.ToolInfo
+	config               Config
+	tools                []*schema.ToolInfo
+	cacheControlDisabled bool
 }
 
 var _ einomodel.ToolCallingChatModel = (*Adapter)(nil)
@@ -105,8 +106,26 @@ func (a *Adapter) WithTools(tools []*schema.ToolInfo) (einomodel.ToolCallingChat
 	return &copy, nil
 }
 
+// isCacheControlRejection detects strict relay/proxy rejections of Anthropic
+// cache_control blocks (either HTTP 4xx bodies or HTTP 200 SSE error frames).
+func isCacheControlRejection(body string) bool {
+	l := strings.ToLower(body)
+	if strings.Contains(l, "cache_control") || strings.Contains(l, "prompt_cache") || strings.Contains(l, "ephemeral") {
+		return true
+	}
+	return strings.Contains(l, "extra_forbidden") || (strings.Contains(l, "unknown field") && strings.Contains(l, "cache"))
+}
+
+func (a *Adapter) effectiveConfig() Config {
+	cfg := a.config
+	if a.cacheControlDisabled {
+		cfg.EnablePromptCache = false
+	}
+	return cfg
+}
+
 func (a *Adapter) Generate(ctx context.Context, input []*schema.Message, opts ...einomodel.Option) (*schema.Message, error) {
-	body, endpoint, err := a.request(input, opts, false)
+	body, endpoint, err := a.requestWithConfig(a.effectiveConfig(), input, opts, false)
 	if err != nil {
 		return nil, err
 	}
@@ -114,10 +133,27 @@ func (a *Adapter) Generate(ctx context.Context, input []*schema.Message, opts ..
 	if err != nil {
 		return nil, err
 	}
-	defer resp.Body.Close()
 	data, err := io.ReadAll(resp.Body)
+	resp.Body.Close()
 	if err != nil {
 		return nil, err
+	}
+	if resp.StatusCode >= 400 && resp.StatusCode < 500 && a.config.EnablePromptCache && !a.cacheControlDisabled && isCacheControlRejection(string(data)) {
+		a.cacheControlDisabled = true
+		body2, ep2, err2 := a.requestWithConfig(a.effectiveConfig(), input, opts, false)
+		if err2 != nil {
+			return nil, err2
+		}
+		resp2, err2 := a.do(ctx, ep2, body2)
+		if err2 != nil {
+			return nil, err2
+		}
+		data, err = io.ReadAll(resp2.Body)
+		resp2.Body.Close()
+		if err != nil {
+			return nil, err
+		}
+		resp = resp2
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return nil, apiError(resp, data)
@@ -126,7 +162,8 @@ func (a *Adapter) Generate(ctx context.Context, input []*schema.Message, opts ..
 }
 
 func (a *Adapter) Stream(ctx context.Context, input []*schema.Message, opts ...einomodel.Option) (*schema.StreamReader[*schema.Message], error) {
-	body, endpoint, err := a.request(input, opts, true)
+	cfg := a.effectiveConfig()
+	body, endpoint, err := a.requestWithConfig(cfg, input, opts, true)
 	if err != nil {
 		return nil, err
 	}
@@ -135,15 +172,34 @@ func (a *Adapter) Stream(ctx context.Context, input []*schema.Message, opts ...e
 		return nil, err
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		defer resp.Body.Close()
 		data, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode >= 400 && resp.StatusCode < 500 && a.config.EnablePromptCache && !a.cacheControlDisabled && isCacheControlRejection(string(data)) {
+			a.cacheControlDisabled = true
+			return a.Stream(ctx, input, opts...)
+		}
 		return nil, apiError(resp, data)
 	}
+
+	// Peek initial SSE frame for strict proxies that return HTTP 200 with a
+	// first-frame JSON/SSE error rejecting cache_control before any real delta.
+	br := bufio.NewReaderSize(resp.Body, 4096)
+	if a.config.EnablePromptCache && !a.cacheControlDisabled {
+		if peek, perr := br.Peek(512); (perr == nil || perr == io.EOF) && len(peek) > 0 {
+			head := string(peek)
+			if strings.Contains(strings.ToLower(head), `"error"`) && isCacheControlRejection(head) {
+				resp.Body.Close()
+				a.cacheControlDisabled = true
+				return a.Stream(ctx, input, opts...)
+			}
+		}
+	}
+
 	reader, writer := schema.Pipe[*schema.Message](16)
 	go func() {
 		defer writer.Close()
 		defer resp.Body.Close()
-		if err := a.readStream(ctx, resp.Body, writer); err != nil {
+		if err := a.readStream(ctx, br, writer); err != nil {
 			writer.Send(nil, err)
 		}
 	}()
@@ -190,7 +246,10 @@ func (a *Adapter) do(ctx context.Context, endpoint string, body []byte) (*http.R
 }
 
 func (a *Adapter) request(input []*schema.Message, opts []einomodel.Option, stream bool) ([]byte, string, error) {
-	config := a.config
+	return a.requestWithConfig(a.effectiveConfig(), input, opts, stream)
+}
+
+func (a *Adapter) requestWithConfig(config Config, input []*schema.Message, opts []einomodel.Option, stream bool) ([]byte, string, error) {
 	common := einomodel.GetCommonOptions(nil, opts...)
 	if common.Model != nil {
 		config.Model = *common.Model
@@ -652,12 +711,35 @@ func geminiContents(input []*schema.Message) ([]any, string, error) {
 			parts = append(parts, map[string]any{"text": m.Content})
 		}
 		if m.Role == schema.Assistant {
-			for _, tc := range m.ToolCalls {
+			var sigMap map[string]string
+			if m.Extra != nil {
+				if rawMap, ok := m.Extra["gemini_thought_signatures"].(map[string]string); ok {
+					sigMap = rawMap
+				} else if anyMap, ok := m.Extra["gemini_thought_signatures"].(map[string]any); ok {
+					sigMap = make(map[string]string, len(anyMap))
+					for k, v := range anyMap {
+						if sv, ok := v.(string); ok {
+							sigMap[k] = sv
+						}
+					}
+				}
+			}
+			for i, tc := range m.ToolCalls {
 				var args any
 				if json.Unmarshal([]byte(tc.Function.Arguments), &args) != nil {
 					args = map[string]any{}
 				}
-				parts = append(parts, map[string]any{"functionCall": map[string]any{"name": tc.Function.Name, "args": args}})
+				part := map[string]any{"functionCall": map[string]any{"name": tc.Function.Name, "args": args}}
+				if sigMap != nil {
+					if sig := sigMap[tc.ID]; sig != "" {
+						part["thoughtSignature"] = sig
+					} else if sig := sigMap[fmt.Sprintf("#%d", i)]; sig != "" {
+						part["thoughtSignature"] = sig
+					} else if sig := sigMap[tc.Function.Name]; sig != "" {
+						part["thoughtSignature"] = sig
+					}
+				}
+				parts = append(parts, part)
 			}
 		} else if m.Role == schema.Tool {
 			var result any
@@ -853,8 +935,10 @@ func (a *Adapter) decode(data []byte) (*schema.Message, error) {
 			Candidates []struct {
 				Content struct {
 					Parts []struct {
-						Text string `json:"text"`
-						Call struct {
+						Text             string `json:"text"`
+						Thought          bool   `json:"thought"`
+						ThoughtSignature string `json:"thoughtSignature"`
+						Call             struct {
 							Name string `json:"name"`
 							Args any    `json:"args"`
 						} `json:"functionCall"`
@@ -876,12 +960,31 @@ func (a *Adapter) decode(data []byte) (*schema.Message, error) {
 		}
 		c := r.Candidates[0]
 		m.Role = schema.Assistant
+		var sigs map[string]string
 		for _, p := range c.Content.Parts {
-			m.Content += p.Text
-			if p.Call.Name != "" {
-				args, _ := json.Marshal(p.Call.Args)
-				m.ToolCalls = append(m.ToolCalls, schema.ToolCall{ID: p.Call.Name, Type: "function", Function: schema.FunctionCall{Name: p.Call.Name, Arguments: string(args)}})
+			if p.Thought {
+				m.ReasoningContent += p.Text
+			} else {
+				m.Content += p.Text
 			}
+			if p.Call.Name != "" {
+				idx := len(m.ToolCalls)
+				args, _ := json.Marshal(p.Call.Args)
+				m.ToolCalls = append(m.ToolCalls, schema.ToolCall{Index: &idx, ID: p.Call.Name, Type: "function", Function: schema.FunctionCall{Name: p.Call.Name, Arguments: string(args)}})
+				if p.ThoughtSignature != "" {
+					if sigs == nil {
+						sigs = map[string]string{}
+					}
+					sigs[fmt.Sprintf("#%d", idx)] = p.ThoughtSignature
+					sigs[p.Call.Name] = p.ThoughtSignature
+				}
+			}
+		}
+		if len(sigs) > 0 {
+			if m.Extra == nil {
+				m.Extra = map[string]any{}
+			}
+			m.Extra["gemini_thought_signatures"] = sigs
 		}
 		m.ResponseMeta = &schema.ResponseMeta{FinishReason: c.Finish, Usage: &schema.TokenUsage{PromptTokens: r.Usage.Prompt, CompletionTokens: r.Usage.Candidates, TotalTokens: r.Usage.Total}}
 	}
@@ -1209,8 +1312,10 @@ func (a *Adapter) streamEventWithState(raw []byte, eventName string, respState *
 			Candidates []struct {
 				Content struct {
 					Parts []struct {
-						Text string `json:"text"`
-						Call struct {
+						Text             string `json:"text"`
+						Thought          bool   `json:"thought"`
+						ThoughtSignature string `json:"thoughtSignature"`
+						Call             struct {
 							Name string `json:"name"`
 							Args any    `json:"args"`
 						} `json:"functionCall"`
@@ -1230,13 +1335,31 @@ func (a *Adapter) streamEventWithState(raw []byte, eventName string, respState *
 		if len(r.Candidates) > 0 {
 			c := r.Candidates[0]
 			m.Content = ""
+			var sigs map[string]string
 			for _, p := range c.Content.Parts {
-				m.Content += p.Text
+				if p.Thought {
+					m.ReasoningContent += p.Text
+				} else {
+					m.Content += p.Text
+				}
 				if p.Call.Name != "" {
-					i := 0
+					i := len(m.ToolCalls)
 					args, _ := json.Marshal(p.Call.Args)
 					m.ToolCalls = append(m.ToolCalls, schema.ToolCall{Index: &i, ID: p.Call.Name, Type: "function", Function: schema.FunctionCall{Name: p.Call.Name, Arguments: string(args)}})
+					if p.ThoughtSignature != "" {
+						if sigs == nil {
+							sigs = map[string]string{}
+						}
+						sigs[fmt.Sprintf("#%d", i)] = p.ThoughtSignature
+						sigs[p.Call.Name] = p.ThoughtSignature
+					}
 				}
+			}
+			if len(sigs) > 0 {
+				if m.Extra == nil {
+					m.Extra = map[string]any{}
+				}
+				m.Extra["gemini_thought_signatures"] = sigs
 			}
 			if c.Finish != "" {
 				m.ResponseMeta = &schema.ResponseMeta{FinishReason: c.Finish}

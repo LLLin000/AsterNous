@@ -182,10 +182,10 @@ func TestAlwaysAskEditGatesAllWriteTools(t *testing.T) {
 		}
 	}
 
-	verifyRejectsInterrupt("prepare_solution_commit", schema.ToolCall{
+	verifyRejectsInterrupt("eval_native_shell", schema.ToolCall{
 		ID: "t1", Function: schema.FunctionCall{
-			Name:      "prepare_solution",
-			Arguments: `{"mode":"ratio_dilution","ratio_denom":100,"final_volume":2000,"final_volume_unit":"uL","commit":true}`,
+			Name:      "eval",
+			Arguments: `{"runtime":"shell","code":"echo hello"}`,
 		},
 	})
 	verifyRejectsInterrupt("edit_insert_component", schema.ToolCall{
@@ -194,10 +194,10 @@ func TestAlwaysAskEditGatesAllWriteTools(t *testing.T) {
 			Arguments: `{"action":"insert","kind":"timer","title":"Incubation","props":{"mode":"countdown","duration":{"value":15,"unit":"min"}}}`,
 		},
 	})
-	verifyRejectsInterrupt("create_plate", schema.ToolCall{
+	verifyRejectsInterrupt("ask_user_prompt", schema.ToolCall{
 		ID: "t3", Function: schema.FunctionCall{
-			Name:      "create_plate",
-			Arguments: `{"title":"24-Well","format":24,"groups":[{"name":"Ctrl","role":"vehicle","independent_n":4,"technical_repeats":3}]}`,
+			Name:      "ask_user",
+			Arguments: `{"question":"Proceed with 24-well layout?","options":["Yes","No"]}`,
 		},
 	})
 	editArgs, _ := json.Marshal(map[string]any{

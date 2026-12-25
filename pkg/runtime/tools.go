@@ -306,6 +306,12 @@ func (t *ReadTool) InvokableRun(ctx context.Context, argsJSON string, _ ...tool.
 		strings.HasPrefix(req.URI, "pantry://") ||
 		strings.HasPrefix(req.URI, "vivarium://") ||
 		strings.HasPrefix(req.URI, "timer://") ||
+		strings.HasPrefix(req.URI, "krt://") ||
+		strings.HasPrefix(req.URI, "gallery://") ||
+		strings.HasPrefix(req.URI, "cfg://") ||
+		strings.HasPrefix(req.URI, "app://") ||
+		strings.HasPrefix(req.URI, "run://") ||
+		strings.HasPrefix(req.URI, "labguide://") ||
 		req.URI == "vault://index" ||
 		strings.HasPrefix(req.URI, "vault://index?") {
 		var out string

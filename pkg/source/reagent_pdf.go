@@ -102,7 +102,7 @@ func countMeaningfulPDFRunes(s string) int {
 
 var (
 	rePDFPageLine  = regexp.MustCompile(`(?i)^\s*(?:page\s+\d+(?:\s*(?:of|/)\s*\d+)?|第\s*\d+\s*页(?:\s*共\s*\d+\s*页)?|[-–—]?\s*\d+\s*[-–—]?)\s*$`)
-	rePDFDocIgnore = regexp.MustCompile(`(?i)^\s*(?:coa|sds|msds|pdf|datasheet|manual|spec|specification|protocol|certificate|analysis|lot|batch|ver|version|rev|cn|en|zh|v\d+|cst|cellsignal|beyotime|vazyme|solarbio|servicebio|aladdin|macklin|sangon|sigma|aldrich|merck|thermo|thermofisher|invitrogen|gibco|abcam|mce|medchemexpress|takara|neb|biolegend|addgene|atcc|yeasen|tiangen|transgen|proteintech|selleck|abbkine|abclonal|scbt)\s*$`)
+	rePDFDocIgnore = regexp.MustCompile(`(?i)^\s*(?:coa|sds|msds|pdf|datasheet|manual|spec|specification|protocol|certificate|analysis|lot|batch|ver|version|rev|cn|en|zh|v\d+|cst|cellsignal|beyotime|vazyme|solarbio|servicebio|aladdin|macklin|sangon|sinopharm|mindray|titan|bidepharm|sigma|aldrich|merck|thermo|thermofisher|invitrogen|gibco|abcam|mce|medchemexpress|takara|neb|biolegend|addgene|atcc|yeasen|tiangen|transgen|proteintech|selleck|abbkine|abclonal|scbt)\s*$`)
 	reFNCatPattern = regexp.MustCompile(`(?i)^(?:HY-[A-Za-z0-9]+|ab\d{3,7}|sc-\d{3,7}[A-Za-z]*|[A-Za-z]{1,4}\d{3,7}(?:[-]\d{1,4}|[A-Za-z0-9]{0,2})|\d{4,6})$`)
 	reFNDate8      = regexp.MustCompile(`^(?:19|20)\d{6}$`)
 )

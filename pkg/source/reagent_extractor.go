@@ -56,6 +56,10 @@ var (
 		{"Aladdin", []string{"aladdin", "阿拉丁"}},
 		{"Macklin", []string{"macklin", "麦克林"}},
 		{"Sangon", []string{"sangon biotech", "sangon", "生工生物", "生工"}},
+		{"Sinopharm", []string{"sinopharm", "国药集团", "国药试剂", "国药"}},
+		{"Mindray", []string{"mindray", "迈瑞"}},
+		{"Titan", []string{"titan scientific", "adamas", "泰坦科技", "泰坦", "阿达玛斯"}},
+		{"Bidepharm", []string{"bidepharm", "bide pharmatech", "毕得医药", "毕得"}},
 		{"Addgene", []string{"addgene"}},
 		{"ATCC", []string{"atcc"}},
 		{"BioLegend", []string{"biolegend"}},
@@ -108,7 +112,16 @@ var (
 	reSDSURLInText   = regexp.MustCompile(`(?i)https?://[^\s"'<>]+(?:sds|msds|safety[-_]?data)[^\s"'<>]*`)
 	reKVLineLabel    = regexp.MustCompile(`^\s*([^:：\t]{1,36}?)\s*(?:[:：])\s*(.+?)\s*$`)
 	reInlineKVHeader = regexp.MustCompile(`(?i)(?:^|[\s,，;；|])((?:产品名称|试剂名称|商品名称|品牌|厂商|厂家|供应商|生产商|货号|产品编号|目录号|订购编号|包装规格|产品规格|规格|净含量|装量|储存条件|保存条件|存储条件|保存温度|储存温度|运输条件|运输温度|运输方式|开封后有效期|有效期|保质期|质保期|保存期限|分子量|摩尔质量|分子式|化学式|蛋白浓度|酶浓度|浓度|运输重量|毛重|推荐用量|反应体系|Product\s+Name|Reagent\s+Name|Brand|Vendor|Manufacturer|Supplier|Catalog\s*(?:No\.?|Number|#)?|Cat\.?\s*(?:No\.?|#)|SKU|Item\s*(?:No\.?|#)|Product\s+ID|Pack(?:age)?\s+Size|Unit\s+Size|Net\s+(?:Weight|Volume)|Size|Package|Quantity|Volume|Storage\s+(?:Conditions?|Temp(?:erature)?)|Recommended\s+Storage|Storage|Shipping\s+(?:Conditions?|Temp(?:erature)?|Weight)|Shipped\s+On|Shipping|Shelf[\s-]Life|Expiration|Expiry|After\s+Opening|CAS\s*(?:No\.?|Number|编号|号)?|Molecular\s+(?:Weight|Formula)|Formula\s+Weight|M\.W\.|F\.W\.|MW|Concentration|Conc\.|Gross\s+Weight|Reaction\s+Volume)\s*:)`)
-	reTitleVendorSfx = regexp.MustCompile(`\s*[|\-–—]\s*(?:beyotime|碧云天.*|solarbio|索莱宝.*|vazyme|诺唯赞.*|medchemexpress|mce|takara.*|new england biolabs|neb|cell signaling.*|cst|abcam.*|sigma-aldrich.*|merck.*|thermo fisher.*|aladdin.*|阿拉丁.*|macklin.*|麦克林.*|sangon.*|生工.*|addgene|atcc|yeasen.*|翌圣.*|servicebio.*|赛维尔.*|biolegend.*|corning.*|tiangen.*|天根.*).*$`)
+	reTitleVendorSfx = regexp.MustCompile(`\s*[|\-–—]\s*(?:beyotime|碧云天.*|solarbio|索莱宝.*|vazyme|诺唯赞.*|medchemexpress|mce|takara.*|new england biolabs|neb|cell signaling.*|cst|abcam.*|sigma-aldrich.*|merck.*|thermo fisher.*|aladdin.*|阿拉丁.*|macklin.*|麦克林.*|sangon.*|生工.*|sinopharm.*|国药.*|mindray.*|迈瑞.*|titan.*|泰坦.*|bidepharm.*|毕得.*|addgene|atcc|yeasen.*|翌圣.*|servicebio.*|赛维尔.*|biolegend.*|corning.*|tiangen.*|天根.*).*$`)
+	reTempNeg196       = regexp.MustCompile(`(?:^|[^a-z0-9_-])(-(196|190|180))`)
+	reTempNeg80        = regexp.MustCompile(`(?:^|[^a-z0-9_-])(-(80|78|70|60))`)
+	reTempNeg20        = regexp.MustCompile(`(?:^|[^a-z0-9_-])(-(25|20|15|10))`)
+	reTempUnitAfter    = regexp.MustCompile(`^\s*(?:°\s*c|℃|度|c(?:$|[^a-z0-9]))`)
+	reTempRangeAfter   = regexp.MustCompile(`^\s*(?:~|～|-|to|至)\s*-?\d`)
+	reUnlabeledCatalog = regexp.MustCompile(`(?i)(?:^|[\s,，;；|(\[（])(?:cat(?:alog|alogue)?\.?\s*(?:no\.?|number|#)|item\s*(?:no\.?|#)|sku|ref\.?\s*(?:no\.?|#)?|货号|产品编号|目录号|订购编号)\s*[:：#]?\s*([A-Za-z0-9][A-Za-z0-9._/-]{2,31})`)
+	reHashCatalog      = regexp.MustCompile(`(?:^|[\s,，;；|(\[（])#(\d{3,7}[A-Za-z]{0,2}(?:-\d{1,4})?)(?:$|[\s,，;；|)\]）])`)
+	reOnlyPackSizeLine = regexp.MustCompile(`(?i)^\s*\d+(?:\.\d+)?\s*(?:[×xX*]\s*\d+(?:\.\d+)?\s*)?(?:μL|µL|uL|mL|L|mg|g|kg|U|T|rxns?|vials?|tubes?|kits?|管|盒|套|支|次)\s*$`)
+	reOnlyGradeLine    = regexp.MustCompile(`(?i)^\s*(?:分析纯|化学纯|优级纯|色谱纯|基准试剂|生化试剂|分子生物学级|cell\s+culture\s+grade|ar|gr|cp|hplc|sp|br|lr|acs)(?:\s*[(/（,，]?\s*(?:分析纯|化学纯|优级纯|色谱纯|ar|gr|cp|hplc|sp|br|lr|acs)\s*[)/）]?)?\s*$`)
 )
 
 // --- Exact 1:1 FNV-1a signed hashing & quantized int8 forward passes ----------
@@ -373,28 +386,52 @@ func extractMLASCIIWords(s string) []string {
 	return out
 }
 
+func hasTempStorageContext(lower string) bool {
+	return containsAny(lower, []string{
+		"store", "storage", "stored", "keep at", "refrigerat", "freezer", "freeze",
+		"保存", "储存", "存储", "冷藏", "冷冻", "置于", "保存于", "储存于",
+	})
+}
+
+func hasBoundedNegTemp(lower string, re *regexp.Regexp, requireUnitOrCtx bool) bool {
+	locs := re.FindAllStringSubmatchIndex(lower, -1)
+	if len(locs) == 0 {
+		return false
+	}
+	hasCtx := false
+	if requireUnitOrCtx {
+		hasCtx = hasTempStorageContext(lower)
+	}
+	for _, loc := range locs {
+		end := loc[3]
+		after := lower[end:]
+		if len(after) > 0 && after[0] >= '0' && after[0] <= '9' {
+			continue
+		}
+		if !requireUnitOrCtx {
+			return true
+		}
+		if hasCtx || reTempUnitAfter.MatchString(after) || reTempRangeAfter.MatchString(after) {
+			return true
+		}
+	}
+	return false
+}
+
 func addMLTempBuckets(lower string, feats *[]string) {
-	if strings.Contains(lower, "-196") ||
-		strings.Contains(lower, "-190") ||
-		strings.Contains(lower, "-180") ||
+	if hasBoundedNegTemp(lower, reTempNeg196, false) ||
 		strings.Contains(lower, "液氮") ||
 		strings.Contains(lower, "liquid nitrogen") ||
 		reMLWordLN2.MatchString(lower) {
 		*feats = append(*feats, "T:NEG196")
 	}
-	if strings.Contains(lower, "-80") ||
-		strings.Contains(lower, "-78") ||
-		strings.Contains(lower, "-70") ||
-		strings.Contains(lower, "-60") ||
+	if hasBoundedNegTemp(lower, reTempNeg80, false) ||
 		strings.Contains(lower, "超低温") ||
 		strings.Contains(lower, "ultra-low") ||
 		strings.Contains(lower, "ultra low") {
 		*feats = append(*feats, "T:NEG80")
 	}
-	if strings.Contains(lower, "-25") ||
-		strings.Contains(lower, "-20") ||
-		strings.Contains(lower, "-15") ||
-		strings.Contains(lower, "-10") ||
+	if hasBoundedNegTemp(lower, reTempNeg20, true) ||
 		strings.Contains(lower, "冷冻") ||
 		strings.Contains(lower, "freezer") {
 		*feats = append(*feats, "T:NEG20")
@@ -1639,10 +1676,17 @@ func extractKBFieldsInto(p *ReagentProfile, lines []string, prov FieldProvenance
 			}
 		}
 
-		// CatalogNo (labeled)
-		if bestCat == "" && hasKV && isCatalogLabel(labelL) {
-			if cand := cleanCatalogValue(value); cand != "" {
-				bestCat = cand
+		// CatalogNo (labeled or bottle-label colon-less form)
+		if bestCat == "" {
+			if hasKV && isCatalogLabel(labelL) {
+				if cand := cleanCatalogValue(value); cand != "" {
+					bestCat = cand
+				}
+			}
+			if bestCat == "" {
+				if cand := extractUnlabeledCatalog(line); cand != "" {
+					bestCat = cand
+				}
 			}
 		}
 
@@ -1969,11 +2013,77 @@ func cleanCatalogValue(v string) string {
 	return tok
 }
 
+func extractUnlabeledCatalog(line string) string {
+	norm := normalizeLineText(line)
+	badTokens := map[string]bool{
+		"see": true, "label": true, "bottle": true, "vial": true, "tube": true,
+		"no": true, "number": true, "na": true, "n/a": true, "none": true, "tbd": true,
+	}
+	if m := reUnlabeledCatalog.FindStringSubmatch(norm); m != nil {
+		cand := strings.Trim(strings.TrimPrefix(m[1], "#"), ",.;:()（）")
+		if len(cand) >= 3 && len(cand) <= 32 && hasDigit(cand) && !badTokens[strings.ToLower(cand)] {
+			return cand
+		}
+	}
+	for _, loc := range reHashCatalog.FindAllStringSubmatchIndex(norm, -1) {
+		cand := norm[loc[2]:loc[3]]
+		// Do not mistake "Lot #12345" / "Batch #12345" / "批号 #12345" for a catalog number.
+		prefixStart := loc[0] - 18
+		if prefixStart < 0 {
+			prefixStart = 0
+		}
+		for prefixStart > 0 && (norm[prefixStart]&0xC0) == 0x80 {
+			prefixStart--
+		}
+		prefix := strings.ToLower(strings.TrimSpace(norm[prefixStart:loc[0]]))
+		if strings.HasSuffix(prefix, "lot") ||
+			strings.HasSuffix(prefix, "batch") ||
+			strings.HasSuffix(prefix, "control") ||
+			strings.HasSuffix(prefix, "order") ||
+			strings.HasSuffix(prefix, "po") ||
+			strings.HasSuffix(prefix, "批号") {
+			continue
+		}
+		if len(cand) >= 3 && len(cand) <= 32 && hasDigit(cand) {
+			return cand
+		}
+	}
+	return ""
+}
+
+func isCompanyOrVendorHeader(ln string) bool {
+	lower := strings.ToLower(strings.TrimSpace(ln))
+	companyCues := []string{
+		"有限公司", "股份有限公司", "集团", "试剂公司", "生物科技", "生物技术", "生化科技",
+		"化学试剂", "科技发展", "医药科技", "co., ltd", "co.,ltd", "co. ltd",
+		"inc.", "llc", "gmbh", "corp.", "corporation", "biotech", "biotechnology",
+		"biosciences", "scientific", "technologies", "biochemical",
+	}
+	if containsAny(lower, companyCues) {
+		return true
+	}
+	// Strip punctuation/spaces and reject lines that are solely a known vendor name/alias.
+	trimmed := strings.Trim(lower, " \t®™©·|-–—.,()（）")
+	for _, v := range vendorAliases {
+		if trimmed == strings.ToLower(v.canonical) {
+			return true
+		}
+		for _, a := range v.aliases {
+			if trimmed == a {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func inferNameFromLines(lines []string) string {
 	skip := []string{
-		"货号", "规格", "保存", "储存", "存储", "有效期", "保质期", "cas", "分子量", "分子式",
-		"catalog", "cat#", "cat.", "size", "storage", "shelf life", "molecular",
-		"首页", "登录", "注册", "购物车", "联系我们", "返回",
+		"货号", "规格", "保存", "储存", "存储", "有效期", "保质期", "批号", "生产日期", "净含量", "包装",
+		"cas", "分子量", "分子式", "catalog", "cat#", "cat.", "cat ", "item no", "sku",
+		"size", "storage", "store at", "shelf life", "molecular", "lot ", "batch ", "exp ", "expiry",
+		"homepage", "首页", "登录", "注册", "购物车", "联系我们", "返回",
+		"http://", "https://", "www.", "tel:", "电话", "地址", "©", "certificate of analysis",
 	}
 	for _, ln := range lines {
 		if strings.Contains(ln, "\t") || strings.Contains(ln, ":") {
@@ -1981,6 +2091,15 @@ func inferNameFromLines(lines []string) string {
 		}
 		lower := strings.ToLower(ln)
 		if containsAny(lower, skip) {
+			continue
+		}
+		if isCompanyOrVendorHeader(ln) {
+			continue
+		}
+		if reOnlyPackSizeLine.MatchString(ln) || reOnlyGradeLine.MatchString(ln) {
+			continue
+		}
+		if reHashCatalog.MatchString(ln) && len(strings.Fields(ln)) <= 1 {
 			continue
 		}
 		n := len([]rune(ln))

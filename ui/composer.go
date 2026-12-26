@@ -55,7 +55,11 @@ func renderComposer(tok tokens.Tokens, store *ChatStore, cb ChatCallbacks, mobil
 		for i := len(turns) - 1; i >= 0; i-- {
 			if t := turns[i]; t != nil {
 				if ap := t.Approval.Get(); ap != nil {
-					return activeApprovalState{has: true, spec: *ap}
+					return activeApprovalState{
+						has:    true,
+						spec:   *ap,
+						forced: store.IsApprovalForced(ap.InterruptID),
+					}
 				}
 			}
 		}
@@ -102,13 +106,25 @@ func renderComposer(tok tokens.Tokens, store *ChatStore, cb ChatCallbacks, mobil
 			store.Input.Set("")
 			return
 		}
-		// Deny-and-steer (or custom ask_user reply) when an approval/prompt is pending.
+		// Answer ask_user directly or deny-and-steer when an approval is pending.
 		if ap := pendingApprovalPeek(); ap != nil && txt != "" {
+			if ap.URI == askUserPromptURI {
+				if store.Hooks.OnAnswerAskUser != nil {
+					store.Hooks.OnAnswerAskUser(ap.InterruptID, txt)
+				} else {
+					if cb.OnApprove != nil {
+						cb.OnApprove(ap.InterruptID, true)
+					}
+					store.ClearApproval(ap.InterruptID)
+				}
+				store.Input.Set("")
+				return
+			}
 			if store.Hooks.OnDenyAndSteer != nil {
 				store.Hooks.OnDenyAndSteer(ap.InterruptID, txt)
 			} else {
 				if cb.OnApprove != nil {
-					cb.OnApprove(ap.InterruptID, ap.URI == askUserPromptURI)
+					cb.OnApprove(ap.InterruptID, false)
 				}
 				store.ClearApproval(ap.InterruptID)
 				if cb.OnSteer != nil {
@@ -324,8 +340,9 @@ func renderComposer(tok tokens.Tokens, store *ChatStore, cb ChatCallbacks, mobil
 }
 
 type activeApprovalState struct {
-	has  bool
-	spec agent.ApprovalSpec
+	has    bool
+	spec   agent.ApprovalSpec
+	forced bool
 }
 
 type askUserPromptSpec struct {
@@ -386,7 +403,7 @@ func renderComposerActionDock(
 				if sp.URI == askUserPromptURI {
 					renderComposerAskUserDock(tok, store, cb, sp, minHeightAttr)
 				} else {
-					renderComposerApprovalDock(tok, store, cb, sp, minHeightAttr)
+					renderComposerApprovalDock(tok, store, cb, sp, st.forced, minHeightAttr)
 				}
 				components.HairlineDivider()
 			})
@@ -399,6 +416,7 @@ func renderComposerApprovalDock(
 	store *ChatStore,
 	cb ChatCallbacks,
 	sp agent.ApprovalSpec,
+	forced bool,
 	minHeightAttr s.Attr,
 ) {
 	onApproveOnce := func() {
@@ -411,7 +429,7 @@ func renderComposerApprovalDock(
 		store.ClearApproval(sp.InterruptID)
 	}
 	onApproveSession := func() {
-		if sp.ModeLab || !store.IsApprovalArmed(sp.InterruptID, time.Now()) {
+		if forced || sp.ModeLab || !store.IsApprovalArmed(sp.InterruptID, time.Now()) {
 			return
 		}
 		if store.Hooks.OnApproveSession != nil {
@@ -501,12 +519,17 @@ func renderComposerApprovalDock(
 				s.Radius(float32(tok.ControlRadius)),
 			).OnClick(onDeny)
 
-			sessionBtn := components.ButtonWith("本会话允许", components.ButtonOptions{
-				Variant: components.ButtonSecondary,
-			}).Style(
-				minHeightAttr,
-				s.Radius(float32(tok.ControlRadius)),
-			).OnClick(onApproveSession)
+			if !forced {
+				sessionBtn := components.ButtonWith("本会话允许", components.ButtonOptions{
+					Variant: components.ButtonSecondary,
+				}).Style(
+					minHeightAttr,
+					s.Radius(float32(tok.ControlRadius)),
+				).OnClick(onApproveSession)
+				if sp.ModeLab {
+					sessionBtn.Disabled(true)
+				}
+			}
 
 			onceBtn := components.ButtonWith("批准一次", components.ButtonOptions{
 				Variant: components.ButtonPrimary,
@@ -516,7 +539,6 @@ func renderComposerApprovalDock(
 			).OnClick(onApproveOnce)
 
 			if sp.ModeLab {
-				sessionBtn.Disabled(true)
 				onceBtn.Disabled(true)
 			}
 		})
@@ -537,8 +559,8 @@ func renderComposerAskUserDock(
 		if ans == "" {
 			return
 		}
-		if store.Hooks.OnDenyAndSteer != nil {
-			store.Hooks.OnDenyAndSteer(sp.InterruptID, ans)
+		if store.Hooks.OnAnswerAskUser != nil {
+			store.Hooks.OnAnswerAskUser(sp.InterruptID, ans)
 			return
 		}
 		if cb.OnApprove != nil {

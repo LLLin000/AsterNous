@@ -58,24 +58,31 @@ func approvalGrantKey(toolName, uri string) string {
 }
 
 // isURIWithinVault ensures ApprovalAutoEdit only auto-applies writes targeting
-// logical document/workspace URIs or paths strictly within vaultRoot.
+// logical workspace/document URIs or paths strictly within vaultRoot.
+// ask_user:// and external network schemes (http://, https://, file://, etc.)
+// are never auto-approved here.
 func isURIWithinVault(vaultRoot, uri string) bool {
 	u := strings.TrimSpace(uri)
 	if u == "" {
 		return true
 	}
 	low := strings.ToLower(u)
-	for _, prefix := range []string{"asterml://", "ledger://", "obj://", "scene://", "viz://", "draft://", "plate://"} {
+	for _, prefix := range []string{
+		"asterml://", "ledger://", "obj://", "scene://", "viz://", "draft://", "plate://",
+		"pantry://", "vivarium://", "calendar://", "gallery://", "krt://",
+		"timer://", "run://", "ui://", "app://", "cfg://", "eval://", "act://",
+	} {
 		if strings.HasPrefix(low, prefix) {
 			return true
 		}
 	}
 	if strings.HasPrefix(low, "vault://") {
-		rel := strings.TrimPrefix(u, "vault://")
+		rel := u[len("vault://"):]
+		rel = strings.ReplaceAll(rel, "\\", "/")
 		rel = strings.TrimPrefix(rel, "/")
 		if strings.Contains(rel, "..") {
 			clean := filepath.Clean(rel)
-			if strings.HasPrefix(clean, "..") || filepath.IsAbs(clean) {
+			if clean == ".." || strings.HasPrefix(clean, ".."+string(filepath.Separator)) || strings.HasPrefix(clean, "../") || filepath.IsAbs(clean) {
 				return false
 			}
 		}

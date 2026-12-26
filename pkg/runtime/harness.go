@@ -48,6 +48,10 @@ type HarnessConfig struct {
 	EvalPolicy               EvalPolicy
 	AskUserHandler           AskUserHandler
 	Schemes                  *SchemeRegistry
+	// SummarizerModel optionally enables Tier-1 LLM scientific handoff compaction
+	// via BuildScientificHandoffPrompt with automatic VerifyIdentifierFidelity
+	// verification and fallback to DefaultScientificSummarizer.
+	SummarizerModel model.ToolCallingChatModel
 }
 
 // ScientificHarness owns the pure-Go unified agent loop, 4+1 minimal tool surface,
@@ -177,6 +181,14 @@ func (h *ScientificHarness) RunTurn(ctx context.Context, turnID string, msgs []*
 	return runLoop(ctx, h.loopConfig(turnID), msgs, nil, nil, turnStart)
 }
 
+// LoopHooks provides optional per-turn callbacks wired by Session into runLoop.
+type LoopHooks struct {
+	MidTurnCompact        func(ctx context.Context, msgs []*schema.Message, lastPromptTokens int) ([]*schema.Message, *compaction.CompactionResult, error)
+	ForceCompact          func(ctx context.Context, msgs []*schema.Message, reason string) ([]*schema.Message, *compaction.CompactionResult, error)
+	AboveCompactThreshold func(msgs []*schema.Message, lastPromptTokens int) bool
+	PrefixGuard           *PrefixEpochGuard
+}
+
 // RunTurnWithMidCompact executes a turn with an optional mid-turn compaction hook.
 func (h *ScientificHarness) RunTurnWithMidCompact(
 	ctx context.Context,
@@ -185,8 +197,24 @@ func (h *ScientificHarness) RunTurnWithMidCompact(
 	turnStart time.Time,
 	midCompact func(ctx context.Context, msgs []*schema.Message, lastPromptTokens int) ([]*schema.Message, *compaction.CompactionResult, error),
 ) (*LoopOutcome, error) {
+	return h.RunTurnWithHooks(ctx, turnID, msgs, turnStart, LoopHooks{MidTurnCompact: midCompact})
+}
+
+// RunTurnWithHooks executes a turn with full session lifecycle hooks (mid-turn
+// compaction, forced overflow/length recovery compaction, threshold check, and
+// PrefixEpochGuard cache telemetry).
+func (h *ScientificHarness) RunTurnWithHooks(
+	ctx context.Context,
+	turnID string,
+	msgs []*schema.Message,
+	turnStart time.Time,
+	hooks LoopHooks,
+) (*LoopOutcome, error) {
 	lcfg := h.loopConfig(turnID)
-	lcfg.MidTurnCompact = midCompact
+	lcfg.MidTurnCompact = hooks.MidTurnCompact
+	lcfg.ForceCompact = hooks.ForceCompact
+	lcfg.AboveCompactThreshold = hooks.AboveCompactThreshold
+	lcfg.PrefixGuard = hooks.PrefixGuard
 	return runLoop(ctx, lcfg, msgs, nil, nil, turnStart)
 }
 
@@ -305,7 +333,12 @@ func NewScientificHarness(ctx context.Context, cfg HarnessConfig) (*ScientificHa
 		Budget:        budget,
 		Tree:          tree,
 		Trace:         trace,
-		Comp:          compaction.NewCompactor(compaction.Config{MaxMessages: compactMsgs, KeepRecent: 4, Summarizer: compaction.DefaultScientificSummarizer}),
+		Comp: compaction.NewCompactor(compaction.Config{
+			MaxMessages:  compactMsgs,
+			KeepRecent:   4,
+			Summarizer:   compaction.DefaultScientificSummarizer,
+			HandoffModel: cfg.SummarizerModel,
+		}),
 		ACI:           aciSvc,
 		Drafts:        draftStore,
 		ACIHooks:      aciHooks,

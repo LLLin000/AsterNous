@@ -409,6 +409,36 @@ func renderAssistantTurnZH(tok tokens.Tokens, turn *agent.TurnModel, ext *TurnEx
 				turn.EmbedView()
 			}
 
+			if ext != nil && ext.Artifacts != nil {
+				hasArtifacts := ui.NewMemo(func() bool {
+					return len(ext.Artifacts.Get()) > 0
+				})
+				ui.Show(hasArtifacts, func() {
+					ui.Dynamic(func() {
+						if arts := ext.Artifacts.Get(); len(arts) > 0 {
+							chatfence.RenderMediaStrip(tok, arts, func(art chatfence.MediaArtifact) {
+								if opts.OnOpenCitation == nil {
+									return
+								}
+								lbl := art.RelPath
+								if lbl == "" {
+									lbl = art.Path
+								}
+								dest := art.Path
+								if art.RelPath != "" && !strings.HasPrefix(art.RelPath, "..") {
+									dest = "vault://" + art.RelPath
+								}
+								opts.OnOpenCitation(agent.CitationItem{
+									ID:    art.Path,
+									Label: lbl,
+									URI:   dest,
+								})
+							})
+						}
+					})
+				})
+			}
+
 			hasCites := ui.NewMemo(func() bool {
 				return isRevealed.Get() && len(turn.Citations.Get()) > 0
 			})
@@ -584,7 +614,9 @@ func renderSubagentCardsZH(tok tokens.Tokens, subsSig *ui.Signal[[]SubagentStatu
 					s.Background(tok.Fill1),
 				).Children(func() {
 					ui.Row().Style(s.Align(s.Center), s.Gap(float32(tok.Spacing8)), s.Grow(1), s.MinWidth(0)).Children(func() {
-						if sub.Done {
+						if sub.IsError {
+							geo.StatusGlyph(tok, geo.StatusDanger, geo.WithStatusSize(float32(tok.Spacing12)), geo.WithStatusLabel("执行失败"))
+						} else if sub.Done {
 							geo.StatusGlyph(tok, geo.StatusDone, geo.WithSignalDone(), geo.WithStatusSize(float32(tok.Spacing12)), geo.WithStatusLabel("已完成"))
 						} else {
 							geo.ProgressRing(tok, 0.6, geo.WithProgressStyle(geo.StyleRing), geo.WithProgressSize(float32(tok.Spacing12)), geo.WithProgressColor(tok.TextMuted), geo.WithProgressLabel("子任务运行中"))
@@ -730,6 +762,9 @@ func renderQuietTurnActions(tok tokens.Tokens, turn *agent.TurnModel, ext *TurnE
 		s.Gap(float32(tok.Spacing4)),
 	).Children(func() {
 		quietActionBtn(tok, lucide.Copy(), "复制", func() {
+			if ctx := tryCurrentUIContext(); ctx != nil {
+				ctx.WriteClipboard(turn.Text.Peek())
+			}
 			store.GlobalStatus.Set("已复制内容")
 		})
 		if ext.EntryID != "" {
@@ -823,6 +858,14 @@ func humanToolLabelZH(toolName string, debugOn bool) string {
 		zh = "科学量纲计算"
 	case "edit":
 		zh = "实验方案编辑"
+	case "act":
+		zh = "工作区操作"
+	case "eval":
+		zh = "科学计算与绘图"
+	case "ask_user":
+		zh = "向研究者确认"
+	case "compute":
+		zh = "科学计算"
 	case "viz":
 		zh = "可视化场景"
 	case "calculate_seeding":
@@ -892,7 +935,11 @@ func renderWorkFoldZH(
 			if len(acts) == 0 {
 				return "已执行"
 			}
-			lastLabel := humanToolLabelZH(acts[len(acts)-1].ToolName, false)
+			last := acts[len(acts)-1]
+			lastLabel := strings.TrimSpace(last.Action)
+			if lastLabel == "" {
+				lastLabel = humanToolLabelZH(last.ToolName, false)
+			}
 			switch {
 			case running > 0:
 				return fmt.Sprintf("执行中 · %s（%d 步）", lastLabel, len(acts))

@@ -57,14 +57,16 @@ type SessionConfig struct {
 	EvalPolicy               EvalPolicy
 	AskUserHandler           AskUserHandler
 	Schemes                  *SchemeRegistry
+	SummarizerModel          einomodel.ToolCallingChatModel
 }
 
 type ApprovalRequest struct {
-	InterruptID  string
-	URI          string
-	ExpectedHash string
-	DiffPreview  string
-	ToolName     string
+	InterruptID   string
+	URI           string
+	ExpectedHash  string
+	DiffPreview   string
+	ToolName      string
+	ForceApproval bool
 }
 
 // Attachment is a multimodal input to SendContent. Kind: "image" | "text".
@@ -76,19 +78,21 @@ type Attachment struct {
 }
 
 type TurnResult struct {
-	TurnID          string
-	Text            string
-	Reasoning       string
-	PendingApproval *ApprovalRequest
-	Compacted       bool
-	InputTokens     int
-	CachedTokens    int
-	OutputTokens    int
-	CostUSD         float64
-	Provider        string
-	ResolvedModel   string
-	FirstTokenMs    int64
-	TotalLatencyMs  int64
+	TurnID           string
+	Text             string
+	Reasoning        string
+	PendingApproval  *ApprovalRequest
+	Compacted        bool
+	InputTokens      int
+	CachedTokens     int
+	CacheWriteTokens int
+	OutputTokens     int
+	FinishReason     string
+	CostUSD          float64
+	Provider         string
+	ResolvedModel    string
+	FirstTokenMs     int64
+	TotalLatencyMs   int64
 }
 
 type Session struct {
@@ -102,7 +106,18 @@ type Session struct {
 	pending            *LoopCheckpoint
 	estimator          *compaction.OutboundEstimator
 	compGate           *compaction.CompactionGate
+	prefixGuard        *PrefixEpochGuard
+	lastReminderHash   string
 	toolClearedThrough int
+}
+
+// PrefixGuard returns the session's PrefixEpochGuard for inspecting prefix
+// epochs and cache invalidation telemetry.
+func (s *Session) PrefixGuard() *PrefixEpochGuard {
+	if s == nil {
+		return nil
+	}
+	return s.prefixGuard
 }
 
 func newTurnID() string {
@@ -175,6 +190,7 @@ func OpenSession(ctx context.Context, cfg SessionConfig) (*Session, error) {
 		EvalPolicy:               cfg.EvalPolicy,
 		AskUserHandler:           cfg.AskUserHandler,
 		Schemes:                  cfg.Schemes,
+		SummarizerModel:          cfg.SummarizerModel,
 	})
 	if err != nil {
 		return nil, err
@@ -186,6 +202,7 @@ func OpenSession(ctx context.Context, cfg SessionConfig) (*Session, error) {
 		Workspace:          wl,
 		estimator:          compaction.NewOutboundEstimator(),
 		compGate:           compaction.NewCompactionGate(),
+		prefixGuard:        NewPrefixEpochGuard(),
 		toolClearedThrough: -1,
 	}
 	if cp, err := loadLoopCheckpoint(cfg.VaultRoot, cfg.SessionID); err != nil {
@@ -483,11 +500,12 @@ func (s *Session) PendingApproval() *ApprovalRequest {
 		return nil
 	}
 	return &ApprovalRequest{
-		InterruptID:  s.pending.InterruptID,
-		URI:          s.pending.Pending.URI,
-		ExpectedHash: s.pending.Pending.ExpectedHash,
-		DiffPreview:  s.pending.Pending.DiffPreview,
-		ToolName:     s.pending.Pending.ToolName,
+		InterruptID:   s.pending.InterruptID,
+		URI:           s.pending.Pending.URI,
+		ExpectedHash:  s.pending.Pending.ExpectedHash,
+		DiffPreview:   s.pending.Pending.DiffPreview,
+		ToolName:      s.pending.Pending.ToolName,
+		ForceApproval: s.pending.Pending.ForceApproval,
 	}
 }
 
@@ -618,33 +636,45 @@ func (s *Session) SendContent(ctx context.Context, userText string, attachments 
 	defer s.Harness.SetActiveTurn(s.Config.SessionID, "")
 	res := &TurnResult{TurnID: turnID}
 
-	if _, err := s.Harness.Tree.Append(tx.SessionEntry{
-		Kind: "user", Role: "user", Content: userText, DocHash: s.docHash(),
-	}); err != nil {
-		return nil, err
-	}
 	lineage, err := s.Harness.Tree.Lineage(s.Harness.Tree.ActiveLeaf())
 	if err != nil {
 		return nil, err
 	}
+	// Preserve historical user turns byte-for-byte (append-only prefix stability):
+	// never strip <system-reminder> from earlier turns mid-history.
 	msgs := reconstructMessages(lineage)
+	lastPinnedHash := s.lastReminderHash
+	if lastPinnedHash == "" {
+		lastPinnedHash = ExtractLastReminderFingerprint(msgs)
+	}
 
 	modelKey := s.modelCalibrationKey()
 	ctxWindow := 0
 	compactRatio := 0.0
+	maxThreshTokens := 0
 	if s.Config.ModelProfile != nil {
 		ctxWindow = s.Config.ModelProfile.ContextWindow
 		compactRatio = s.Config.ModelProfile.CompactThresholdRatio
+		maxThreshTokens = s.Config.ModelProfile.EffectiveCompactionThreshold()
 	}
 
-	// Stage 1 (pre-compaction): cursor-anchored toolclear trims old verbose tool
-	// outputs (>600 chars outside latest 3) while locking prefix indices for KV-Cache.
+	// Stage 1a: supersede identical duplicate read(uri) bodies under the same doc state.
+	if supRes := compaction.SupersedeDuplicateReads(msgs); supRes != nil && supRes.SupersededCount > 0 {
+		msgs = supRes.Messages
+		s.prefixGuard.AdvanceEpoch("read_supersede")
+	}
+
+	// Stage 1b: cursor-anchored toolclear trims old verbose tool outputs (>12 KB
+	// outside latest 3, never archiving help://) while locking prefix indices.
 	if tcRes, tcErr := compaction.ClearOldToolOutputs(msgs, compaction.ToolClearConfig{
 		KeepLatest:     3,
-		MinChars:       600,
+		MinChars:       compaction.DefaultToolInlineBytes,
 		ClearedThrough: s.toolClearedThrough,
 		ArchiveFn:      compaction.FileToolArchiver(s.Config.VaultRoot, s.Config.SessionID),
 	}); tcErr == nil && tcRes != nil {
+		if tcRes.ClearedCount > 0 {
+			s.prefixGuard.AdvanceEpoch("tool_clear")
+		}
 		msgs = tcRes.Messages
 		s.toolClearedThrough = tcRes.NewClearedThrough
 	}
@@ -653,26 +683,36 @@ func (s *Session) SendContent(ctx context.Context, userText string, attachments 
 	if s.Harness != nil {
 		sysPrompt = s.Harness.Instruction
 	}
-	estTokens := s.estimator.Estimate(modelKey, msgs, sysPrompt)
-	needCompact := s.Config.MaxMessagesBeforeCompact > 0 && len(msgs) > s.Config.MaxMessagesBeforeCompact
-	tokenTriggered := false
-	if !needCompact && ctxWindow > 0 && compactRatio > 0 && len(msgs) > 4 {
-		if should, _ := s.compGate.ShouldCompact(estTokens, ctxWindow, compactRatio); should {
+	// Account for the upcoming user turn when evaluating pre-turn compaction triggers.
+	provisional := append(append([]*schema.Message(nil), msgs...), schema.UserMessage(userText))
+	estTokens := s.estimator.Estimate(modelKey, provisional, sysPrompt)
+	needCompact := s.Config.MaxMessagesBeforeCompact > 0 && len(provisional) > s.Config.MaxMessagesBeforeCompact
+	if !needCompact && ctxWindow > 0 && compactRatio > 0 && len(provisional) > 4 {
+		if should, _ := s.compGate.ShouldCompactWithCeiling(estTokens, ctxWindow, compactRatio, maxThreshTokens); should {
 			needCompact = true
-			tokenTriggered = true
 		}
 	}
 	var postCompactReminder string
-	if needCompact {
+	if needCompact && len(msgs) > 0 {
 		var out *compaction.CompactionResult
-		var err error
-		if tokenTriggered {
-			out, err = s.Harness.CompactHistoryForce(ctx, msgs, s.Workspace, nil)
+		var cerr error
+		if len(msgs) > 4 {
+			out, cerr = s.Harness.CompactHistoryForce(ctx, msgs, s.Workspace, nil)
 		} else {
-			out, err = s.Harness.CompactHistory(ctx, msgs, s.Workspace, nil)
+			keep := len(msgs) - 2
+			if keep < 0 {
+				keep = 0
+			}
+			tmpComp := compaction.NewCompactor(compaction.Config{
+				MaxMessages:  1,
+				KeepRecent:   keep,
+				Summarizer:   compaction.DefaultScientificSummarizer,
+				HandoffModel: s.Config.SummarizerModel,
+			})
+			out, cerr = tmpComp.Compact(ctx, msgs, s.workspaceInvariants())
 		}
-		if err != nil {
-			return nil, err
+		if cerr != nil {
+			return nil, cerr
 		}
 		if out != nil && out.SummarizedCount > 0 {
 			if err := s.persistCompactionUninterruptible(turnID, out); err != nil {
@@ -681,50 +721,67 @@ func (s *Session) SendContent(ctx context.Context, userText string, attachments 
 			afterEst := s.estimator.Estimate(modelKey, out.Messages, sysPrompt)
 			s.compGate.RecordCompactionOutcome(s.compGate.EffectiveTokens(estTokens), afterEst, ctxWindow)
 			s.toolClearedThrough = -1
-			msgs = out.Messages
+			s.lastReminderHash = ""
+			lastPinnedHash = ""
+			s.prefixGuard.AdvanceEpoch("pre_turn_compaction")
+			msgs = PruneStaleSystemReminders(out.Messages, false)
 			res.Compacted = true
 			postCompactReminder = compaction.PostCompactionReminder(out)
 		}
 	}
 
-	// Lean hot tail + drained initial steering + optional advisory hint go on the last user message only.
+	// OMP-style append-only <system-reminder> pinning:
+	// Compute SHA-256 fingerprint of L1/L2/L3 reminder (+ active scene pointers).
+	// Append it to the current user turn ONLY when it is the first turn, right
+	// after compaction, or the fingerprint changed since the last pinned turn —
+	// and persist THAT frozen user message so turn N-1's wire bytes NEVER mutate!
 	tail, _, err := BuildTailReminder(s.Workspace, s.Config.Doc, focusStep)
 	if err != nil {
 		return nil, err
 	}
-	var suffix strings.Builder
-	suffix.WriteString("\n" + tail)
-	if postCompactReminder != "" {
-		suffix.WriteString("\n" + postCompactReminder)
+	ptrs := s.buildScenePointers()
+	reminderFP := ReminderFingerprint(tail + ptrs)
+	pinReminder := lastPinnedHash == "" || reminderFP != lastPinnedHash
+
+	var frozenUser strings.Builder
+	frozenUser.WriteString(userText)
+	if pinReminder {
+		frozenUser.WriteString("\n" + tail)
+		if ptrs != "" {
+			frozenUser.WriteString(ptrs)
+		}
+		s.lastReminderHash = reminderFP
 	}
-	if ptrs := s.buildScenePointers(); ptrs != "" {
-		suffix.WriteString(ptrs)
+	if postCompactReminder != "" {
+		frozenUser.WriteString("\n" + postCompactReminder)
 	}
 	if s.Harness.Steering != nil {
 		for _, m := range s.Harness.Steering.Drain() {
-			suffix.WriteString("\n" + m)
+			frozenUser.WriteString("\n" + m)
 		}
 	}
 	if s.Harness.ACI != nil && (s.Config.ACIMode == ACIKeyword || s.Config.ACIMode == ACINLRouter) {
 		if adv := buildAdvisoryReminder(ctx, s.Harness.ACI, userText, s.Config.ACIMode); adv != "" {
-			suffix.WriteString("\n" + adv)
+			frozenUser.WriteString("\n" + adv)
 		}
 	}
-	msgs = appendToLastUser(msgs, suffix.String())
+	frozenText := frozenUser.String()
+
+	if _, err := s.Harness.Tree.Append(tx.SessionEntry{
+		Kind: "user", Role: "user", Content: frozenText, DocHash: s.docHash(),
+	}); err != nil {
+		return nil, err
+	}
+
+	userMsg := schema.UserMessage(frozenText)
 	if len(attachments) > 0 {
-		for i := len(msgs) - 1; i >= 0; i-- {
-			if msgs[i] != nil && msgs[i].Role == schema.User {
-				parts, err := attachmentParts(msgs[i].Content, attachments)
-				if err != nil {
-					return nil, err
-				}
-				cp := *msgs[i]
-				cp.UserInputMultiContent = parts
-				msgs[i] = &cp
-				break
-			}
+		parts, err := attachmentParts(frozenText, attachments)
+		if err != nil {
+			return nil, err
 		}
+		userMsg.UserInputMultiContent = parts
 	}
+	msgs = append(msgs, userMsg)
 
 	rawPreTurnEst := compaction.EstimateRawTokens(msgs, sysPrompt)
 
@@ -743,14 +800,20 @@ func (s *Session) SendContent(ctx context.Context, userText string, attachments 
 		if lastPrompt > 0 {
 			s.compGate.RecordPromptUsage(lastPrompt)
 		}
-		// Always try cursor-anchored toolclear first.
 		working := cur
+		if supRes := compaction.SupersedeDuplicateReads(working); supRes != nil && supRes.SupersededCount > 0 {
+			working = supRes.Messages
+			s.prefixGuard.AdvanceEpoch("mid_read_supersede")
+		}
 		if tcRes, tcErr := compaction.ClearOldToolOutputs(working, compaction.ToolClearConfig{
 			KeepLatest:     3,
-			MinChars:       600,
+			MinChars:       compaction.DefaultToolInlineBytes,
 			ClearedThrough: s.toolClearedThrough,
 			ArchiveFn:      compaction.FileToolArchiver(s.Config.VaultRoot, s.Config.SessionID),
 		}); tcErr == nil && tcRes != nil {
+			if tcRes.ClearedCount > 0 {
+				s.prefixGuard.AdvanceEpoch("mid_tool_clear")
+			}
 			working = tcRes.Messages
 			s.toolClearedThrough = tcRes.NewClearedThrough
 		}
@@ -758,10 +821,9 @@ func (s *Session) SendContent(ctx context.Context, userText string, attachments 
 			return working, nil, nil
 		}
 		curEst := s.estimator.Estimate(modelKey, working, sysPrompt)
-		if should, _ := s.compGate.ShouldCompact(curEst, ctxWindow, compactRatio); !should {
+		if should, _ := s.compGate.ShouldCompactWithCeiling(curEst, ctxWindow, compactRatio, maxThreshTokens); !should {
 			return working, nil, nil
 		}
-		// Strip leading system instruction before compacting so runLoop re-prepends cleanly.
 		body := working
 		if len(body) > 0 && body[0] != nil && body[0].Role == schema.System && body[0].Content == sysPrompt {
 			body = body[1:]
@@ -773,12 +835,84 @@ func (s *Session) SendContent(ctx context.Context, userText string, attachments 
 		afterEst := s.estimator.Estimate(modelKey, cres.Messages, sysPrompt)
 		s.compGate.RecordCompactionOutcome(s.compGate.EffectiveTokens(curEst), afterEst, ctxWindow)
 		s.toolClearedThrough = -1
+		s.lastReminderHash = ""
 		return cres.Messages, cres, nil
+	}
+
+	forceCompactFn := func(fctx context.Context, cur []*schema.Message, reason string) ([]*schema.Message, *compaction.CompactionResult, error) {
+		body := cur
+		if len(body) > 0 && body[0] != nil && body[0].Role == schema.System && body[0].Content == sysPrompt {
+			body = body[1:]
+		}
+		if supRes := compaction.SupersedeDuplicateReads(body); supRes != nil && supRes.SupersededCount > 0 {
+			body = supRes.Messages
+		}
+		if tcRes, tcErr := compaction.ClearOldToolOutputs(body, compaction.ToolClearConfig{
+			KeepLatest:     2,
+			MinChars:       compaction.DefaultToolInlineBytes,
+			ClearedThrough: -1,
+			ArchiveFn:      compaction.FileToolArchiver(s.Config.VaultRoot, s.Config.SessionID),
+		}); tcErr == nil && tcRes != nil {
+			body = tcRes.Messages
+		}
+		if len(body) == 0 {
+			return cur, nil, nil
+		}
+		curEst := s.estimator.Estimate(modelKey, body, sysPrompt)
+		var cres *compaction.CompactionResult
+		var cerr error
+		if len(body) > 4 {
+			cres, cerr = s.Harness.CompactHistoryForce(fctx, body, s.Workspace, nil)
+		} else {
+			keep := len(body) / 2
+			if keep >= len(body) {
+				keep = len(body) - 1
+			}
+			tmpComp := compaction.NewCompactor(compaction.Config{
+				MaxMessages:  1,
+				KeepRecent:   keep,
+				Summarizer:   compaction.DefaultScientificSummarizer,
+				HandoffModel: s.Config.SummarizerModel,
+			})
+			cres, cerr = tmpComp.Compact(fctx, body, s.workspaceInvariants())
+		}
+		if cerr != nil || cres == nil {
+			return cur, nil, cerr
+		}
+		afterEst := s.estimator.Estimate(modelKey, cres.Messages, sysPrompt)
+		s.compGate.RecordCompactionOutcome(s.compGate.EffectiveTokens(curEst), afterEst, ctxWindow)
+		s.toolClearedThrough = -1
+		s.lastReminderHash = ""
+		return cres.Messages, cres, nil
+	}
+
+	aboveThresholdFn := func(cur []*schema.Message, lastPrompt int) bool {
+		if ctxWindow <= 0 || compactRatio <= 0 {
+			return false
+		}
+		limit := maxThreshTokens
+		if limit <= 0 {
+			limit = int(float64(ctxWindow) * compactRatio)
+		}
+		if ctxWindow >= 1_000_000 && limit > compaction.DefaultCompactionTokenCeiling {
+			limit = compaction.DefaultCompactionTokenCeiling
+		}
+		est := s.estimator.Estimate(modelKey, cur, sysPrompt)
+		eff := s.compGate.EffectiveTokens(est)
+		if lastPrompt > eff {
+			eff = lastPrompt
+		}
+		return limit > 0 && eff >= limit
 	}
 
 	s.publish(control.HarnessEvent{Kind: control.EventTurnStarted, TurnID: turnID})
 	start := time.Now()
-	outcome, runErr := s.Harness.RunTurnWithMidCompact(turnCtx, turnID, msgs, start, midCompactFn)
+	outcome, runErr := s.Harness.RunTurnWithHooks(turnCtx, turnID, msgs, start, LoopHooks{
+		MidTurnCompact:        midCompactFn,
+		ForceCompact:          forceCompactFn,
+		AboveCompactThreshold: aboveThresholdFn,
+		PrefixGuard:           s.prefixGuard,
+	})
 	res.TotalLatencyMs = time.Since(start).Milliseconds()
 
 	// All-exit-path guarantee: persist any mid-turn compactions regardless of
@@ -796,7 +930,9 @@ func (s *Session) SendContent(ctx context.Context, userText string, attachments 
 		res.Reasoning = outcome.Reasoning
 		res.InputTokens = outcome.InputTokens
 		res.CachedTokens = outcome.CachedTokens
+		res.CacheWriteTokens = outcome.CacheWriteTokens
 		res.OutputTokens = outcome.OutputTokens
+		res.FinishReason = outcome.FinishReason
 		res.CostUSD = outcome.CostUSD
 		res.Provider = outcome.Provider
 		res.ResolvedModel = outcome.ResolvedModel
@@ -816,19 +952,22 @@ func (s *Session) SendContent(ctx context.Context, userText string, attachments 
 			return nil, err
 		}
 		appr := &ApprovalRequest{
-			InterruptID:  cp.InterruptID,
-			URI:          cp.Pending.URI,
-			ExpectedHash: cp.Pending.ExpectedHash,
-			DiffPreview:  cp.Pending.DiffPreview,
-			ToolName:     cp.Pending.ToolName,
+			InterruptID:   cp.InterruptID,
+			URI:           cp.Pending.URI,
+			ExpectedHash:  cp.Pending.ExpectedHash,
+			DiffPreview:   cp.Pending.DiffPreview,
+			ToolName:      cp.Pending.ToolName,
+			ForceApproval: cp.Pending.ForceApproval,
 		}
 		res.PendingApproval = appr
 		s.publish(control.HarnessEvent{
-			Kind:        control.EventApprovalRequired,
-			TurnID:      turnID,
-			ToolName:    appr.ToolName,
-			InterruptID: appr.InterruptID,
-			DiffPreview: appr.DiffPreview,
+			Kind:          control.EventApprovalRequired,
+			TurnID:        turnID,
+			ToolName:      appr.ToolName,
+			InterruptID:   appr.InterruptID,
+			URI:           appr.URI,
+			ForceApproval: appr.ForceApproval,
+			DiffPreview:   appr.DiffPreview,
 		})
 		_ = s.Harness.Trace.Record(tx.TraceEvent{
 			Kind: "llm", TurnID: turnID, DurationMs: res.TotalLatencyMs,
@@ -906,10 +1045,17 @@ func (s *Session) persistCompactionUninterruptible(turnID string, out *compactio
 		if m == nil || m.Role == schema.System {
 			continue
 		}
+		content := m.Content
+		if m.Role == schema.User {
+			content = StripSystemReminderBlocks(content)
+			if strings.TrimSpace(content) == "" {
+				continue
+			}
+		}
 		entry := tx.SessionEntry{
 			Kind:       string(m.Role),
 			Role:       string(m.Role),
-			Content:    m.Content,
+			Content:    content,
 			Reasoning:  m.ReasoningContent,
 			ToolCallID: m.ToolCallID,
 			ToolName:   m.ToolName,
@@ -947,6 +1093,13 @@ func appendToLastUser(msgs []*schema.Message, suffix string) []*schema.Message {
 }
 
 func (s *Session) RespondApproval(ctx context.Context, interruptID string, approved bool) (*TurnResult, error) {
+	return s.RespondApprovalWithAnswer(ctx, interruptID, approved, "")
+}
+
+// RespondApprovalWithAnswer resumes a suspended approval or ask_user checkpoint
+// while carrying an explicit user answer (selected option(s) or freeform text)
+// directly into PendingWrite.UserAnswer without polluting SteeringQueue.
+func (s *Session) RespondApprovalWithAnswer(ctx context.Context, interruptID string, approved bool, answer string) (*TurnResult, error) {
 	s.mu.Lock()
 	cp := s.pending
 	s.mu.Unlock()
@@ -961,14 +1114,20 @@ func (s *Session) RespondApproval(ctx context.Context, interruptID string, appro
 	s.mu.Unlock()
 	deleteLoopCheckpoint(s.Config.VaultRoot, s.Config.SessionID)
 
+	cp.Pending.UserAnswer = strings.TrimSpace(answer)
+
 	// Persist the user's explicit approval decision in SessionTree.
 	decision := approved
+	decisionContent := fmt.Sprintf("approval=%v tool=%s interrupt=%s", approved, cp.Pending.ToolName, cp.InterruptID)
+	if cp.Pending.UserAnswer != "" {
+		decisionContent += fmt.Sprintf(" answer=%q", cp.Pending.UserAnswer)
+	}
 	_, _ = s.Harness.Tree.Append(tx.SessionEntry{
 		Kind:     "approval_decision",
 		Role:     "user",
 		ToolName: cp.Pending.ToolName,
 		Approved: &decision,
-		Content:  fmt.Sprintf("approval=%v tool=%s interrupt=%s", approved, cp.Pending.ToolName, cp.InterruptID),
+		Content:  decisionContent,
 		DocHash:  s.docHash(),
 	})
 
@@ -1002,19 +1161,22 @@ func (s *Session) RespondApproval(ctx context.Context, interruptID string, appro
 			return nil, err
 		}
 		appr := &ApprovalRequest{
-			InterruptID:  nextCP.InterruptID,
-			URI:          nextCP.Pending.URI,
-			ExpectedHash: nextCP.Pending.ExpectedHash,
-			DiffPreview:  nextCP.Pending.DiffPreview,
-			ToolName:     nextCP.Pending.ToolName,
+			InterruptID:   nextCP.InterruptID,
+			URI:           nextCP.Pending.URI,
+			ExpectedHash:  nextCP.Pending.ExpectedHash,
+			DiffPreview:   nextCP.Pending.DiffPreview,
+			ToolName:      nextCP.Pending.ToolName,
+			ForceApproval: nextCP.Pending.ForceApproval,
 		}
 		res.PendingApproval = appr
 		s.publish(control.HarnessEvent{
-			Kind:        control.EventApprovalRequired,
-			TurnID:      turnID,
-			ToolName:    appr.ToolName,
-			InterruptID: appr.InterruptID,
-			DiffPreview: appr.DiffPreview,
+			Kind:          control.EventApprovalRequired,
+			TurnID:        turnID,
+			ToolName:      appr.ToolName,
+			InterruptID:   appr.InterruptID,
+			URI:           appr.URI,
+			ForceApproval: appr.ForceApproval,
+			DiffPreview:   appr.DiffPreview,
 		})
 		_ = s.Harness.Trace.Record(tx.TraceEvent{
 			Kind: "approval", TurnID: turnID, DurationMs: res.TotalLatencyMs,
@@ -1095,6 +1257,8 @@ func (s *Session) PopFollowUp() (string, bool) {
 
 // ApproveForSession caches a session-scoped grant for the pending interrupt's
 // (tool, URI) category (for ApprovalSessionSmart mode) and approves the edit.
+// Irreversible/destructive ForceApproval writes and ask_user prompts NEVER
+// allow session-wide grants.
 func (s *Session) ApproveForSession(ctx context.Context, interruptID string) (*TurnResult, error) {
 	s.mu.Lock()
 	cp := s.pending
@@ -1104,6 +1268,9 @@ func (s *Session) ApproveForSession(ctx context.Context, interruptID string) (*T
 	}
 	if interruptID != "" && cp.InterruptID != interruptID {
 		return nil, codedErr("INTERRUPT_MISMATCH", fmt.Sprintf("interrupt %q does not match pending %q", interruptID, cp.InterruptID), "use the interrupt_id returned by PendingApproval()")
+	}
+	if cp.Pending.ForceApproval || cp.Pending.ToolName == "ask_user" || cp.Pending.URI == "ask_user://prompt" {
+		return nil, codedErr("SESSION_GRANT_FORBIDDEN", fmt.Sprintf("tool %q on %q requires explicit per-action approval and cannot be granted for the session", cp.Pending.ToolName, cp.Pending.URI), "use RespondApproval(ctx, interruptID, true) for one-time explicit confirmation")
 	}
 	if s.Harness != nil {
 		s.Harness.GrantSession(approvalGrantKey(cp.Pending.ToolName, cp.Pending.URI))
@@ -1163,7 +1330,7 @@ func ListSessions(vaultRoot string) ([]SessionSummary, error) {
 				case "user":
 					sum.MessageCount++
 					if firstTitle == "" {
-						t := strings.TrimSpace(e.Content)
+						t := strings.TrimSpace(StripSystemReminderBlocks(e.Content))
 						if t != "" {
 							firstTitle = truncateRunes(strings.ReplaceAll(t, "\n", " "), 48)
 						}
@@ -1236,9 +1403,10 @@ func (s *Session) CompactNow(ctx context.Context) (*compaction.CompactionResult,
 		keep = 0
 	}
 	comp := compaction.NewCompactor(compaction.Config{
-		MaxMessages: 1,
-		KeepRecent:  keep,
-		Summarizer:  compaction.DefaultScientificSummarizer,
+		MaxMessages:  1,
+		KeepRecent:   keep,
+		Summarizer:   compaction.DefaultScientificSummarizer,
+		HandoffModel: s.Config.SummarizerModel,
 	})
 	out, err := comp.Compact(ctx, msgs, pinned)
 	if err != nil {
@@ -1290,6 +1458,9 @@ func (s *Session) CompactNow(ctx context.Context) (*compaction.CompactionResult,
 			return nil, err
 		}
 	}
+	s.toolClearedThrough = -1
+	s.lastReminderHash = ""
+	s.prefixGuard.AdvanceEpoch("manual_compact")
 	s.publish(control.HarnessEvent{
 		Kind:                control.EventContextCompacted,
 		SessionID:           s.Config.SessionID,
@@ -1473,7 +1644,13 @@ func (s *Session) Branch(fromEntryID, label string) (string, error) {
 }
 
 func (s *Session) Rewind(toEntryID string) error {
-	return s.Harness.Tree.Rewind(toEntryID)
+	if err := s.Harness.Tree.Rewind(toEntryID); err != nil {
+		return err
+	}
+	s.lastReminderHash = ""
+	s.toolClearedThrough = -1
+	s.prefixGuard.AdvanceEpoch("rewind")
+	return nil
 }
 
 func (s *Session) History() ([]tx.SessionEntry, error) {
@@ -1530,7 +1707,7 @@ func buildAdvisoryReminder(ctx context.Context, svc *aci.Service, userQuery stri
 	ranked := adv.RankTools(ctx, userQuery, cands, 3)
 	var b strings.Builder
 	b.WriteString("<semantic-assist advisor=\"" + adv.Name() + "\">\n")
-	b.WriteString("ADVISORY ONLY (non-binding): all 5 unified scientific primitives (read, edit, compute, viz, delegate) remain directly callable.\n")
+	b.WriteString("ADVISORY ONLY (non-binding): all 6 unified scientific primitives (read, edit, act, eval, ask_user, delegate) remain directly callable.\n")
 	if sel := svc.ActiveSelection(); sel != "" {
 		b.WriteString("ActiveSelection: " + sel + "\n")
 	}

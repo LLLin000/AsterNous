@@ -8,8 +8,9 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"strconv"
+	"sort"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	einomodel "github.com/cloudwego/eino/components/model"
@@ -35,8 +36,14 @@ type Config struct {
 	HTTPClient  *http.Client
 	Headers     map[string]string
 	// EnablePromptCache turns on provider prompt caching (Anthropic
-	// cache_control blocks; for OpenAI it is a no-op without PromptCacheKey).
+	// cache_control blocks; OpenAI Responses retention when opted in).
 	EnablePromptCache bool
+	// PromptCacheTTL optionally requests extended Anthropic cache TTL (e.g. "1h"),
+	// automatically degrading "1h" -> bare "ephemeral" -> disabled on 4xx/SSE rejection.
+	PromptCacheTTL string
+	// PromptCacheRetention optionally sets OpenAI Responses prompt_cache_retention
+	// (e.g. "24h") when cache retention is enabled.
+	PromptCacheRetention string
 	// PromptCacheKey, when non-empty, is sent as OpenAI prompt_cache_key
 	// for stable cache routing (e.g. per-session).
 	PromptCacheKey string
@@ -70,19 +77,31 @@ func (e *APIError) Retryable() bool {
 }
 
 func apiError(resp *http.Response, body []byte) *APIError {
-	e := &APIError{StatusCode: resp.StatusCode, Body: string(body)}
-	if v := strings.TrimSpace(resp.Header.Get("Retry-After")); v != "" {
-		if secs, err := strconv.Atoi(v); err == nil && secs >= 0 {
-			e.RetryAfter = time.Duration(secs) * time.Second
-		}
+	return &APIError{
+		StatusCode: resp.StatusCode,
+		RetryAfter: ParseRetryAfterHeader(resp.Header, time.Now()),
+		Body:       string(body),
 	}
-	return e
+}
+
+const (
+	cacheStageFull          int32 = 0 // full cache_control (with optional TTL) / retention
+	cacheStageBareEphemeral int32 = 1 // degraded: bare {"type":"ephemeral"} (TTL dropped)
+	cacheStageDisabled      int32 = 2 // degraded: cache_control / retention completely disabled
+
+	maxAnthropicCacheBreakpoints = 4
+	anthropicDecimationInterval  = 15
+)
+
+type cacheDegradeState struct {
+	stage atomic.Int32
 }
 
 type Adapter struct {
-	config               Config
-	tools                []*schema.ToolInfo
-	cacheControlDisabled bool
+	config          Config
+	tools           []*schema.ToolInfo
+	cacheState      *cacheDegradeState
+	openCodeSession string
 }
 
 var _ einomodel.ToolCallingChatModel = (*Adapter)(nil)
@@ -97,7 +116,11 @@ func NewAdapter(config Config) (*Adapter, error) {
 	if config.HTTPClient == nil {
 		config.HTTPClient = http.DefaultClient
 	}
-	return &Adapter{config: config}, nil
+	return &Adapter{
+		config:          config,
+		cacheState:      &cacheDegradeState{},
+		openCodeSession: newOpenCodeSessionID(config.PromptCacheKey),
+	}, nil
 }
 
 func (a *Adapter) WithTools(tools []*schema.ToolInfo) (einomodel.ToolCallingChatModel, error) {
@@ -107,103 +130,146 @@ func (a *Adapter) WithTools(tools []*schema.ToolInfo) (einomodel.ToolCallingChat
 }
 
 // isCacheControlRejection detects strict relay/proxy rejections of Anthropic
-// cache_control blocks (either HTTP 4xx bodies or HTTP 200 SSE error frames).
+// cache_control / TTL blocks or OpenAI prompt_cache_retention (either HTTP 4xx
+// bodies or HTTP 200 SSE error frames).
 func isCacheControlRejection(body string) bool {
 	l := strings.ToLower(body)
 	if strings.Contains(l, "cache_control") || strings.Contains(l, "prompt_cache") || strings.Contains(l, "ephemeral") {
 		return true
 	}
+	if strings.Contains(l, "ttl") && (strings.Contains(l, "cache") || strings.Contains(l, "invalid") || strings.Contains(l, "unsupported") || strings.Contains(l, "unexpected") || strings.Contains(l, "extra")) {
+		return true
+	}
 	return strings.Contains(l, "extra_forbidden") || (strings.Contains(l, "unknown field") && strings.Contains(l, "cache"))
+}
+
+func (a *Adapter) currentCacheStage() int32 {
+	if a.cacheState == nil {
+		return cacheStageFull
+	}
+	return a.cacheState.stage.Load()
+}
+
+func (a *Adapter) hasActiveCacheFeature(cfg Config) bool {
+	switch cfg.Dialect {
+	case DialectAnthropic:
+		return cfg.EnablePromptCache
+	case DialectOpenAIResponses:
+		return effectiveResponsesRetention(cfg) != ""
+	default:
+		return false
+	}
+}
+
+// degradeCacheControl steps down one cache feature level:
+// Anthropic with TTL: stage 0 (ttl) -> stage 1 (bare ephemeral) -> stage 2 (disabled).
+// Anthropic without TTL / OpenAI Responses: stage 0 -> stage 2 (disabled).
+func (a *Adapter) degradeCacheControl() bool {
+	if a.cacheState == nil {
+		a.cacheState = &cacheDegradeState{}
+	}
+	for {
+		cur := a.cacheState.stage.Load()
+		if cur >= cacheStageDisabled {
+			return false
+		}
+		var next int32
+		if a.config.Dialect == DialectAnthropic && cur == cacheStageFull && strings.TrimSpace(a.config.PromptCacheTTL) != "" {
+			next = cacheStageBareEphemeral
+		} else {
+			next = cacheStageDisabled
+		}
+		if a.cacheState.stage.CompareAndSwap(cur, next) {
+			return true
+		}
+	}
 }
 
 func (a *Adapter) effectiveConfig() Config {
 	cfg := a.config
-	if a.cacheControlDisabled {
+	stage := a.currentCacheStage()
+	switch stage {
+	case cacheStageBareEphemeral:
+		cfg.PromptCacheTTL = ""
+	case cacheStageDisabled:
 		cfg.EnablePromptCache = false
+		cfg.PromptCacheTTL = ""
+		cfg.PromptCacheRetention = ""
 	}
 	return cfg
 }
 
 func (a *Adapter) Generate(ctx context.Context, input []*schema.Message, opts ...einomodel.Option) (*schema.Message, error) {
-	body, endpoint, err := a.requestWithConfig(a.effectiveConfig(), input, opts, false)
-	if err != nil {
-		return nil, err
-	}
-	resp, err := a.do(ctx, endpoint, body)
-	if err != nil {
-		return nil, err
-	}
-	data, err := io.ReadAll(resp.Body)
-	resp.Body.Close()
-	if err != nil {
-		return nil, err
-	}
-	if resp.StatusCode >= 400 && resp.StatusCode < 500 && a.config.EnablePromptCache && !a.cacheControlDisabled && isCacheControlRejection(string(data)) {
-		a.cacheControlDisabled = true
-		body2, ep2, err2 := a.requestWithConfig(a.effectiveConfig(), input, opts, false)
-		if err2 != nil {
-			return nil, err2
-		}
-		resp2, err2 := a.do(ctx, ep2, body2)
-		if err2 != nil {
-			return nil, err2
-		}
-		data, err = io.ReadAll(resp2.Body)
-		resp2.Body.Close()
+	for attempt := 0; attempt < 3; attempt++ {
+		cfg := a.effectiveConfig()
+		body, endpoint, err := a.requestWithConfig(cfg, input, opts, false)
 		if err != nil {
 			return nil, err
 		}
-		resp = resp2
+		resp, err := a.do(ctx, endpoint, body)
+		if err != nil {
+			return nil, err
+		}
+		data, err := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if err != nil {
+			return nil, err
+		}
+		if resp.StatusCode >= 400 && resp.StatusCode < 500 && a.hasActiveCacheFeature(cfg) && isCacheControlRejection(string(data)) && a.degradeCacheControl() {
+			continue
+		}
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			return nil, apiError(resp, data)
+		}
+		return a.decode(data)
 	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, apiError(resp, data)
-	}
-	return a.decode(data)
+	return nil, fmt.Errorf("model Generate exceeded cache degradation retries")
 }
 
 func (a *Adapter) Stream(ctx context.Context, input []*schema.Message, opts ...einomodel.Option) (*schema.StreamReader[*schema.Message], error) {
-	cfg := a.effectiveConfig()
-	body, endpoint, err := a.requestWithConfig(cfg, input, opts, true)
-	if err != nil {
-		return nil, err
-	}
-	resp, err := a.do(ctx, endpoint, body)
-	if err != nil {
-		return nil, err
-	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		data, _ := io.ReadAll(resp.Body)
-		resp.Body.Close()
-		if resp.StatusCode >= 400 && resp.StatusCode < 500 && a.config.EnablePromptCache && !a.cacheControlDisabled && isCacheControlRejection(string(data)) {
-			a.cacheControlDisabled = true
-			return a.Stream(ctx, input, opts...)
+	for attempt := 0; attempt < 3; attempt++ {
+		cfg := a.effectiveConfig()
+		body, endpoint, err := a.requestWithConfig(cfg, input, opts, true)
+		if err != nil {
+			return nil, err
 		}
-		return nil, apiError(resp, data)
-	}
+		resp, err := a.do(ctx, endpoint, body)
+		if err != nil {
+			return nil, err
+		}
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			data, _ := io.ReadAll(resp.Body)
+			resp.Body.Close()
+			if resp.StatusCode >= 400 && resp.StatusCode < 500 && a.hasActiveCacheFeature(cfg) && isCacheControlRejection(string(data)) && a.degradeCacheControl() {
+				continue
+			}
+			return nil, apiError(resp, data)
+		}
 
-	// Peek initial SSE frame for strict proxies that return HTTP 200 with a
-	// first-frame JSON/SSE error rejecting cache_control before any real delta.
-	br := bufio.NewReaderSize(resp.Body, 4096)
-	if a.config.EnablePromptCache && !a.cacheControlDisabled {
-		if peek, perr := br.Peek(512); (perr == nil || perr == io.EOF) && len(peek) > 0 {
-			head := string(peek)
-			if strings.Contains(strings.ToLower(head), `"error"`) && isCacheControlRejection(head) {
-				resp.Body.Close()
-				a.cacheControlDisabled = true
-				return a.Stream(ctx, input, opts...)
+		// Peek initial SSE frame for strict proxies that return HTTP 200 with a
+		// first-frame JSON/SSE error rejecting cache_control/ttl before any real delta.
+		br := bufio.NewReaderSize(resp.Body, 4096)
+		if a.hasActiveCacheFeature(cfg) {
+			if peek, perr := br.Peek(512); (perr == nil || perr == io.EOF) && len(peek) > 0 {
+				head := string(peek)
+				if strings.Contains(strings.ToLower(head), `"error"`) && isCacheControlRejection(head) && a.degradeCacheControl() {
+					resp.Body.Close()
+					continue
+				}
 			}
 		}
-	}
 
-	reader, writer := schema.Pipe[*schema.Message](16)
-	go func() {
-		defer writer.Close()
-		defer resp.Body.Close()
-		if err := a.readStream(ctx, br, writer); err != nil {
-			writer.Send(nil, err)
-		}
-	}()
-	return reader, nil
+		reader, writer := schema.Pipe[*schema.Message](16)
+		go func() {
+			defer writer.Close()
+			defer resp.Body.Close()
+			if err := a.readStream(ctx, br, writer); err != nil {
+				writer.Send(nil, err)
+			}
+		}()
+		return reader, nil
+	}
+	return nil, fmt.Errorf("model Stream exceeded cache degradation retries")
 }
 
 func (a *Adapter) do(ctx context.Context, endpoint string, body []byte) (*http.Response, error) {
@@ -242,7 +308,25 @@ func (a *Adapter) do(ctx context.Context, endpoint string, body []byte) (*http.R
 		}
 		req.Header.Set("anthropic-version", "2023-06-01")
 	}
+	if isOpenCodeHost(endpoint) || isOpenCodeHost(a.config.BaseURL) {
+		if strings.TrimSpace(req.Header.Get("User-Agent")) == "" {
+			req.Header.Set("User-Agent", OpenCodeUserAgent)
+		}
+		if strings.TrimSpace(req.Header.Get("x-opencode-session")) == "" {
+			sessID := a.openCodeSession
+			if sessID == "" {
+				sessID = newOpenCodeSessionID(a.config.PromptCacheKey)
+			}
+			req.Header.Set("x-opencode-session", sessID)
+		}
+	}
 	return a.config.HTTPClient.Do(req)
+}
+
+// BuildRequestBody renders the exact deterministic wire JSON request body and
+// endpoint URL for input without issuing an HTTP request.
+func (a *Adapter) BuildRequestBody(input []*schema.Message, stream bool) ([]byte, string, error) {
+	return a.requestWithConfig(a.effectiveConfig(), input, nil, stream)
 }
 
 func (a *Adapter) request(input []*schema.Message, opts []einomodel.Option, stream bool) ([]byte, string, error) {
@@ -286,8 +370,8 @@ func (a *Adapter) requestWithConfig(config Config, input []*schema.Message, opts
 			}
 			p["tools"] = defs
 		}
-		if config.PromptCacheKey != "" {
-			p["prompt_cache_key"] = config.PromptCacheKey
+		if key := strings.TrimSpace(config.PromptCacheKey); key != "" {
+			p["prompt_cache_key"] = key
 		}
 		if stream && config.StreamIncludeUsage {
 			p["stream_options"] = map[string]any{"include_usage": true}
@@ -328,8 +412,11 @@ func (a *Adapter) requestWithConfig(config Config, input []*schema.Message, opts
 			}
 			p["tools"] = defs
 		}
-		if config.PromptCacheKey != "" {
-			p["prompt_cache_key"] = config.PromptCacheKey
+		if key := strings.TrimSpace(config.PromptCacheKey); key != "" {
+			p["prompt_cache_key"] = key
+		}
+		if ret := effectiveResponsesRetention(config); ret != "" {
+			p["prompt_cache_retention"] = ret
 		}
 		if eff := NormalizeReasoningEffort(config.ReasoningEffort); eff != "" && eff != "off" {
 			p["reasoning"] = map[string]any{"effort": eff}
@@ -366,27 +453,21 @@ func (a *Adapter) requestWithConfig(config Config, input []*schema.Message, opts
 				p["thinking"] = map[string]any{"type": "enabled", "budget_tokens": budget}
 			}
 		}
-		if system != "" {
-			if config.EnablePromptCache {
-				p["system"] = []any{map[string]any{"type": "text", "text": system, "cache_control": map[string]any{"type": "ephemeral"}}}
-			} else {
-				p["system"] = system
+		var defs []any
+		if len(tools) > 0 {
+			defs, err = anthropicTools(tools)
+			if err != nil {
+				return nil, "", err
 			}
+			p["tools"] = defs
 		}
 		if config.Temperature != 0 {
 			p["temperature"] = config.Temperature
 		}
-		if len(tools) > 0 {
-			defs, err := anthropicTools(tools)
-			if err != nil {
-				return nil, "", err
-			}
-			if config.EnablePromptCache && len(defs) > 0 {
-				if last, ok := defs[len(defs)-1].(map[string]any); ok {
-					last["cache_control"] = map[string]any{"type": "ephemeral"}
-				}
-			}
-			p["tools"] = defs
+		if config.EnablePromptCache {
+			applyAnthropicCacheBreakpoints(p, system, defs, messages, config.PromptCacheTTL)
+		} else if system != "" {
+			p["system"] = system
 		}
 		value, endpoint = p, strings.TrimRight(config.BaseURL, "/")+"/messages"
 	case DialectGemini:
@@ -443,6 +524,88 @@ func (a *Adapter) requestWithConfig(config Config, input []*schema.Message, opts
 	return data, endpoint, err
 }
 
+func effectiveResponsesRetention(cfg Config) string {
+	if r := strings.TrimSpace(cfg.PromptCacheRetention); r != "" {
+		return r
+	}
+	if cfg.EnablePromptCache && strings.EqualFold(strings.TrimSpace(cfg.PromptCacheTTL), "24h") {
+		return "24h"
+	}
+	return ""
+}
+
+func anthropicCacheControl(ttl string) map[string]any {
+	cc := map[string]any{"type": "ephemeral"}
+	if t := strings.TrimSpace(ttl); t != "" {
+		cc["ttl"] = t
+	}
+	return cc
+}
+
+func attachAnthropicMessageBreakpoint(msg any, ttl string) bool {
+	m, ok := msg.(map[string]any)
+	if !ok {
+		return false
+	}
+	blocks, ok := m["content"].([]any)
+	if !ok || len(blocks) == 0 {
+		return false
+	}
+	lastBlock, ok := blocks[len(blocks)-1].(map[string]any)
+	if !ok {
+		return false
+	}
+	lastBlock["cache_control"] = anthropicCacheControl(ttl)
+	return true
+}
+
+// applyAnthropicCacheBreakpoints allocates up to 4 Anthropic cache_control
+// breakpoints deterministically (OMP pattern):
+//  1. system block (1 slot)
+//  2. last tool definition (1 slot)
+//  3. rolling message slots (remaining slots, up to 2):
+//     - messages[last] (newest turn)
+//     - latest 15-turn decimation anchor (largest i < last with i % 15 == 0)
+func applyAnthropicCacheBreakpoints(p map[string]any, system string, defs []any, messages []any, ttl string) {
+	used := 0
+	if system != "" && used < maxAnthropicCacheBreakpoints {
+		p["system"] = []any{map[string]any{
+			"type":          "text",
+			"text":          system,
+			"cache_control": anthropicCacheControl(ttl),
+		}}
+		used++
+	}
+	if len(defs) > 0 && used < maxAnthropicCacheBreakpoints {
+		if last, ok := defs[len(defs)-1].(map[string]any); ok {
+			last["cache_control"] = anthropicCacheControl(ttl)
+			used++
+		}
+	}
+	rem := maxAnthropicCacheBreakpoints - used
+	if rem <= 0 || len(messages) == 0 {
+		return
+	}
+	lastIdx := len(messages) - 1
+	targets := make([]int, 0, 2)
+	// Latest 15-turn decimation anchor strictly before lastIdx (i % 15 == 0).
+	if rem >= 2 && lastIdx > 0 {
+		anchor := ((lastIdx - 1) / anthropicDecimationInterval) * anthropicDecimationInterval
+		if anchor >= 0 && anchor < lastIdx {
+			targets = append(targets, anchor)
+		}
+	}
+	targets = append(targets, lastIdx)
+	for _, idx := range targets {
+		if used >= maxAnthropicCacheBreakpoints {
+			break
+		}
+		if attachAnthropicMessageBreakpoint(messages[idx], ttl) {
+			used++
+		}
+	}
+}
+
 func openAIMessages(input []*schema.Message) ([]any, error) {
 	out := make([]any, 0, len(input))
 	for _, m := range input {
@@ -488,12 +651,23 @@ func openAIMessages(input []*schema.Message) ([]any, error) {
 	return out, nil
 }
 
-func openAITools(tools []*schema.ToolInfo) ([]any, error) {
-	out := make([]any, 0, len(tools))
+func sortedToolInfos(tools []*schema.ToolInfo) []*schema.ToolInfo {
+	out := make([]*schema.ToolInfo, 0, len(tools))
 	for _, t := range tools {
-		if t == nil {
-			continue
+		if t != nil {
+			out = append(out, t)
 		}
+	}
+	sort.SliceStable(out, func(i, j int) bool {
+		return out[i].Name < out[j].Name
+	})
+	return out
+}
+
+func openAITools(tools []*schema.ToolInfo) ([]any, error) {
+	ordered := sortedToolInfos(tools)
+	out := make([]any, 0, len(ordered))
+	for _, t := range ordered {
 		params, err := toolSchema(t)
 		if err != nil {
 			return nil, err
@@ -569,11 +743,9 @@ func openAIResponsesInput(input []*schema.Message) ([]any, string, error) {
 	return items, strings.Join(instructions, "\n"), nil
 }
 func openAIResponsesTools(tools []*schema.ToolInfo) ([]any, error) {
-	out := make([]any, 0, len(tools))
-	for _, t := range tools {
-		if t == nil {
-			continue
-		}
+	ordered := sortedToolInfos(tools)
+	out := make([]any, 0, len(ordered))
+	for _, t := range ordered {
 		params, err := toolSchema(t)
 		if err != nil {
 			return nil, err
@@ -588,11 +760,9 @@ func openAIResponsesTools(tools []*schema.ToolInfo) ([]any, error) {
 	return out, nil
 }
 func anthropicTools(tools []*schema.ToolInfo) ([]any, error) {
-	out := make([]any, 0, len(tools))
-	for _, t := range tools {
-		if t == nil {
-			continue
-		}
+	ordered := sortedToolInfos(tools)
+	out := make([]any, 0, len(ordered))
+	for _, t := range ordered {
 		p, e := toolSchema(t)
 		if e != nil {
 			return nil, e
@@ -602,11 +772,9 @@ func anthropicTools(tools []*schema.ToolInfo) ([]any, error) {
 	return out, nil
 }
 func geminiTools(tools []*schema.ToolInfo) ([]any, error) {
-	defs := make([]any, 0, len(tools))
-	for _, t := range tools {
-		if t == nil {
-			continue
-		}
+	ordered := sortedToolInfos(tools)
+	defs := make([]any, 0, len(ordered))
+	for _, t := range ordered {
 		p, e := toolSchema(t)
 		if e != nil {
 			return nil, e
@@ -629,10 +797,55 @@ func toolSchema(t *schema.ToolInfo) (any, error) {
 			return nil, e
 		}
 		var v any
-		e = json.Unmarshal(b, &v)
-		return v, e
+		if e = json.Unmarshal(b, &v); e != nil {
+			return nil, e
+		}
+		return canonicalizeSchemaValue(v), nil
 	}
 	return map[string]any{"type": "object", "properties": map[string]any{}}, nil
+}
+
+// canonicalizeSchemaValue normalizes unordered slices inside JSON Schema objects
+// (notably `required`, which eino's ToJSONSchema populates by iterating a Go map)
+// so wire JSON serialization is 100% byte-deterministic for KV-cache prefix hits.
+func canonicalizeSchemaValue(v any) any {
+	switch tv := v.(type) {
+	case map[string]any:
+		for k, child := range tv {
+			if k == "required" {
+				if arr, ok := child.([]any); ok {
+					strs := make([]string, 0, len(arr))
+					allStr := true
+					for _, elem := range arr {
+						if s, ok := elem.(string); ok {
+							strs = append(strs, s)
+						} else {
+							allStr = false
+							break
+						}
+					}
+					if allStr {
+						sort.Strings(strs)
+						sorted := make([]any, len(strs))
+						for i, s := range strs {
+							sorted[i] = s
+						}
+						tv[k] = sorted
+						continue
+					}
+				}
+			}
+			tv[k] = canonicalizeSchemaValue(child)
+		}
+		return tv
+	case []any:
+		for i, elem := range tv {
+			tv[i] = canonicalizeSchemaValue(elem)
+		}
+		return tv
+	default:
+		return v
+	}
 }
 
 func anthropicMessages(input []*schema.Message) ([]any, string, error) {
@@ -929,7 +1142,8 @@ func (a *Adapter) decode(data []byte) (*schema.Message, error) {
 				m.ToolCalls = append(m.ToolCalls, schema.ToolCall{ID: b.ID, Type: "function", Function: schema.FunctionCall{Name: b.Name, Arguments: string(b.Input)}})
 			}
 		}
-		m.ResponseMeta = &schema.ResponseMeta{FinishReason: r.Stop, Usage: &schema.TokenUsage{PromptTokens: r.Usage.Input, CompletionTokens: r.Usage.Output, TotalTokens: r.Usage.Input + r.Usage.Output, PromptTokenDetails: schema.PromptTokenDetails{CachedTokens: r.Usage.CacheRead, CacheWriteTokens: r.Usage.CacheCreation}}}
+		totalPrompt := r.Usage.Input + r.Usage.CacheRead + r.Usage.CacheCreation
+		m.ResponseMeta = &schema.ResponseMeta{FinishReason: r.Stop, Usage: &schema.TokenUsage{PromptTokens: totalPrompt, CompletionTokens: r.Usage.Output, TotalTokens: totalPrompt + r.Usage.Output, PromptTokenDetails: schema.PromptTokenDetails{CachedTokens: r.Usage.CacheRead, CacheWriteTokens: r.Usage.CacheCreation}}}
 	case DialectGemini:
 		var r struct {
 			Candidates []struct {
@@ -1303,9 +1517,12 @@ func (a *Adapter) streamEventWithState(raw []byte, eventName string, respState *
 			}
 		case "message_start":
 			u := e.Message.Usage
-			m.ResponseMeta = &schema.ResponseMeta{Usage: &schema.TokenUsage{PromptTokens: u.Input, CompletionTokens: u.Output, TotalTokens: u.Input + u.Output, PromptTokenDetails: schema.PromptTokenDetails{CachedTokens: u.CacheRead, CacheWriteTokens: u.CacheCreation}}}
+			totalPrompt := u.Input + u.CacheRead + u.CacheCreation
+			m.ResponseMeta = &schema.ResponseMeta{Usage: &schema.TokenUsage{PromptTokens: totalPrompt, CompletionTokens: u.Output, TotalTokens: totalPrompt + u.Output, PromptTokenDetails: schema.PromptTokenDetails{CachedTokens: u.CacheRead, CacheWriteTokens: u.CacheCreation}}}
 		case "message_delta":
-			m.ResponseMeta = &schema.ResponseMeta{FinishReason: e.Delta.Stop, Usage: &schema.TokenUsage{PromptTokens: e.Usage.Input, CompletionTokens: e.Usage.Output, TotalTokens: e.Usage.Input + e.Usage.Output, PromptTokenDetails: schema.PromptTokenDetails{CachedTokens: e.Usage.CacheRead, CacheWriteTokens: e.Usage.CacheCreation}}}
+			u := e.Usage
+			totalPrompt := u.Input + u.CacheRead + u.CacheCreation
+			m.ResponseMeta = &schema.ResponseMeta{FinishReason: e.Delta.Stop, Usage: &schema.TokenUsage{PromptTokens: totalPrompt, CompletionTokens: u.Output, TotalTokens: totalPrompt + u.Output, PromptTokenDetails: schema.PromptTokenDetails{CachedTokens: u.CacheRead, CacheWriteTokens: u.CacheCreation}}}
 		}
 	case DialectGemini:
 		var r struct {

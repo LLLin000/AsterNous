@@ -440,11 +440,15 @@ func TestChatSurfaceDisclosureApprovalAndMobile402(t *testing.T) {
 		URI:         "ask_user://prompt",
 		DiffPreview: `{"question":"本次免疫荧光封闭液倾向使用哪种体系？","options":["5% BSA/PBS","5% 正常山羊血清","1% BSA + 0.1% Triton"],"default_value":"5% BSA/PBS"}`,
 	})
-	var steeredID, steeredAnswer string
-	askStore.Hooks.OnDenyAndSteer = func(id, feedback string) {
-		steeredID = id
-		steeredAnswer = feedback
+	var answeredID, answeredVal string
+	var deniedCalled bool
+	askStore.Hooks.OnAnswerAskUser = func(id, answer string) {
+		answeredID = id
+		answeredVal = answer
 		askStore.ClearApproval(id)
+	}
+	askStore.Hooks.OnDenyAndSteer = func(id, feedback string) {
+		deniedCalled = true
 	}
 	ttAsk := ui.NewTesterWith(func() {
 		RenderChat(askStore, ChatCallbacks{StaticOrb: true})
@@ -462,8 +466,11 @@ func TestChatSurfaceDisclosureApprovalAndMobile402(t *testing.T) {
 		t.Fatalf("click ask_user option failed: %v", err)
 	}
 	ttAsk.Frame()
-	if steeredID != "ask-int-1" || steeredAnswer != "5% 正常山羊血清" {
-		t.Fatalf("expected ask_user option routed to OnDenyAndSteer(ask-int-1, 5%% 正常山羊血清), got (%q, %q)", steeredID, steeredAnswer)
+	if deniedCalled {
+		t.Fatal("ask_user option click must NOT invoke OnDenyAndSteer")
+	}
+	if answeredID != "ask-int-1" || answeredVal != "5% 正常山羊血清" {
+		t.Fatalf("expected ask_user option routed to OnAnswerAskUser(ask-int-1, 5%% 正常山羊血清), got (%q, %q)", answeredID, answeredVal)
 	}
 	if ttAsk.HasText("跳过") {
 		t.Fatalf("expected ask_user Composer Dock cleared after choosing option, texts=%v", ttAsk.Texts())

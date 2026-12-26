@@ -50,7 +50,13 @@ type ControllerConfig struct {
 	// ReagentLookup optionally supplies a shared ReagentLookupService so the
 	// Harness reuses the host app's Vault cache, per-host rate limiter, and offline mode.
 	ReagentLookup *source.ReagentLookupService
+	// EvalMobileMode forces the eval primitive into pure-Go embedded JS (goja)
+	// mode for mobile builds where native Python/R/Shell subprocesses are unavailable.
+	EvalMobileMode bool
 }
+
+// LiveControllerOptions is an alias for ControllerConfig for embedding hosts.
+type LiveControllerOptions = ControllerConfig
 
 var errNoAPIKey = errors.New("未登录或未配置 API 密钥：请输入 /login 登录或配置服务商；本地 Ollama / LM Studio 可直接探测使用")
 
@@ -93,8 +99,9 @@ type LiveController struct {
 	cfg       ControllerConfig
 	authStore *asternous.AuthStore
 
-	mu     sync.Mutex
-	sess   *asternous.Session
+	mu             sync.Mutex
+	headlessPostMu sync.Mutex
+	sess           *asternous.Session
 	unsub  func()
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -185,6 +192,9 @@ func NewLiveController(store *ChatStore, cfg ControllerConfig) *LiveController {
 		OnApproveSession: func(interruptID string) {
 			ctrl.ApproveForSession(interruptID)
 		},
+		OnAnswerAskUser: func(interruptID, answer string) {
+			ctrl.RespondApprovalWithAnswer(interruptID, true, answer)
+		},
 		OnDenyAndSteer: func(interruptID, feedback string) {
 			ctrl.DenyAndSteer(interruptID, feedback)
 		},
@@ -209,7 +219,11 @@ func (c *LiveController) postFn() func(func()) {
 	if c.cfg.PostFn != nil {
 		return c.cfg.PostFn
 	}
-	return func(f func()) { f() }
+	return func(f func()) {
+		c.headlessPostMu.Lock()
+		defer c.headlessPostMu.Unlock()
+		f()
+	}
 }
 
 func (c *LiveController) session() *asternous.Session {
@@ -535,6 +549,7 @@ func (c *LiveController) ApplySettings(ctx context.Context, st SettingsState) er
 		AlwaysAskEdit:            st.AlwaysAskEdit,
 		AutoApproveEdit:          st.ApprovalMode == asternous.ApprovalAutoEdit && !st.AlwaysAskEdit,
 		ModelProfile:             &prof,
+		EvalPolicy:               asternous.EvalPolicy{MobileMode: cfg.EvalMobileMode},
 	})
 	if err != nil {
 		return fmt.Errorf("open session: %w", err)
@@ -901,7 +916,7 @@ func (c *LiveController) finishTurn(asst *agent.TurnModel, sess *asternous.Sessi
 	}
 	switch {
 	case res != nil && res.PendingApproval != nil:
-		c.store.HydratePending(res.PendingApproval)
+		c.store.HydratePendingForTurn(res.TurnID, res.PendingApproval)
 	case err != nil:
 		if asst != nil {
 			asst.Error.Set(err.Error())
@@ -965,6 +980,12 @@ func (c *LiveController) Cancel() {
 
 // RespondApproval clears the card immediately, then resumes the session.
 func (c *LiveController) RespondApproval(interruptID string, approved bool) {
+	c.RespondApprovalWithAnswer(interruptID, approved, "")
+}
+
+// RespondApprovalWithAnswer clears the card immediately and resumes the session
+// with an explicit answer payload (used by ask_user option clicks and freeform replies).
+func (c *LiveController) RespondApprovalWithAnswer(interruptID string, approved bool, answer string) {
 	c.postFn()(func() { c.store.ClearApproval(interruptID) })
 	sess := c.session()
 	if sess == nil {
@@ -973,13 +994,16 @@ func (c *LiveController) RespondApproval(interruptID string, approved bool) {
 	c.wg.Add(1)
 	go func() {
 		defer c.wg.Done()
-		res, err := sess.RespondApproval(c.ctx, interruptID, approved)
+		res, err := sess.RespondApprovalWithAnswer(c.ctx, interruptID, approved, answer)
 		c.postFn()(func() { c.finishTurn(nil, sess, res, err) })
 	}()
 }
 
 // ApproveForSession grants the current tool/URI category for this session and approves.
 func (c *LiveController) ApproveForSession(interruptID string) {
+	if c.store.IsApprovalForced(interruptID) {
+		return
+	}
 	c.postFn()(func() { c.store.ClearApproval(interruptID) })
 	sess := c.session()
 	if sess == nil {
@@ -993,13 +1017,12 @@ func (c *LiveController) ApproveForSession(interruptID string) {
 	}()
 }
 
-// DenyAndSteer rejects the pending interrupt and immediately sends feedback as steering.
+// DenyAndSteer queues corrective steering feedback first and then rejects the pending interrupt.
 func (c *LiveController) DenyAndSteer(interruptID, feedback string) {
-	c.RespondApproval(interruptID, false)
 	if trimmed := strings.TrimSpace(feedback); trimmed != "" {
-		c.store.SetComposerDraft(trimmed)
 		c.Steer(trimmed)
 	}
+	c.RespondApproval(interruptID, false)
 }
 
 // Close cancels in-flight work, unsubscribes the bus, and closes the session.

@@ -160,9 +160,21 @@ func (g *CompactionGate) EffectiveTokens(estimatedTokens int) int {
 	return estimatedTokens
 }
 
+// DefaultCompactionTokenCeiling caps default compaction thresholds for 1M-class
+// context windows so sessions do not drift to 800K+.
+const DefaultCompactionTokenCeiling = 690_000
+
 // ShouldCompact evaluates whether compaction should trigger given estimatedTokens,
-// contextWindow, and thresholdRatio (e.g. 0.75). Returns (shouldRun, reason).
+// contextWindow, and thresholdRatio (e.g. 0.75). For 1M-class windows, the
+// threshold is capped at DefaultCompactionTokenCeiling (690,000 tokens).
 func (g *CompactionGate) ShouldCompact(estimatedTokens, contextWindow int, thresholdRatio float64) (bool, string) {
+	return g.ShouldCompactWithCeiling(estimatedTokens, contextWindow, thresholdRatio, 0)
+}
+
+// ShouldCompactWithCeiling evaluates compaction with an optional explicit token
+// ceiling (maxThresholdTokens > 0) in addition to thresholdRatio and the 690K
+// cap for 1M-class windows.
+func (g *CompactionGate) ShouldCompactWithCeiling(estimatedTokens, contextWindow int, thresholdRatio float64, maxThresholdTokens int) (bool, string) {
 	if contextWindow <= 0 || thresholdRatio <= 0 {
 		return false, "disabled"
 	}
@@ -174,6 +186,12 @@ func (g *CompactionGate) ShouldCompact(estimatedTokens, contextWindow int, thres
 		effective = g.lastPromptTokens
 	}
 	limit := int(float64(contextWindow) * thresholdRatio)
+	if maxThresholdTokens > 0 && (limit <= 0 || maxThresholdTokens < limit) {
+		limit = maxThresholdTokens
+	}
+	if contextWindow >= 1_000_000 && limit > DefaultCompactionTokenCeiling {
+		limit = DefaultCompactionTokenCeiling
+	}
 	if effective < limit {
 		return false, "below_threshold"
 	}

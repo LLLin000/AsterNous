@@ -36,18 +36,24 @@ func TestV2_EffortSignalWiredToProviderPayload(t *testing.T) {
 	st.ModelID = "o3-mini"
 	store.Settings.Set(st)
 
+	var uiMu sync.Mutex
 	ctrl := NewLiveController(store, ControllerConfig{
 		VaultRoot: t.TempDir(), SessionID: "s-effort-wire",
+		PostFn: makeTestPostFn(&uiMu),
 	})
 	defer func() { _ = ctrl.Close() }()
 
 	// First turn: default medium effort.
+	uiMu.Lock()
 	store.Effort.Set(agent.EffortMedium)
+	uiMu.Unlock()
 	ctrl.Send("normal turn", nil)
 	ctrl.Wait()
 
 	// Second turn: switch composer pill to 深度思考 (high) -> must update live payload!
+	uiMu.Lock()
 	store.Effort.Set(agent.EffortHigh)
+	uiMu.Unlock()
 	ctrl.Send("deep turn", nil)
 	ctrl.Wait()
 

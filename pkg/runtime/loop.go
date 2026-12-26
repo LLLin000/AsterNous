@@ -58,6 +58,7 @@ type PendingWrite struct {
 	OpsJSON        json.RawMessage             `json:"ops_json,omitempty"`
 	PreparedAction *host.WorkspaceEditPrepared `json:"prepared_action,omitempty"`
 	ForceApproval  bool                        `json:"force_approval,omitempty"`
+	UserAnswer     string                      `json:"user_answer,omitempty"`
 	IsComputeDraft bool                        `json:"is_compute_draft,omitempty"`
 	IsACI          bool                        `json:"is_aci,omitempty"`
 	SkipApproval   bool                        `json:"-"`
@@ -127,6 +128,15 @@ type LoopConfig struct {
 	// loop records it on LoopOutcome.MidTurnCompactions so the caller persists it
 	// across ALL exit paths (normal, cancel, watchdog, error, approval pause).
 	MidTurnCompact func(ctx context.Context, msgs []*schema.Message, lastPromptTokens int) ([]*schema.Message, *compaction.CompactionResult, error)
+	// ForceCompact strips/compacts history once on HTTP 400/413 context-overflow
+	// or above-threshold FinishReason=="length" truncation before retrying cleanly.
+	ForceCompact func(ctx context.Context, msgs []*schema.Message, reason string) ([]*schema.Message, *compaction.CompactionResult, error)
+	// AboveCompactThreshold reports whether current msgs/usage are at or above
+	// the compaction threshold (used to route FinishReason=="length").
+	AboveCompactThreshold func(msgs []*schema.Message, lastPromptTokens int) bool
+	// PrefixGuard monitors append-only prefix immutability and warm->cold cache
+	// invalidation across LLM steps, emitting EventCacheInvalidated on anomalies.
+	PrefixGuard *PrefixEpochGuard
 }
 
 // LoopOutcome describes the final or suspended state of a runLoop invocation.
@@ -135,7 +145,9 @@ type LoopOutcome struct {
 	Reasoning          string
 	InputTokens        int
 	CachedTokens       int
+	CacheWriteTokens   int
 	OutputTokens       int
+	FinishReason       string
 	CostUSD            float64
 	Provider           string
 	ResolvedModel      string
@@ -185,7 +197,7 @@ func runLoop(ctx context.Context, cfg LoopConfig, initialMsgs []*schema.Message,
 	}
 
 	msgs := cloneMessages(initialMsgs)
-	if cfg.Instruction != "" && (len(msgs) == 0 || msgs[0] == nil || msgs[0].Role != schema.System) {
+	if cfg.Instruction != "" && (len(msgs) == 0 || msgs[0] == nil || msgs[0].Role != schema.System || msgs[0].Content != cfg.Instruction) {
 		msgs = append([]*schema.Message{schema.SystemMessage(cfg.Instruction)}, msgs...)
 	}
 
@@ -195,13 +207,16 @@ func runLoop(ctx context.Context, cfg LoopConfig, initialMsgs []*schema.Message,
 	}
 	emptyRetried := false
 	streamGuardRetried := false
+	overflowCompacted := false
+	lengthCompacted := false
 	lastStepHadToolError := false
+	lastStepPromptTokens := 0
 
 	// If resuming from a suspended approval checkpoint, finish the pending write
 	// and any remaining tool calls from that batch before the next LLM call.
 	if resume != nil {
 		msgs = restoreMessages(resume.Messages)
-		if cfg.Instruction != "" && (len(msgs) == 0 || msgs[0] == nil || msgs[0].Role != schema.System) {
+		if cfg.Instruction != "" && (len(msgs) == 0 || msgs[0] == nil || msgs[0].Role != schema.System || msgs[0].Content != cfg.Instruction) {
 			msgs = append([]*schema.Message{schema.SystemMessage(cfg.Instruction)}, msgs...)
 		}
 		tl, ok := toolByName[resume.Pending.ToolName]
@@ -253,19 +268,52 @@ func runLoop(ctx context.Context, cfg LoopConfig, initialMsgs []*schema.Message,
 		drainSteeringIntoTurn(cfg, &msgs)
 	}
 
+	applyForcedCompaction := func(reason string) bool {
+		if cfg.ForceCompact == nil {
+			return false
+		}
+		nextMsgs, cres, cerr := cfg.ForceCompact(ctx, msgs, reason)
+		if cerr != nil || len(nextMsgs) == 0 {
+			return false
+		}
+		msgs = nextMsgs
+		if cfg.Instruction != "" && (len(msgs) == 0 || msgs[0] == nil || msgs[0].Role != schema.System || msgs[0].Content != cfg.Instruction) {
+			msgs = append([]*schema.Message{schema.SystemMessage(cfg.Instruction)}, msgs...)
+		}
+		if cfg.PrefixGuard != nil {
+			cfg.PrefixGuard.AdvanceEpoch(reason)
+		}
+		if cres != nil && cres.SummarizedCount > 0 {
+			out.MidTurnCompactions = append(out.MidTurnCompactions, cres)
+			if rem := compaction.PostCompactionReminder(cres); rem != "" {
+				msgs = PruneStaleSystemReminders(msgs, false)
+				msgs = append(msgs, schema.UserMessage(rem))
+			}
+		}
+		return true
+	}
+
 	for iter := 0; iter < maxIter; iter++ {
 		if err := ctx.Err(); err != nil {
 			return out, err
 		}
 		if iter > 0 && cfg.MidTurnCompact != nil {
-			if nextMsgs, cres, cerr := cfg.MidTurnCompact(ctx, msgs, out.InputTokens); cerr == nil && len(nextMsgs) > 0 {
+			promptForCheck := lastStepPromptTokens
+			if promptForCheck <= 0 {
+				promptForCheck = out.InputTokens
+			}
+			if nextMsgs, cres, cerr := cfg.MidTurnCompact(ctx, msgs, promptForCheck); cerr == nil && len(nextMsgs) > 0 {
 				msgs = nextMsgs
-				if cfg.Instruction != "" && (len(msgs) == 0 || msgs[0] == nil || msgs[0].Role != schema.System) {
+				if cfg.Instruction != "" && (len(msgs) == 0 || msgs[0] == nil || msgs[0].Role != schema.System || msgs[0].Content != cfg.Instruction) {
 					msgs = append([]*schema.Message{schema.SystemMessage(cfg.Instruction)}, msgs...)
 				}
 				if cres != nil && cres.SummarizedCount > 0 {
+					if cfg.PrefixGuard != nil {
+						cfg.PrefixGuard.AdvanceEpoch("mid_turn_compaction")
+					}
 					out.MidTurnCompactions = append(out.MidTurnCompactions, cres)
 					if rem := compaction.PostCompactionReminder(cres); rem != "" {
+						msgs = PruneStaleSystemReminders(msgs, false)
 						msgs = append(msgs, schema.UserMessage(rem))
 					}
 				}
@@ -276,9 +324,29 @@ func runLoop(ctx context.Context, cfg LoopConfig, initialMsgs []*schema.Message,
 		}
 		lastStepHadToolError = false
 
+		if cfg.PrefixGuard != nil {
+			if rep, drift := cfg.PrefixGuard.CheckPrefix(cfg.Instruction, msgs); drift {
+				publishLoopEvent(cfg, control.HarnessEvent{
+					Kind:  EventCacheInvalidated,
+					Text:  rep.FormatSummary(),
+					Error: rep.Reason,
+				})
+			}
+		}
+
+		prevOutText := out.Text
+		prevOutReasoning := out.Reasoning
 		wd.ResetForNextStream()
-		assistantMsg, err := invokeModel(ctx, boundModel, msgs, cfg, out, turnStart, wd)
+		assistantMsg, stepSample, err := invokeModel(ctx, boundModel, msgs, cfg, out, turnStart, wd)
 		if err != nil {
+			if !overflowCompacted && modelpkg.IsContextOverflowError(err) && cfg.ForceCompact != nil {
+				overflowCompacted = true
+				out.Text = prevOutText
+				out.Reasoning = prevOutReasoning
+				if applyForcedCompaction("context_overflow") {
+					continue
+				}
+			}
 			if !streamGuardRetried && (err == control.ErrRunawayToolArgs || err == control.ErrReasoningLoop) {
 				streamGuardRetried = true
 				publishLoopEvent(cfg, control.HarnessEvent{
@@ -295,8 +363,57 @@ func runLoop(ctx context.Context, cfg LoopConfig, initialMsgs []*schema.Message,
 			}
 			return out, err
 		}
+		if stepSample.PromptTokens > 0 {
+			lastStepPromptTokens = stepSample.PromptTokens
+		}
+		if cfg.PrefixGuard != nil {
+			if rep, busted := cfg.PrefixGuard.ObserveUsage(stepSample); busted {
+				publishLoopEvent(cfg, control.HarnessEvent{
+					Kind:  EventCacheInvalidated,
+					Text:  rep.FormatSummary(),
+					Error: rep.Reason,
+				})
+			}
+		}
 		if assistantMsg == nil {
 			assistantMsg = schema.AssistantMessage("", nil)
+		}
+
+		finishReason := ""
+		if assistantMsg.ResponseMeta != nil {
+			finishReason = assistantMsg.ResponseMeta.FinishReason
+		}
+		out.FinishReason = finishReason
+
+		// Inspect FinishReason ("length" / "max_tokens" / "incomplete"):
+		// - Above compaction threshold: strip the truncated turn, run forced
+		//   compaction once, and retry cleanly.
+		// - Below threshold: keep partial output/valid tool calls and surface a
+		//   clear output-limit note.
+		if isLengthFinishReason(finishReason) {
+			aboveThreshold := isAboveCompactThreshold(cfg, msgs, lastStepPromptTokens)
+			if aboveThreshold && !lengthCompacted && cfg.ForceCompact != nil {
+				lengthCompacted = true
+				out.Text = prevOutText
+				out.Reasoning = prevOutReasoning
+				if applyForcedCompaction("length_above_threshold") {
+					continue
+				}
+			}
+			validCalls := filterValidToolCalls(assistantMsg.ToolCalls)
+			assistantMsg.ToolCalls = validCalls
+			if len(validCalls) == 0 {
+				note := fmt.Sprintf("[Output truncated: reached model output token limit (finish_reason=%s). Send \"continue\" to resume.]", finishReason)
+				needSep := strings.TrimSpace(out.Text) != ""
+				appendSubTurnText(out, cfg, note, &needSep)
+				if strings.TrimSpace(assistantMsg.Content) != "" {
+					assistantMsg.Content += "\n\n" + note
+				} else {
+					assistantMsg.Content = note
+				}
+				persistAssistantEntry(cfg, assistantMsg)
+				return out, nil
+			}
 		}
 
 		// Empty-reply retry guard: reasoning-only output with empty visible content
@@ -340,6 +457,54 @@ func runLoop(ctx context.Context, cfg LoopConfig, initialMsgs []*schema.Message,
 	}
 
 	return out, nil
+}
+
+func isLengthFinishReason(reason string) bool {
+	switch strings.ToLower(strings.TrimSpace(reason)) {
+	case "length", "max_tokens", "max_output_tokens", "incomplete":
+		return true
+	default:
+		return false
+	}
+}
+
+func isAboveCompactThreshold(cfg LoopConfig, msgs []*schema.Message, lastPromptTokens int) bool {
+	if cfg.AboveCompactThreshold != nil {
+		return cfg.AboveCompactThreshold(msgs, lastPromptTokens)
+	}
+	if cfg.ModelProfile != nil {
+		limit := cfg.ModelProfile.EffectiveCompactionThreshold()
+		if limit > 0 {
+			cur := compaction.EstimateRawTokens(msgs, cfg.Instruction)
+			if lastPromptTokens > cur {
+				cur = lastPromptTokens
+			}
+			return cur >= limit
+		}
+	}
+	return false
+}
+
+func filterValidToolCalls(calls []schema.ToolCall) []schema.ToolCall {
+	if len(calls) == 0 {
+		return nil
+	}
+	var valid []schema.ToolCall
+	for _, tc := range calls {
+		if strings.TrimSpace(tc.Function.Name) == "" {
+			continue
+		}
+		args := strings.TrimSpace(tc.Function.Arguments)
+		if args == "" || json.Valid([]byte(args)) {
+			valid = append(valid, tc)
+			continue
+		}
+		if repaired, ok := modelpkg.RepairToolArgsJSON(args); ok && json.Valid([]byte(repaired)) {
+			tc.Function.Arguments = repaired
+			valid = append(valid, tc)
+		}
+	}
+	return valid
 }
 
 type batchToolResult struct {
@@ -510,11 +675,16 @@ func executeSingleTool(
 		}
 	}
 
+	startTrimArgs := argsJSON
+	if len(startTrimArgs) > 4096 {
+		startTrimArgs = startTrimArgs[:4096] + "..."
+	}
 	publishLoopEvent(cfg, control.HarnessEvent{
-		Kind:       control.EventToolStarted,
-		ToolName:   toolName,
-		CallID:     callID,
-		ToolCallID: callID,
+		Kind:         control.EventToolStarted,
+		ToolName:     toolName,
+		CallID:       callID,
+		ToolCallID:   callID,
+		ToolArgsJSON: startTrimArgs,
 	})
 
 	start := time.Now()
@@ -544,7 +714,7 @@ func executeSingleTool(
 			case ApprovalAskEveryTime:
 				skipApproval = false
 			}
-			if pw.ForceApproval {
+			if pw.ForceApproval || pw.ToolName == "ask_user" || pw.URI == "ask_user://prompt" {
 				skipApproval = false
 			}
 			if !skipApproval {
@@ -569,15 +739,55 @@ func executeSingleTool(
 	return batchToolResult{callID: callID, toolName: toolName, content: txt}, nil, mErr != nil
 }
 
+func extractEvalToolArtifacts(toolName, rawOut string) []control.ToolArtifact {
+	if !strings.EqualFold(strings.TrimSpace(toolName), "eval") || strings.TrimSpace(rawOut) == "" {
+		return nil
+	}
+	var res EvalResult
+	if err := json.Unmarshal([]byte(rawOut), &res); err != nil || len(res.Artifacts) == 0 {
+		return nil
+	}
+	out := make([]control.ToolArtifact, 0, len(res.Artifacts))
+	for _, a := range res.Artifacts {
+		if strings.TrimSpace(a.Path) == "" && strings.TrimSpace(a.RelPath) == "" {
+			continue
+		}
+		out = append(out, control.ToolArtifact{
+			Path:     a.Path,
+			RelPath:  a.RelPath,
+			Kind:     a.Kind,
+			SizeByte: a.SizeByte,
+		})
+	}
+	return out
+}
+
 func recordToolOutcome(cfg LoopConfig, toolName, callID, argsJSON string, start time.Time, outStr string, txCommitted bool, err error) (string, error) {
 	durMs := time.Since(start).Milliseconds()
 	errCode := ""
 	if err != nil {
 		errCode = err.Error()
 	}
+	var artifacts []control.ToolArtifact
+	if err == nil {
+		artifacts = extractEvalToolArtifacts(toolName, outStr)
+	}
+	spilled := false
+	if err == nil && len(outStr) > compaction.DefaultToolInlineBytes && !isHelpArgsOrOutput(argsJSON, outStr) {
+		switch strings.ToLower(strings.TrimSpace(toolName)) {
+		case "read", "act", "eval":
+			archiver := compaction.FileToolArchiver(cfg.VaultRoot, cfg.SessionID)
+			if reduced, didSpill, rerr := compaction.ReduceToolResult(toolName, outStr, compaction.DefaultToolInlineBytes, func(body string) (string, error) {
+				return archiver(callID, toolName, body)
+			}); rerr == nil && didSpill {
+				outStr = reduced
+				spilled = true
+			}
+		}
+	}
 	trimOut := outStr
-	if len(trimOut) > 8192 {
-		trimOut = trimOut[:8192] + "..."
+	if len(trimOut) > compaction.DefaultToolInlineBytes {
+		trimOut = trimOut[:compaction.DefaultToolInlineBytes] + "..."
 	}
 	trimArgs := argsJSON
 	if len(trimArgs) > 4096 {
@@ -592,6 +802,8 @@ func recordToolOutcome(cfg LoopConfig, toolName, callID, argsJSON string, start 
 		DurationMs:   durMs,
 		TxCommitted:  txCommitted,
 		ToolOutput:   trimOut,
+		Artifacts:    artifacts,
+		Spilled:      spilled,
 		IsError:      err != nil,
 		Error:        errCode,
 	})
@@ -642,6 +854,26 @@ func recordToolOutcome(cfg LoopConfig, toolName, callID, argsJSON string, start 
 	return outStr, nil
 }
 
+func isHelpArgsOrOutput(argsJSON, outStr string) bool {
+	if strings.Contains(strings.ToLower(argsJSON), "help://") {
+		return true
+	}
+	trimmed := strings.TrimSpace(outStr)
+	if strings.HasPrefix(trimmed, "[help://") {
+		return true
+	}
+	if strings.HasPrefix(trimmed, "{") && strings.Contains(trimmed, "help://") {
+		var probe struct {
+			URI string `json:"uri"`
+		}
+		if json.Unmarshal([]byte(trimmed), &probe) == nil &&
+			strings.HasPrefix(strings.ToLower(strings.TrimSpace(probe.URI)), "help://") {
+			return true
+		}
+	}
+	return false
+}
+
 // attachPostEditDiagnostics appends live SciGraph / DiagnoseDocument diagnostics
 // onto mutating tool JSON responses (matching omp's post-edit LSP diagnostic loop).
 func attachPostEditDiagnostics(outStr string, diagnoseFn func() []aci.DiagnosticItem) string {
@@ -667,10 +899,58 @@ func attachPostEditDiagnostics(outStr string, diagnoseFn func() []aci.Diagnostic
 	return string(b)
 }
 
-func invokeModel(ctx context.Context, m einomodel.ToolCallingChatModel, msgs []*schema.Message, cfg LoopConfig, out *LoopOutcome, turnStart time.Time, wd *control.StreamWatchdog) (*schema.Message, error) {
-	if m == nil {
-		return nil, fmt.Errorf("no model configured")
+// subTurnTextSeparator returns the minimal newline separator needed so
+// non-empty assistant text from a subsequent tool-calling sub-turn begins on a
+// clean paragraph boundary (\n\n) instead of gluing Markdown headings onto the
+// prior sub-turn's last line.
+func subTurnTextSeparator(prev, next string) string {
+	trail := 0
+	for i := len(prev) - 1; i >= 0 && trail < 2; i-- {
+		if prev[i] == '\n' {
+			trail++
+		} else {
+			break
+		}
 	}
+	lead := 0
+	for i := 0; i < len(next) && lead < 2; i++ {
+		if next[i] == '\n' {
+			lead++
+		} else {
+			break
+		}
+	}
+	switch trail + lead {
+	case 0:
+		return "\n\n"
+	case 1:
+		return "\n"
+	default:
+		return ""
+	}
+}
+
+func appendSubTurnText(out *LoopOutcome, cfg LoopConfig, delta string, needSep *bool) {
+	if delta == "" {
+		return
+	}
+	if needSep != nil && *needSep {
+		*needSep = false
+		if sep := subTurnTextSeparator(out.Text, delta); sep != "" {
+			out.Text += sep
+			publishLoopEvent(cfg, control.HarnessEvent{Kind: control.EventTextDelta, Text: sep})
+		}
+	}
+	out.Text += delta
+	publishLoopEvent(cfg, control.HarnessEvent{Kind: control.EventTextDelta, Text: delta})
+}
+
+func invokeModel(ctx context.Context, m einomodel.ToolCallingChatModel, msgs []*schema.Message, cfg LoopConfig, out *LoopOutcome, turnStart time.Time, wd *control.StreamWatchdog) (*schema.Message, CacheUsageSample, error) {
+	var sample CacheUsageSample
+	if m == nil {
+		return nil, sample, fmt.Errorf("no model configured")
+	}
+	needSubTurnSep := strings.TrimSpace(out.Text) != ""
 	markFirst := func() {
 		if out.FirstTokenMs == 0 && !turnStart.IsZero() {
 			ms := time.Since(turnStart).Milliseconds()
@@ -684,12 +964,13 @@ func invokeModel(ctx context.Context, m einomodel.ToolCallingChatModel, msgs []*
 	if cfg.EnableStreaming {
 		sr, err := m.Stream(ctx, msgs)
 		if err != nil {
-			return nil, err
+			return nil, sample, err
 		}
 		defer sr.Close()
 		var chunks []*schema.Message
-		var streamIn, streamCached, streamOut int
+		var streamIn, streamCached, streamCacheWrite, streamOut int
 		var streamCost float64
+		var lastFinish string
 		var runawayGuard control.RunawayArgsDetector
 		var reasoningGuard control.ReasoningLoopDetector
 		for {
@@ -698,7 +979,7 @@ func invokeModel(ctx context.Context, m einomodel.ToolCallingChatModel, msgs []*
 				break
 			}
 			if rerr != nil {
-				return nil, rerr
+				return nil, sample, rerr
 			}
 			if chunk == nil {
 				continue
@@ -709,26 +990,40 @@ func invokeModel(ctx context.Context, m einomodel.ToolCallingChatModel, msgs []*
 				wd.TouchActivity(true)
 			}
 			if chunk.Content != "" {
-				out.Text += chunk.Content
-				publishLoopEvent(cfg, control.HarnessEvent{Kind: control.EventTextDelta, Text: chunk.Content})
+				appendSubTurnText(out, cfg, chunk.Content, &needSubTurnSep)
 			}
 			if chunk.ReasoningContent != "" {
 				out.Reasoning += chunk.ReasoningContent
 				publishLoopEvent(cfg, control.HarnessEvent{Kind: control.EventThinkingDelta, Text: chunk.ReasoningContent})
 				if reasoningGuard.Feed(chunk.ReasoningContent) {
-					return nil, control.ErrReasoningLoop
+					return nil, sample, control.ErrReasoningLoop
 				}
 			}
 			for _, tc := range chunk.ToolCalls {
 				if tc.Function.Arguments != "" && runawayGuard.Feed(tc.Function.Arguments) {
-					return nil, control.ErrRunawayToolArgs
+					return nil, sample, control.ErrRunawayToolArgs
 				}
 			}
-			if chunk.ResponseMeta != nil && chunk.ResponseMeta.Usage != nil {
-				u := chunk.ResponseMeta.Usage
-				streamIn = u.PromptTokens
-				streamCached = u.PromptTokenDetails.CachedTokens
-				streamOut = u.CompletionTokens
+			if chunk.ResponseMeta != nil {
+				if chunk.ResponseMeta.FinishReason != "" {
+					lastFinish = chunk.ResponseMeta.FinishReason
+				}
+				if u := chunk.ResponseMeta.Usage; u != nil {
+					// Preserve message_start input+cache tokens across Anthropic message_delta
+					// frames where PromptTokens is 0 (only output_tokens is sent on delta).
+					if u.PromptTokens > 0 {
+						streamIn = u.PromptTokens
+					}
+					if u.PromptTokenDetails.CachedTokens > 0 {
+						streamCached = u.PromptTokenDetails.CachedTokens
+					}
+					if u.PromptTokenDetails.CacheWriteTokens > 0 {
+						streamCacheWrite = u.PromptTokenDetails.CacheWriteTokens
+					}
+					if u.CompletionTokens > 0 {
+						streamOut = u.CompletionTokens
+					}
+				}
 			}
 			if chunk.Extra != nil {
 				if c, ok := chunk.Extra["cost_usd"].(float64); ok && c > 0 {
@@ -745,31 +1040,53 @@ func invokeModel(ctx context.Context, m einomodel.ToolCallingChatModel, msgs []*
 		}
 		out.InputTokens += streamIn
 		out.CachedTokens += streamCached
+		out.CacheWriteTokens += streamCacheWrite
 		out.OutputTokens += streamOut
 		out.CostUSD += streamCost
+		sample = CacheUsageSample{
+			PromptTokens: streamIn,
+			CachedTokens: streamCached,
+			CacheWrite:   streamCacheWrite,
+		}
 		if len(chunks) == 0 {
-			return schema.AssistantMessage("", nil), nil
+			return schema.AssistantMessage("", nil), sample, nil
 		}
 		conc, err := schema.ConcatMessages(chunks)
 		if err != nil {
-			return nil, err
+			return nil, sample, err
 		}
-		return conc, nil
+		if conc.ResponseMeta == nil {
+			conc.ResponseMeta = &schema.ResponseMeta{}
+		}
+		if lastFinish != "" {
+			conc.ResponseMeta.FinishReason = lastFinish
+		}
+		if streamIn > 0 || streamOut > 0 || streamCached > 0 || streamCacheWrite > 0 {
+			conc.ResponseMeta.Usage = &schema.TokenUsage{
+				PromptTokens:     streamIn,
+				CompletionTokens: streamOut,
+				TotalTokens:      streamIn + streamOut,
+				PromptTokenDetails: schema.PromptTokenDetails{
+					CachedTokens:     streamCached,
+					CacheWriteTokens: streamCacheWrite,
+				},
+			}
+		}
+		return conc, sample, nil
 	}
 
 	msg, err := m.Generate(ctx, msgs)
 	if err != nil {
-		return nil, err
+		return nil, sample, err
 	}
 	if msg == nil {
-		return schema.AssistantMessage("", nil), nil
+		return schema.AssistantMessage("", nil), sample, nil
 	}
 	if msg.Content != "" || msg.ReasoningContent != "" || len(msg.ToolCalls) > 0 {
 		markFirst()
 	}
 	if msg.Content != "" {
-		out.Text += msg.Content
-		publishLoopEvent(cfg, control.HarnessEvent{Kind: control.EventTextDelta, Text: msg.Content})
+		appendSubTurnText(out, cfg, msg.Content, &needSubTurnSep)
 	}
 	if msg.ReasoningContent != "" {
 		out.Reasoning += msg.ReasoningContent
@@ -779,7 +1096,13 @@ func invokeModel(ctx context.Context, m einomodel.ToolCallingChatModel, msgs []*
 		u := msg.ResponseMeta.Usage
 		out.InputTokens += u.PromptTokens
 		out.CachedTokens += u.PromptTokenDetails.CachedTokens
+		out.CacheWriteTokens += u.PromptTokenDetails.CacheWriteTokens
 		out.OutputTokens += u.CompletionTokens
+		sample = CacheUsageSample{
+			PromptTokens: u.PromptTokens,
+			CachedTokens: u.PromptTokenDetails.CachedTokens,
+			CacheWrite:   u.PromptTokenDetails.CacheWriteTokens,
+		}
 	}
 	if msg.Extra != nil {
 		if c, ok := msg.Extra["cost_usd"].(float64); ok && c > 0 {
@@ -792,7 +1115,7 @@ func invokeModel(ctx context.Context, m einomodel.ToolCallingChatModel, msgs []*
 			out.ResolvedModel = rm
 		}
 	}
-	return msg, nil
+	return msg, sample, nil
 }
 
 func drainSteeringIntoTurn(cfg LoopConfig, msgs *[]*schema.Message) {

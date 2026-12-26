@@ -80,6 +80,17 @@ func DefaultProviderPresets() []ProviderPreset {
 			Order:        1,
 		},
 		{
+			ID:           "opencode-go",
+			Name:         "OpenCode Go",
+			AuthKind:     "api_key",
+			Dialect:      DialectOpenAI,
+			BaseURL:      OpenCodeGoDefaultBaseURL,
+			DefaultModel: "deepseek-v4.1-flash",
+			EnvKeys:      []string{"OPENCODE_API_KEY"},
+			Subtitle:     "DeepSeek V4.1 Flash 1214 / Muse Ember 1.1",
+			Order:        2,
+		},
+		{
 			ID:           "openai",
 			Name:         "OpenAI",
 			LoginGroup:   "openai",
@@ -276,6 +287,9 @@ func DefaultModelEntries() []ModelEntry {
 		// DeepSeek
 		{ID: "deepseek-chat", Label: "DeepSeek V3", Provider: "DeepSeek", ProviderID: "deepseek", Dialect: DialectOpenAI, BaseURL: "https://api.deepseek.com/v1", ContextWindow: 128000, SupportsTools: true, Roles: []ModelRole{RoleDefault, RoleFast}},
 		{ID: "deepseek-reasoner", Label: "DeepSeek R1", Provider: "DeepSeek", ProviderID: "deepseek", Dialect: DialectOpenAI, BaseURL: "https://api.deepseek.com/v1", ContextWindow: 128000, SupportsThinking: true, SupportsTools: true, Roles: []ModelRole{RoleDeep}},
+		// OpenCode Go
+		{ID: "deepseek-v4.1-flash", Label: "DeepSeek V4.1 Flash 1214", Provider: "OpenCode Go", ProviderID: "opencode-go", Dialect: DialectOpenAI, BaseURL: OpenCodeGoDefaultBaseURL, ContextWindow: 1000000, SupportsVision: true, SupportsThinking: true, SupportsTools: true, Roles: []ModelRole{RoleDefault, RoleFast, RoleDeep}},
+		{ID: "muse-ember-1.1", Label: "Muse Ember 1.1", Provider: "OpenCode Go", ProviderID: "opencode-go", Dialect: DialectOpenAIResponses, BaseURL: OpenCodeGoDefaultBaseURL, ContextWindow: 1048576, SupportsVision: true, SupportsThinking: true, SupportsTools: true, Roles: []ModelRole{RoleFast, RoleDefault}},
 		// OpenAI
 		{ID: "gpt-5", Label: "GPT-5", Provider: "OpenAI", ProviderID: "openai", Dialect: DialectOpenAI, BaseURL: "https://api.openai.com/v1", ContextWindow: 400000, SupportsVision: true, SupportsThinking: true, SupportsTools: true, Roles: []ModelRole{RoleDefault, RoleDeep}},
 		{ID: "gpt-4.1", Label: "GPT-4.1", Provider: "OpenAI", ProviderID: "openai", Dialect: DialectOpenAI, BaseURL: "https://api.openai.com/v1", ContextWindow: 1000000, SupportsVision: true, SupportsTools: true, Roles: []ModelRole{RoleResearch}},
@@ -455,6 +469,14 @@ func (r *Registry) ProfileFor(dialect Dialect, modelID string) ModelProfile {
 	if m, ok := r.GetModel(modelID); ok {
 		if m.ContextWindow > 0 {
 			prof.ContextWindow = m.ContextWindow
+			if prof.ContextWindow >= 1_000_000 {
+				if prof.CompactThresholdRatio > 0.69 {
+					prof.CompactThresholdRatio = 0.69
+				}
+				prof.CompactThresholdTokens = prof.EffectiveCompactionThreshold()
+			} else {
+				prof.CompactThresholdTokens = int(float64(prof.ContextWindow) * prof.CompactThresholdRatio)
+			}
 		}
 		if m.SupportsThinking && prof.ThinkingEffort == "off" {
 			prof.ThinkingEffort = "medium"

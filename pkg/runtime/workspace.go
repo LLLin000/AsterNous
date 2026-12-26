@@ -1,13 +1,19 @@
 package runtime
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
+	"github.com/cloudwego/eino/schema"
+
+	"github.com/LLLin000/AsterNous/pkg/control"
 	"github.com/LLLin000/AsterNous/pkg/tx"
 )
 
@@ -154,22 +160,16 @@ func BuildStaticPrefix(skillIndex string) string {
 // Delegate / AskUser) so KV-cache stability and tool descriptions stay lean.
 func BuildStaticPrefixWithACI(skillIndex string) string {
 	var b strings.Builder
-	b.WriteString("## L0 · AsterNous Scientific Harness Rules\n")
-	b.WriteString("AsterLab is a semantically connected scientific notebook. Use the 6 minimal primitives:\n")
-	b.WriteString("- read(uri): pure-URL read & discovery across asterml://current/{raw|objects|graph|schedule|assess|outline}, obj://<id>, ledger://{current|open_questions|decisions|evidence|constraints|facts}, vault://{relpath|index}, vivarium://, pantry://, calendar://, timer://, run://, labguide://, gallery://, krt://, ui://, app://, cfg://, help://actions[/<domain>], reagent://, skill://{index|<name>}, agent://<id>, cmd://list, scheme://index, source://search/{web|lit}?q=..., doi://, pmid://, pmc://, rrid://, pubchem://, mcp://, https://\n")
-	b.WriteString("- edit(uri, ...): atomic .asterml notebook & ledger:// edits via HarnessGate + Intent WAL (auto-returns SciGraph diagnostics)\n")
-	b.WriteString("- act(action, target, params): domain-scoped app & workspace control across vivarium.*, pantry.*, calendar.*, gallery.*, krt.*, timer.*, run.*, vault.*, ui.*, cfg.* (call read(\"help://actions/<domain>\") for exact verbs, targets, and params)\n")
-	b.WriteString("- eval(code, runtime): execute calculations, unit conversions, plate math, CSV/readout analysis, or figure plotting (desktop: native Python/R/Shell under ApprovalMode with automatic pure-Go JS fallback; mobile: pure-Go ES6 JS)\n")
-	b.WriteString("- delegate(task): isolated read-only subagent reusing the loop and persisting structured JSON at agent://<id>\n")
-	b.WriteString("- ask_user(question, options): ask concise structured clarifying questions or confirmations when ambiguity blocks proceeding safely\n")
-	b.WriteString("Native Rich Output (zero custom JSON UI DSL):\n")
-	b.WriteString("- Emit standard ```asterlab fenced YAML blocks when proposing plates, reagent preps, serial dilutions, gels, PCR, or schedules so the researcher can preview them natively and insert into their notebook with one click.\n")
-	b.WriteString("- Emit ```svg fences for custom schematics/diagrams, LaTeX ($...$/$$...$$) for equations, ```diff for revisions, and ```csv/```tsv for tabular previews.\n")
-	b.WriteString("Scientific Safety Rules:\n")
-	b.WriteString("1. Never fabricate numbers, citations, DOIs, RRIDs, or missing measurements (e.g. cell count); use ask_user when a required measurement is missing.\n")
+	b.WriteString("## L0 · AsterNous Scientific Harness\n")
+	b.WriteString("Use the 6 primitives: read(uri), edit(uri,...), act(action,target,params), eval(code,runtime), delegate(task), ask_user(question,options).\n")
+	b.WriteString("Progressive disclosure (fetch on demand, never guess):\n")
+	b.WriteString("- Call read(\"help://cards\") or read(\"help://cards/<kind>\") before emitting rich ```asterlab visual cards; emit ```svg, ```diff, ```csv/```tsv, or LaTeX ($...$/$$...$$) directly when needed.\n")
+	b.WriteString("- Call read(\"help://actions/<domain>\") for act() verbs/params, read(\"help://uris\") for URI selector/filter syntax, and read(\"scheme://index\") for all URI schemes.\n")
+	b.WriteString("Safety Rules:\n")
+	b.WriteString("1. Never fabricate numbers, cage codes, counts, citations, DOIs, RRIDs, or missing measurements (e.g. cell count); use ask_user when required input is missing.\n")
 	b.WriteString("2. Never clamp negative diluent volumes or out-of-range standard curve unknowns; report blocked/out-of-range diagnostics explicitly.\n")
-	b.WriteString("3. Never coerce missing, invalid, undetected, or excluded wells to 0, and never mix edge_pbs moat wells into absorbance blanks or confuse technical repeats with biological n.\n")
-	b.WriteString("4. Respect LOCKED_RECORDED_DATA, PINNED_WELLS_LOCKED, AMBIGUOUS_OBJECT (ask/list candidates instead of guessing), and ModeLab blocks.\n")
+	b.WriteString("3. Never coerce missing/invalid/excluded wells to 0, mix edge_pbs moat wells into blanks, blend incubation/wait into hands-on time, or confuse repeats with biological n.\n")
+	b.WriteString("4. Respect LOCKED_RECORDED_DATA, PINNED_WELLS_LOCKED, AMBIGUOUS_OBJECT (ask/list candidates), and ModeLab blocks.\n")
 	if strings.TrimSpace(skillIndex) != "" {
 		b.WriteString("\n")
 		b.WriteString(strings.TrimSpace(skillIndex))
@@ -238,4 +238,380 @@ func AssembleContext(wl *WorkspaceLedger, doc *tx.LiveDocument, focusStep string
 		return "", notice, err
 	}
 	return BuildStaticPrefix("") + "\n" + tail, notice, nil
+}
+
+const (
+	systemReminderOpenTag  = "<system-reminder>"
+	systemReminderCloseTag = "</system-reminder>"
+)
+
+// StripSystemReminderBlocks removes all <system-reminder>...</system-reminder>
+// spans from s while preserving surrounding user text cleanly.
+func StripSystemReminderBlocks(s string) string {
+	if !strings.Contains(s, systemReminderOpenTag) {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	rest := s
+	for {
+		start := strings.Index(rest, systemReminderOpenTag)
+		if start < 0 {
+			b.WriteString(rest)
+			break
+		}
+		b.WriteString(rest[:start])
+		afterOpen := rest[start+len(systemReminderOpenTag):]
+		end := strings.Index(afterOpen, systemReminderCloseTag)
+		if end < 0 {
+			// Unclosed tag: drop from tag to end.
+			break
+		}
+		rest = afterOpen[end+len(systemReminderCloseTag):]
+	}
+	return strings.TrimRight(b.String(), " \t\r\n")
+}
+
+// PruneStaleSystemReminders strips superseded <system-reminder> blocks from
+// user messages so multi-turn conversations and compactions never accumulate
+// duplicate reminders. System messages (including the L0 cold prefix) are never
+// modified. When keepLastUser is true, the latest user message is left intact.
+func PruneStaleSystemReminders(msgs []*schema.Message, keepLastUser bool) []*schema.Message {
+	if len(msgs) == 0 {
+		return msgs
+	}
+	lastUserIdx := -1
+	if keepLastUser {
+		for i := len(msgs) - 1; i >= 0; i-- {
+			if msgs[i] != nil && msgs[i].Role == schema.User {
+				lastUserIdx = i
+				break
+			}
+		}
+	}
+	out := make([]*schema.Message, 0, len(msgs))
+	for i, m := range msgs {
+		if m == nil || m.Role != schema.User || (keepLastUser && i == lastUserIdx) {
+			out = append(out, m)
+			continue
+		}
+		hasContentRem := strings.Contains(m.Content, systemReminderOpenTag)
+		hasPartRem := false
+		for _, p := range m.UserInputMultiContent {
+			if p.Type == schema.ChatMessagePartTypeText && strings.Contains(p.Text, systemReminderOpenTag) {
+				hasPartRem = true
+				break
+			}
+		}
+		if !hasContentRem && !hasPartRem {
+			out = append(out, m)
+			continue
+		}
+		cp := *m
+		if hasContentRem {
+			cp.Content = StripSystemReminderBlocks(cp.Content)
+		}
+		if hasPartRem {
+			parts := make([]schema.MessageInputPart, 0, len(m.UserInputMultiContent))
+			for _, p := range m.UserInputMultiContent {
+				if p.Type == schema.ChatMessagePartTypeText {
+					p.Text = StripSystemReminderBlocks(p.Text)
+					if strings.TrimSpace(p.Text) == "" {
+						continue
+					}
+				}
+				parts = append(parts, p)
+			}
+			cp.UserInputMultiContent = parts
+		}
+		if strings.TrimSpace(cp.Content) == "" && len(cp.UserInputMultiContent) == 0 {
+			continue
+		}
+		out = append(out, &cp)
+	}
+	return out
+}
+
+// EventCacheInvalidated is emitted on EventBus whenever PrefixEpochGuard detects
+// an unsanctioned wire-prefix drift or DetectCacheInvalidation observes a
+// warm->cold prompt cache drop.
+const EventCacheInvalidated control.EventKind = "CacheInvalidated"
+
+// ReminderFingerprint computes a deterministic SHA-256 hex digest of a
+// <system-reminder> payload so append-only pinning only injects a new reminder
+// on the first turn or when L1/L2/L3 state actually changed.
+func ReminderFingerprint(reminder string) string {
+	trimmed := strings.TrimSpace(reminder)
+	if trimmed == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(trimmed))
+	return hex.EncodeToString(sum[:])
+}
+
+// ExtractLastReminderFingerprint scans msgs backward for the most recent
+// pinned L1/L2/L3 <system-reminder> block on a user message (ignoring one-shot
+// post-compaction reminders) and returns its SHA-256 fingerprint.
+func ExtractLastReminderFingerprint(msgs []*schema.Message) string {
+	for i := len(msgs) - 1; i >= 0; i-- {
+		m := msgs[i]
+		if m == nil || m.Role != schema.User {
+			continue
+		}
+		if blk := lastStateReminderBlock(m.Content); blk != "" {
+			return ReminderFingerprint(blk)
+		}
+	}
+	return ""
+}
+
+func lastStateReminderBlock(s string) string {
+	if !strings.Contains(s, systemReminderOpenTag) {
+		return ""
+	}
+	var last string
+	rest := s
+	for {
+		start := strings.Index(rest, systemReminderOpenTag)
+		if start < 0 {
+			break
+		}
+		afterOpen := rest[start+len(systemReminderOpenTag):]
+		end := strings.Index(afterOpen, systemReminderCloseTag)
+		if end < 0 {
+			break
+		}
+		block := rest[start : start+len(systemReminderOpenTag)+end+len(systemReminderCloseTag)]
+		// Skip one-shot post-compaction reminders so L1/L2 state pinning tracks
+		// actual workspace/document state blocks.
+		if !strings.Contains(block, "Conversation history was compacted") {
+			last = block
+		}
+		rest = afterOpen[end+len(systemReminderCloseTag):]
+	}
+	return last
+}
+
+// CacheUsageSample records prompt cache counters from a single LLM invocation.
+type CacheUsageSample struct {
+	PromptTokens int
+	CachedTokens int
+	CacheWrite   int
+}
+
+// CacheInvalidationReport describes either a warm->cold KV-cache drop or an
+// unsanctioned wire-prefix drift within the same PrefixEpochGuard epoch.
+type CacheInvalidationReport struct {
+	Reason           string // "warm_to_cold_drop" | "prefix_drift"
+	PrevCachedTokens int
+	CurCachedTokens  int
+	CurCacheWrite    int
+	PrevPrefixHash   string
+	CurPrefixHash    string
+	DriftIndex       int
+	Epoch            int
+}
+
+// FormatSummary renders a concise single-line diagnostic string for telemetry events.
+func (r *CacheInvalidationReport) FormatSummary() string {
+	if r == nil {
+		return ""
+	}
+	if r.Reason == "prefix_drift" {
+		return fmt.Sprintf("prefix_drift epoch=%d index=%d prev=%s cur=%s", r.Epoch, r.DriftIndex, shortHash(r.PrevPrefixHash), shortHash(r.CurPrefixHash))
+	}
+	return fmt.Sprintf("warm_to_cold_drop epoch=%d prev_cached=%d cur_cached=%d cache_write=%d", r.Epoch, r.PrevCachedTokens, r.CurCachedTokens, r.CurCacheWrite)
+}
+
+func shortHash(h string) string {
+	if len(h) > 12 {
+		return h[:12]
+	}
+	return h
+}
+
+// DetectCacheInvalidation flags warm->cold prompt cache drops:
+// prev.CachedTokens >= 2048 && cur.CachedTokens*2 < prev.CachedTokens && cur.CacheWrite > 0.
+func DetectCacheInvalidation(prev, cur CacheUsageSample) (*CacheInvalidationReport, bool) {
+	if prev.CachedTokens >= 2048 && cur.CachedTokens*2 < prev.CachedTokens && cur.CacheWrite > 0 {
+		return &CacheInvalidationReport{
+			Reason:           "warm_to_cold_drop",
+			PrevCachedTokens: prev.CachedTokens,
+			CurCachedTokens:  cur.CachedTokens,
+			CurCacheWrite:    cur.CacheWrite,
+		}, true
+	}
+	return nil, false
+}
+
+// PrefixEpochGuard tracks append-only wire-prefix immutability and prompt cache
+// usage across LLM calls inside a session. Sanctioned history rewrites
+// (compaction, toolclear, duplicate-read superseding, rewind) call AdvanceEpoch
+// so only unsanctioned mid-history mutations or warm->cold cache drops fire alerts.
+type PrefixEpochGuard struct {
+	mu             sync.Mutex
+	epoch          int
+	lastReason     string
+	prevSystemHash string
+	prevMsgHashes  []string
+	lastSample     CacheUsageSample
+	hasSample      bool
+	events         []CacheInvalidationReport
+}
+
+func NewPrefixEpochGuard() *PrefixEpochGuard {
+	return &PrefixEpochGuard{}
+}
+
+// AdvanceEpoch marks a sanctioned prefix reset (e.g. compaction or toolclear).
+func (g *PrefixEpochGuard) AdvanceEpoch(reason string) {
+	if g == nil {
+		return
+	}
+	g.mu.Lock()
+	g.epoch++
+	g.lastReason = reason
+	g.prevSystemHash = ""
+	g.prevMsgHashes = nil
+	g.hasSample = false
+	g.lastSample = CacheUsageSample{}
+	g.mu.Unlock()
+}
+
+// Epoch returns the current prefix epoch counter.
+func (g *PrefixEpochGuard) Epoch() int {
+	if g == nil {
+		return 0
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.epoch
+}
+
+// Reports returns a snapshot copy of all cache invalidation reports observed.
+func (g *PrefixEpochGuard) Reports() []CacheInvalidationReport {
+	if g == nil {
+		return nil
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	out := make([]CacheInvalidationReport, len(g.events))
+	copy(out, g.events)
+	return out
+}
+
+// CheckPrefix verifies that systemPrompt and all previously sent message
+// prefixes remained byte-identical within the current epoch.
+func (g *PrefixEpochGuard) CheckPrefix(systemPrompt string, msgs []*schema.Message) (*CacheInvalidationReport, bool) {
+	if g == nil {
+		return nil, false
+	}
+	sysHash := hashText(systemPrompt)
+	curHashes := make([]string, len(msgs))
+	for i, m := range msgs {
+		curHashes[i] = hashMessageWire(m)
+	}
+
+	g.mu.Lock()
+	defer g.mu.Unlock()
+
+	var rep *CacheInvalidationReport
+	if g.prevSystemHash != "" && sysHash != g.prevSystemHash {
+		rep = &CacheInvalidationReport{
+			Reason:         "prefix_drift",
+			PrevPrefixHash: g.prevSystemHash,
+			CurPrefixHash:  sysHash,
+			DriftIndex:     -1,
+			Epoch:          g.epoch,
+		}
+	} else if len(g.prevMsgHashes) > 0 {
+		if len(curHashes) < len(g.prevMsgHashes) {
+			rep = &CacheInvalidationReport{
+				Reason:         "prefix_drift",
+				PrevPrefixHash: g.prevMsgHashes[len(curHashes)],
+				CurPrefixHash:  "<truncated>",
+				DriftIndex:     len(curHashes),
+				Epoch:          g.epoch,
+			}
+		} else {
+			for i, prevH := range g.prevMsgHashes {
+				if curHashes[i] != prevH {
+					rep = &CacheInvalidationReport{
+						Reason:         "prefix_drift",
+						PrevPrefixHash: prevH,
+						CurPrefixHash:  curHashes[i],
+						DriftIndex:     i,
+						Epoch:          g.epoch,
+					}
+					break
+				}
+			}
+		}
+	}
+
+	g.prevSystemHash = sysHash
+	g.prevMsgHashes = curHashes
+	if rep != nil {
+		g.events = append(g.events, *rep)
+		return rep, true
+	}
+	return nil, false
+}
+
+// ObserveUsage compares cur against the previous LLM call's cache usage within
+// the current epoch and reports warm->cold drops via DetectCacheInvalidation.
+func (g *PrefixEpochGuard) ObserveUsage(cur CacheUsageSample) (*CacheInvalidationReport, bool) {
+	if g == nil {
+		return nil, false
+	}
+	if cur.PromptTokens <= 0 && cur.CachedTokens <= 0 && cur.CacheWrite <= 0 {
+		return nil, false
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	var rep *CacheInvalidationReport
+	if g.hasSample {
+		if r, hit := DetectCacheInvalidation(g.lastSample, cur); hit {
+			r.Epoch = g.epoch
+			rep = r
+			g.events = append(g.events, *r)
+		}
+	}
+	g.lastSample = cur
+	g.hasSample = true
+	return rep, rep != nil
+}
+
+func hashText(s string) string {
+	sum := sha256.Sum256([]byte(s))
+	return hex.EncodeToString(sum[:])
+}
+
+func hashMessageWire(m *schema.Message) string {
+	if m == nil {
+		return "nil"
+	}
+	h := sha256.New()
+	_, _ = h.Write([]byte(m.Role))
+	_, _ = h.Write([]byte{0})
+	_, _ = h.Write([]byte(m.ToolCallID))
+	_, _ = h.Write([]byte{0})
+	_, _ = h.Write([]byte(m.ToolName))
+	_, _ = h.Write([]byte{0})
+	_, _ = h.Write([]byte(m.Content))
+	for _, tc := range m.ToolCalls {
+		_, _ = h.Write([]byte{1})
+		_, _ = h.Write([]byte(tc.ID))
+		_, _ = h.Write([]byte{2})
+		_, _ = h.Write([]byte(tc.Function.Name))
+		_, _ = h.Write([]byte{2})
+		_, _ = h.Write([]byte(tc.Function.Arguments))
+	}
+	for _, p := range m.UserInputMultiContent {
+		_, _ = h.Write([]byte{3})
+		_, _ = h.Write([]byte(p.Type))
+		_, _ = h.Write([]byte{4})
+		_, _ = h.Write([]byte(p.Text))
+	}
+	return hex.EncodeToString(h.Sum(nil))
 }

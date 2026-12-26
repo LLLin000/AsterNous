@@ -196,3 +196,113 @@ func TestReasoningContentStreaming(t *testing.T) {
 		})
 	}
 }
+
+func TestBackoffJitterRangeAndHeaders(t *testing.T) {
+	// 1. 75–100% jitter range on exponential backoff.
+	baseCfg := RetryConfig{
+		MaxAttempts:    4,
+		InitialBackoff: 100 * time.Millisecond,
+		MaxBackoff:     500 * time.Millisecond,
+	}
+	lowCfg := baseCfg
+	lowCfg.JitterRand = func() float64 { return 0.0 }
+	if d := backoffFor(lowCfg, 1, &APIError{StatusCode: 500}); d != 75*time.Millisecond {
+		t.Fatalf("attempt 1 low jitter=%v want 75ms", d)
+	}
+	if d := backoffFor(lowCfg, 2, &APIError{StatusCode: 500}); d != 150*time.Millisecond {
+		t.Fatalf("attempt 2 low jitter=%v want 150ms", d)
+	}
+	highCfg := baseCfg
+	highCfg.JitterRand = func() float64 { return 1.0 }
+	if d := backoffFor(highCfg, 1, &APIError{StatusCode: 500}); d != 100*time.Millisecond {
+		t.Fatalf("attempt 1 high jitter=%v want 100ms", d)
+	}
+	if d := backoffFor(highCfg, 4, &APIError{StatusCode: 500}); d != 500*time.Millisecond {
+		t.Fatalf("attempt 4 capped high jitter=%v want 500ms", d)
+	}
+
+	// Default random jitter stays strictly within [75%, 100%] of 100ms.
+	for i := 0; i < 30; i++ {
+		d := backoffFor(baseCfg, 1, &APIError{StatusCode: 429})
+		if d < 75*time.Millisecond || d > 100*time.Millisecond {
+			t.Fatalf("random jitter %v outside [75ms, 100ms]", d)
+		}
+	}
+
+	// 2. Header parsing: retry-after-ms, Retry-After (seconds + HTTP-date), x-ratelimit-reset*.
+	now := time.Date(2026, 12, 26, 3, 0, 0, 0, time.UTC)
+
+	h1 := http.Header{"Retry-After-Ms": []string{"250"}, "Retry-After": []string{"5"}}
+	if d := ParseRetryAfterHeader(h1, now); d != 250*time.Millisecond {
+		t.Fatalf("retry-after-ms=%v want 250ms", d)
+	}
+
+	h2 := http.Header{"Retry-After": []string{"3"}}
+	if d := ParseRetryAfterHeader(h2, now); d != 3*time.Second {
+		t.Fatalf("Retry-After secs=%v want 3s", d)
+	}
+
+	h3 := http.Header{"Retry-After": []string{now.Add(4 * time.Second).Format(http.TimeFormat)}}
+	if d := ParseRetryAfterHeader(h3, now); d != 4*time.Second {
+		t.Fatalf("Retry-After HTTP-date=%v want 4s", d)
+	}
+
+	h4 := http.Header{"X-Ratelimit-Reset-Requests": []string{"150ms"}, "X-Ratelimit-Reset-Tokens": []string{"1.5s"}}
+	if d := ParseRetryAfterHeader(h4, now); d != 1500*time.Millisecond {
+		t.Fatalf("x-ratelimit-reset=%v want 1.5s", d)
+	}
+
+	h5 := http.Header{"Anthropic-Ratelimit-Tokens-Reset": []string{now.Add(12 * time.Second).Format(time.RFC3339)}}
+	if d := ParseRetryAfterHeader(h5, now); d != 12*time.Second {
+		t.Fatalf("anthropic reset RFC3339=%v want 12s", d)
+	}
+
+	// Cap huge header at defaultMaxRetryAfter (60s) and config MaxRetryAfter.
+	hHuge := http.Header{"Retry-After": []string{"9999"}}
+	if d := ParseRetryAfterHeader(hHuge, now); d != defaultMaxRetryAfter {
+		t.Fatalf("capped Retry-After=%v want %v", d, defaultMaxRetryAfter)
+	}
+	capCfg := baseCfg
+	capCfg.MaxRetryAfter = 20 * time.Millisecond
+	if d := backoffFor(capCfg, 1, &APIError{StatusCode: 429, RetryAfter: 5 * time.Second}); d != 20*time.Millisecond {
+		t.Fatalf("config MaxRetryAfter cap=%v want 20ms", d)
+	}
+}
+
+func TestRetryUsesRetryAfterMsHeader(t *testing.T) {
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if calls.Add(1) == 1 {
+			w.Header().Set("retry-after-ms", "5")
+			w.WriteHeader(429)
+			_, _ = w.Write([]byte("slow down"))
+			return
+		}
+		_, _ = io.WriteString(w, `{"choices":[{"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}`)
+	}))
+	defer srv.Close()
+	a, _ := NewAdapter(Config{Dialect: DialectOpenAI, BaseURL: srv.URL + "/v1", Model: "test"})
+	m := NewRetryingModel(a, RetryConfig{MaxAttempts: 2, InitialBackoff: time.Millisecond, MaxBackoff: 5 * time.Millisecond, MaxRetryAfter: 10 * time.Millisecond})
+	msg, err := m.Generate(context.Background(), []*schema.Message{schema.UserMessage("hi")})
+	if err != nil || msg.Content != "ok" || calls.Load() != 2 {
+		t.Fatalf("msg=%+v err=%v calls=%d", msg, err, calls.Load())
+	}
+}
+
+func TestIsContextOverflowError(t *testing.T) {
+	if !IsContextOverflowError(&APIError{StatusCode: 400, Body: `{"error":{"code":"context_length_exceeded","message":"maximum context length exceeded"}}`}) {
+		t.Fatal("expected 400 context_length_exceeded to match")
+	}
+	if !IsContextOverflowError(&APIError{StatusCode: 400, Body: `{"error":{"type":"invalid_request_error","message":"prompt is too long: 210000 tokens > 200000 maximum"}}`}) {
+		t.Fatal("expected Anthropic prompt is too long to match")
+	}
+	if !IsContextOverflowError(&APIError{StatusCode: 413, Body: "request too large"}) {
+		t.Fatal("expected 413 to match")
+	}
+	if IsContextOverflowError(&APIError{StatusCode: 400, Body: "invalid JSON syntax"}) {
+		t.Fatal("generic 400 must not match overflow")
+	}
+	if IsContextOverflowError(&APIError{StatusCode: 429, Body: "rate limit"}) {
+		t.Fatal("429 must not match overflow")
+	}
+}

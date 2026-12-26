@@ -62,12 +62,13 @@ func buildDefaultActionRegistry() *ActionRegistry {
 			ParamsHint:  "status, room, rack_pos, genotype, iacuc_no, iacuc_expires_on, health_notes, animal_ids",
 		},
 		{
-			Action:      "vivarium.delete",
-			Domain:      "vivarium",
-			Description: "Archive or remove a cage record",
-			WriteTier:   WriteTierApproval,
-			TargetHint:  "vivarium://cage/<id>",
-			ParamsHint:  "reason, hard_delete",
+			Action:        "vivarium.delete",
+			Domain:        "vivarium",
+			Description:   "Archive or remove a cage record (destructive; ALWAYS requires explicit approval)",
+			WriteTier:     WriteTierApproval,
+			ForceApproval: true,
+			TargetHint:    "vivarium://cage/<id>",
+			ParamsHint:    "reason, hard_delete",
 		},
 		{
 			Action:      "vivarium.split",
@@ -94,12 +95,13 @@ func buildDefaultActionRegistry() *ActionRegistry {
 			ParamsHint:  "date, weight_g, weights (map[animal_id]float64), notes",
 		},
 		{
-			Action:      "vivarium.attrition",
-			Domain:      "vivarium",
-			Description: "Record animal attrition (euthanasia, death, transfer, exclusion)",
-			WriteTier:   WriteTierApproval,
-			TargetHint:  "vivarium://cage/<id> or vivarium://cage/<id>/animals/<slice>",
-			ParamsHint:  "date, count, sex, animal_ids, reason, notes",
+			Action:        "vivarium.attrition",
+			Domain:        "vivarium",
+			Description:   "Record animal attrition (euthanasia, death, transfer, exclusion; irreversible IACUC audit record, ALWAYS requires explicit approval)",
+			WriteTier:     WriteTierApproval,
+			ForceApproval: true,
+			TargetHint:    "vivarium://cage/<id> or vivarium://cage/<id>/animals/<slice>",
+			ParamsHint:    "date, count, sex, animal_ids, reason, notes",
 		},
 		{
 			Action:      "vivarium.apply_template",
@@ -160,12 +162,13 @@ func buildDefaultActionRegistry() *ActionRegistry {
 			ParamsHint:  "items ([{id, name, location, catalog_no, lot_no, remaining_qty, qty_unit, ...}])",
 		},
 		{
-			Action:      "pantry.delete",
-			Domain:      "pantry",
-			Description: "Delete one or more pantry items",
-			WriteTier:   WriteTierApproval,
-			TargetHint:  "pantry://item/<id> or pantry://items/<id1,id2>",
-			ParamsHint:  "reason",
+			Action:        "pantry.delete",
+			Domain:        "pantry",
+			Description:   "Delete one or more pantry items (destructive; ALWAYS requires explicit approval)",
+			WriteTier:     WriteTierApproval,
+			ForceApproval: true,
+			TargetHint:    "pantry://item/<id> or pantry://items/<id1,id2>",
+			ParamsHint:    "reason",
 		},
 		{
 			Action:      "pantry.dispense",
@@ -216,12 +219,13 @@ func buildDefaultActionRegistry() *ActionRegistry {
 			ParamsHint:  "name, kind, zone_key, shelf_pos, rows, cols, notes",
 		},
 		{
-			Action:      "pantry.box_delete",
-			Domain:      "pantry",
-			Description: "Delete an empty or targeted storage box",
-			WriteTier:   WriteTierApproval,
-			TargetHint:  "pantry://box/<id>",
-			ParamsHint:  "force",
+			Action:        "pantry.box_delete",
+			Domain:        "pantry",
+			Description:   "Delete an empty or targeted storage box (destructive; ALWAYS requires explicit approval)",
+			WriteTier:     WriteTierApproval,
+			ForceApproval: true,
+			TargetHint:    "pantry://box/<id>",
+			ParamsHint:    "force",
 		},
 		{
 			Action:      "pantry.place_slots",
@@ -477,12 +481,13 @@ func buildDefaultActionRegistry() *ActionRegistry {
 			ParamsHint:  "dest_path, new_title",
 		},
 		{
-			Action:      "vault.delete",
-			Domain:      "vault",
-			Description: "Move a vault file or folder to trash",
-			WriteTier:   WriteTierApproval,
-			TargetHint:  "vault://<relpath>",
-			ParamsHint:  "reason",
+			Action:        "vault.delete",
+			Domain:        "vault",
+			Description:   "Move a vault file or folder to trash (destructive; ALWAYS requires explicit approval)",
+			WriteTier:     WriteTierApproval,
+			ForceApproval: true,
+			TargetHint:    "vault://<relpath>",
+			ParamsHint:    "reason",
 		},
 		{
 			Action:      "vault.restore_trash",
@@ -761,7 +766,7 @@ func renderHelpActionsURI(uri string) (string, error) {
 func actToolInfo() *schema.ToolInfo {
 	return &schema.ToolInfo{
 		Name: "act",
-		Desc: `Execute a domain-scoped application control action across AsterLab (vivarium.*, pantry.*, calendar.*, gallery.*, krt.*, timer.*, run.*, vault.*, ui.*, cfg.*). Call read("help://actions") or read("help://actions/<domain>") for exact actions, targets, and params. Safe UI/timer actions auto-execute; persistent mutations go through preview/approval; run.unblind and vault.seal ALWAYS require explicit approval.`,
+		Desc: `Execute a domain-scoped application control action across AsterLab (vivarium.*, pantry.*, calendar.*, gallery.*, krt.*, timer.*, run.*, vault.*, ui.*, cfg.*). Call read("help://actions") or read("help://actions/<domain>") for exact actions, targets, and params. Daily workspace actions execute directly under default ApprovalAutoEdit; irreversible/destructive actions (vault.seal, run.unblind, vault.delete, pantry.delete, pantry.box_delete, vivarium.delete, vivarium.attrition) ALWAYS require explicit approval.`,
 		ParamsOneOf: schema.NewParamsOneOfByParams(map[string]*schema.ParameterInfo{
 			"action": {Type: schema.String, Required: true, Desc: "Namespaced action verb <domain>.<verb>, e.g. vivarium.weigh, pantry.dispense, calendar.reschedule, timer.start, ui.open"},
 			"target": {Type: schema.String, Desc: "Optional workspace URI target (e.g. vivarium://cage/C-104, pantry://item/PN-012, pantry://box/B-01/slots/A1..A6, vault://exp.asterml)"},
@@ -807,6 +812,12 @@ func buildActTool(ws host.WorkspaceHost) LoopTool {
 						hint = "expected target format: " + spec.TargetHint
 					}
 					return nil, codedErr("INVALID_URI", err.Error(), hint)
+				}
+			}
+
+			if spec.Action == "cfg.set" {
+				if badKey := detectSecretCfgKey(target, req.Params); badKey != "" {
+					return nil, codedErr("SECURITY_BLOCKED", fmt.Sprintf("writing secret configuration key %q via cfg.set is prohibited", badKey), "manage API keys, tokens, and credentials only in the secure system keychain")
 				}
 			}
 
@@ -956,4 +967,53 @@ func marshalActResult(action, target string, res *host.WorkspaceEditResult) (str
 		return "", err
 	}
 	return string(b), nil
+}
+
+func isSecretCfgKeyName(raw string) bool {
+	norm := strings.ToLower(strings.TrimSpace(raw))
+	if norm == "" {
+		return false
+	}
+	norm = strings.ReplaceAll(norm, "-", "_")
+	for _, needle := range []string{
+		"api_key", "apikey", "token", "secret", "password", "passwd",
+		"credential", "private_key", "access_key", "bearer", "auth_key",
+	} {
+		if strings.Contains(norm, needle) {
+			return true
+		}
+	}
+	return false
+}
+
+func detectSecretCfgKey(target string, params map[string]any) string {
+	if t := strings.TrimSpace(target); t != "" {
+		rest := strings.Trim(strings.TrimPrefix(strings.ToLower(t), "cfg://"), "/")
+		if isSecretCfgKeyName(rest) {
+			return rest
+		}
+	}
+	if len(params) == 0 {
+		return ""
+	}
+	// Deterministic sorted scan over params keys.
+	keys := make([]string, 0, len(params))
+	for k := range params {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		if isSecretCfgKeyName(k) {
+			return k
+		}
+		if s, ok := params[k].(string); ok {
+			lk := strings.ToLower(strings.TrimSpace(k))
+			if lk == "key" || lk == "name" || lk == "setting" || lk == "field" || lk == "path" {
+				if isSecretCfgKeyName(s) {
+					return s
+				}
+			}
+		}
+	}
+	return ""
 }

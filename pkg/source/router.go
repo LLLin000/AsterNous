@@ -31,7 +31,7 @@ const (
 	DefaultEmail          = "research@asterlab.party"
 	MinPDFBytes           = 10 * 1024
 	DefaultExcerpt        = 1200
-	DefaultSpillThreshold = 8192
+	DefaultSpillThreshold = 12 * 1024
 	maxFetchBytes         = 16 << 20
 	defaultHTTPTimeout    = 20 * time.Second
 )

@@ -3,6 +3,7 @@ package compaction
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -11,7 +12,12 @@ import (
 	"github.com/cloudwego/eino/schema"
 )
 
-const archivedOutputPrefix = "[Archived tool output:"
+const (
+	archivedOutputPrefix = "[Archived tool output:"
+	// DefaultToolInlineBytes is the default inline threshold (12 KB) for structured
+	// read()/act() tool outputs before cursor-anchored archival offloads older outputs.
+	DefaultToolInlineBytes = 12 * 1024
+)
 
 // ToolClearConfig controls cursor-anchored archival of old verbose tool outputs
 // prior to full history summarization. Keeping ClearedThrough monotonically
@@ -20,7 +26,7 @@ const archivedOutputPrefix = "[Archived tool output:"
 type ToolClearConfig struct {
 	// KeepLatest is the number of most-recent tool messages kept verbatim (default 3).
 	KeepLatest int
-	// MinChars is the minimum character length eligible for clearing (default 600).
+	// MinChars is the minimum byte/char length eligible for clearing (default 12 KB).
 	MinChars int
 	// ClearedThrough is the highest message index already processed in an earlier
 	// clearing pass (-1 means none yet). Messages at index <= ClearedThrough are
@@ -44,12 +50,57 @@ type ToolClearResult struct {
 // when older than KeepLatest and larger than MinChars.
 func isClearableTool(toolName string) bool {
 	switch strings.ToLower(strings.TrimSpace(toolName)) {
-	case "", "read", "delegate", "eval", "compute":
+	case "", "read", "act", "delegate", "eval", "compute":
 		return true
 	default:
 		// Never strip concise edit/approval/ask_user responses unless explicitly huge.
 		return false
 	}
+}
+
+// isHelpToolMessage reports whether the tool result at messages[idx] is a
+// progressive-disclosure help:// response, which must NEVER be archived/offloaded.
+func isHelpToolMessage(messages []*schema.Message, idx int, m *schema.Message) bool {
+	if m == nil {
+		return false
+	}
+	// 1. Check matching preceding assistant tool call arguments for help:// URI.
+	if m.ToolCallID != "" {
+		for i := idx - 1; i >= 0; i-- {
+			prev := messages[i]
+			if prev == nil || prev.Role != schema.Assistant {
+				continue
+			}
+			for _, tc := range prev.ToolCalls {
+				if tc.ID != m.ToolCallID {
+					continue
+				}
+				var args struct {
+					URI string `json:"uri"`
+				}
+				if json.Unmarshal([]byte(tc.Function.Arguments), &args) == nil &&
+					strings.HasPrefix(strings.ToLower(strings.TrimSpace(args.URI)), "help://") {
+					return true
+				}
+				if strings.Contains(strings.ToLower(tc.Function.Arguments), "help://") {
+					return true
+				}
+				break
+			}
+		}
+	}
+	// 2. Check structured JSON payload for top-level "uri": "help://...".
+	trimmed := strings.TrimSpace(m.Content)
+	if strings.HasPrefix(trimmed, "{") && strings.Contains(trimmed, "help://") {
+		var probe struct {
+			URI string `json:"uri"`
+		}
+		if json.Unmarshal([]byte(trimmed), &probe) == nil &&
+			strings.HasPrefix(strings.ToLower(strings.TrimSpace(probe.URI)), "help://") {
+			return true
+		}
+	}
+	return false
 }
 
 // ClearOldToolOutputs archives verbose tool outputs outside the latest KeepLatest
@@ -60,7 +111,7 @@ func ClearOldToolOutputs(messages []*schema.Message, cfg ToolClearConfig) (*Tool
 		cfg.KeepLatest = 3
 	}
 	if cfg.MinChars <= 0 {
-		cfg.MinChars = 600
+		cfg.MinChars = DefaultToolInlineBytes
 	}
 	if cfg.ClearedThrough < -1 {
 		cfg.ClearedThrough = -1
@@ -92,6 +143,10 @@ func ClearOldToolOutputs(messages []*schema.Message, cfg ToolClearConfig) (*Tool
 		}
 		m := messages[idx]
 		if m == nil {
+			continue
+		}
+		// Never archive progressive-disclosure help:// responses.
+		if isHelpToolMessage(messages, idx, m) {
 			continue
 		}
 		content := m.Content
@@ -129,9 +184,10 @@ func ClearOldToolOutputs(messages []*schema.Message, cfg ToolClearConfig) (*Tool
 			handle = "archive://" + hex.EncodeToString(sum[:6])
 		}
 
+		lines := strings.Count(content, "\n") + 1
 		pointer := fmt.Sprintf(
-			"%s tool=%s call=%s chars=%d ref=%s — call read(%q) only if verbatim raw output is required]",
-			archivedOutputPrefix, toolName, callID, len(content), handle, handle,
+			"%s tool=%s call=%s bytes=%d lines=%d ref=%s — call read(%q) only if verbatim raw output is required]",
+			archivedOutputPrefix, toolName, callID, len(content), lines, handle, handle,
 		)
 		if len(pointer) >= len(content) {
 			continue

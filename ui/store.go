@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/LLLin000/AsterCore/vizui"
+	"github.com/LLLin000/AsterCore/vizui/chatfence"
 	"github.com/LLLin000/AsterUI/agent"
 	"github.com/egoist/mygo/ui"
 
@@ -80,6 +81,7 @@ type SubagentStatus struct {
 	Text         string
 	UpdatedAt    time.Time
 	Done         bool
+	IsError      bool
 }
 
 // CompactionDivider captures an inline 1px hairline compaction marker.
@@ -99,6 +101,7 @@ type TurnExt struct {
 	ToolMeta    map[string]ToolCallMeta // keyed by CallID / ToolCallID
 	Subagents   *ui.Signal[[]SubagentStatus]
 	Compactions *ui.Signal[[]CompactionDivider]
+	Artifacts   *ui.Signal[[]chatfence.MediaArtifact]
 	Cancelled   *ui.Signal[bool]
 	StartedAt   time.Time
 	FinishedAt  time.Time
@@ -141,6 +144,7 @@ type SessionHooks struct {
 	OnRemoveSteering func(idx int)
 	OnRemoveFollowUp func(idx int)
 	OnApproveSession func(interruptID string)
+	OnAnswerAskUser  func(interruptID, answer string)
 	OnDenyAndSteer   func(interruptID, feedback string)
 	OnRetryLast      func(prompt string)
 	OnRefreshList    func() ([]SessionMeta, error)
@@ -172,7 +176,9 @@ type ChatStore struct {
 	authStore       *auth.Store
 	skillsReg       *asternous.SkillsRegistry
 	mcpReg          *asternous.MCPRegistry
+	approvalMetaMu  sync.Mutex
 	approvalArmedAt map[string]time.Time
+	approvalForced  map[string]bool
 	lastPrompt      string
 	activeModelProv string
 
@@ -251,6 +257,7 @@ func NewChatStore() *ChatStore {
 		sceneCards:           make(map[string]*vizui.SceneCardState),
 		draftCards:           make(map[string]*DraftWidgetCardState),
 		approvalArmedAt:      make(map[string]time.Time),
+		approvalForced:       make(map[string]bool),
 		Turns:                ui.NewSignalFunc[[]*agent.TurnModel](nil, nil),
 		Input:                ui.NewSignal(""),
 		Streaming:            ui.NewSignal(false),
@@ -311,6 +318,7 @@ func (s *ChatStore) ensureTurnExtLocked(turnID string) *TurnExt {
 		ToolMeta:    make(map[string]ToolCallMeta),
 		Subagents:   ui.NewSignalFunc[[]SubagentStatus](nil, nil),
 		Compactions: ui.NewSignalFunc[[]CompactionDivider](nil, nil),
+		Artifacts:   ui.NewSignalFunc[[]chatfence.MediaArtifact](nil, nil),
 		Cancelled:   ui.NewSignal(false),
 		StartedAt:   time.Now(),
 		ThinkingMs:  ui.NewSignal[int64](0),
@@ -569,9 +577,9 @@ func (s *ChatStore) SetLastError(code, msg string) {
 // IsApprovalArmed reports whether interruptID has remained mounted for at least
 // ApproveArmDuration (500ms), guarding against accidental key-in-flight confirms.
 func (s *ChatStore) IsApprovalArmed(interruptID string, now time.Time) bool {
-	s.mu.Lock()
+	s.approvalMetaMu.Lock()
 	armedAt, ok := s.approvalArmedAt[interruptID]
-	s.mu.Unlock()
+	s.approvalMetaMu.Unlock()
 	if !ok {
 		return true
 	}
@@ -580,12 +588,94 @@ func (s *ChatStore) IsApprovalArmed(interruptID string, now time.Time) bool {
 
 // SetApprovalArmedAt allows deterministic unit testing of the 500ms arming delay.
 func (s *ChatStore) SetApprovalArmedAt(interruptID string, at time.Time) {
-	s.mu.Lock()
+	s.approvalMetaMu.Lock()
 	if s.approvalArmedAt == nil {
 		s.approvalArmedAt = make(map[string]time.Time)
 	}
 	s.approvalArmedAt[interruptID] = at
-	s.mu.Unlock()
+	s.approvalMetaMu.Unlock()
+}
+
+func (s *ChatStore) armApprovalIfUnset(interruptID string) {
+	if s == nil || interruptID == "" {
+		return
+	}
+	s.approvalMetaMu.Lock()
+	if s.approvalArmedAt == nil {
+		s.approvalArmedAt = make(map[string]time.Time)
+	}
+	if _, exists := s.approvalArmedAt[interruptID]; !exists {
+		s.approvalArmedAt[interruptID] = time.Now()
+	}
+	s.approvalMetaMu.Unlock()
+}
+
+func (s *ChatStore) clearApprovalMeta(interruptID string) {
+	if s == nil || interruptID == "" {
+		return
+	}
+	s.approvalMetaMu.Lock()
+	delete(s.approvalArmedAt, interruptID)
+	delete(s.approvalForced, interruptID)
+	s.approvalMetaMu.Unlock()
+}
+
+// SetApprovalForced records whether interruptID requires explicit per-action
+// confirmation (hiding "本会话允许" and refusing session grants).
+func (s *ChatStore) SetApprovalForced(interruptID string, forced bool) {
+	if s == nil || interruptID == "" {
+		return
+	}
+	s.approvalMetaMu.Lock()
+	if s.approvalForced == nil {
+		s.approvalForced = make(map[string]bool)
+	}
+	if forced {
+		s.approvalForced[interruptID] = true
+	} else {
+		delete(s.approvalForced, interruptID)
+	}
+	s.approvalMetaMu.Unlock()
+}
+
+// IsApprovalForced reports whether interruptID is an irreversible/destructive
+// action that forbids session-wide grants.
+func (s *ChatStore) IsApprovalForced(interruptID string) bool {
+	if s == nil || interruptID == "" {
+		return false
+	}
+	s.approvalMetaMu.Lock()
+	forced := s.approvalForced[interruptID]
+	s.approvalMetaMu.Unlock()
+	return forced
+}
+
+// isProtocolDocWriteURI reports whether uri targets a formal .asterml protocol
+// design document protected by ModeLab during live bench execution. Benchtop
+// domain URIs (pantry://, vivarium://, run://, timer://, calendar://,
+// gallery://, krt://, ui://, cfg://, eval://, ask_user://) are never blocked.
+func isProtocolDocWriteURI(uri string) bool {
+	u := strings.ToLower(strings.TrimSpace(uri))
+	if u == "" {
+		return false
+	}
+	if strings.HasPrefix(u, "asterml://") {
+		return true
+	}
+	if strings.HasPrefix(u, "vault://") {
+		path := strings.TrimPrefix(u, "vault://")
+		if idx := strings.IndexAny(path, "?#"); idx >= 0 {
+			path = path[:idx]
+		}
+		return strings.HasSuffix(path, ".asterml")
+	}
+	if strings.Contains(u, "://") {
+		return false
+	}
+	if idx := strings.IndexAny(u, "?#"); idx >= 0 {
+		u = u[:idx]
+	}
+	return strings.HasSuffix(u, ".asterml")
 }
 
 // RecordTurnUsage accumulates token & prompt-cache stats returned by Session.Send.
@@ -597,36 +687,74 @@ func (s *ChatStore) RecordTurnUsage(inputTokens, cachedTokens, outputTokens int)
 	s.Usage.Set(u)
 }
 
-// HydratePending restores a cross-process pending approval card returned by Session.PendingApproval().
+// HydratePending restores a pending approval card returned by Session.PendingApproval(),
+// deduplicating by InterruptID so live turns never spawn phantom duplicate bubbles.
 func (s *ChatStore) HydratePending(req *asternous.ApprovalReq) {
+	s.HydratePendingForTurn("", req)
+}
+
+// HydratePendingForTurn attaches or updates a pending approval card, preferring
+// an existing turn that already owns req.InterruptID (or matches turnID) before
+// falling back to a cross-process "restored-approval" turn.
+func (s *ChatStore) HydratePendingForTurn(turnID string, req *asternous.ApprovalReq) {
 	if req == nil || req.InterruptID == "" {
 		return
 	}
+	s.armApprovalIfUnset(req.InterruptID)
+	if req.ForceApproval {
+		s.SetApprovalForced(req.InterruptID, true)
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.approvalArmedAt == nil {
-		s.approvalArmedAt = make(map[string]time.Time)
-	}
-	if _, exists := s.approvalArmedAt[req.InterruptID]; !exists {
-		s.approvalArmedAt[req.InterruptID] = time.Now()
-	}
-	tm := s.ensureAssistantTurnLocked("restored-approval")
-	tm.Done.Set(true)
-	tm.Status.Set(agent.StatusWaiting)
-	tm.Approval.Set(&agent.ApprovalSpec{
+	modeLab := (s.ModeLab.Peek() || s.Settings.Peek().ModeLabShield) && isProtocolDocWriteURI(req.URI)
+	spec := &agent.ApprovalSpec{
 		InterruptID:  req.InterruptID,
 		URI:          req.URI,
 		ExpectedHash: req.ExpectedHash,
 		DiffPreview:  req.DiffPreview,
-		ModeLab:      s.ModeLab.Peek() || s.Settings.Peek().ModeLabShield,
-	})
+		ModeLab:      modeLab,
+	}
+
+	// 1. Deduplicate by InterruptID: update existing live turn in place.
+	for i := len(s.turnOrd) - 1; i >= 0; i-- {
+		tm := s.turns[s.turnOrd[i]]
+		if tm == nil || tm.Mine {
+			continue
+		}
+		if cur := tm.Approval.Peek(); cur != nil && cur.InterruptID == req.InterruptID {
+			tm.Done.Set(true)
+			tm.Status.Set(agent.StatusWaiting)
+			tm.Approval.Set(spec)
+			s.Streaming.Set(false)
+			return
+		}
+	}
+
+	// 2. If turnID matches an existing live assistant turn (e.g. finishTurn raced
+	//    ahead of BindBus EventApprovalRequired), attach directly to that turn.
+	if turnID != "" {
+		if tm := s.turns[turnID]; tm != nil && !tm.Mine {
+			tm.Done.Set(true)
+			tm.Status.Set(agent.StatusWaiting)
+			tm.Approval.Set(spec)
+			s.Streaming.Set(false)
+			return
+		}
+	}
+
+	// 3. Cross-process recovery (no live turn exists yet).
+	tm := s.ensureAssistantTurnLocked("restored-approval")
+	tm.Done.Set(true)
+	tm.Status.Set(agent.StatusWaiting)
+	tm.Approval.Set(spec)
+	s.Streaming.Set(false)
 }
 
 // ClearApproval removes the pending approval card on a turn after user decision.
 func (s *ChatStore) ClearApproval(interruptID string) {
+	s.clearApprovalMeta(interruptID)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	delete(s.approvalArmedAt, interruptID)
 	for _, id := range s.turnOrd {
 		tm := s.turns[id]
 		if tm == nil {

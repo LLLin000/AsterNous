@@ -69,7 +69,7 @@ func NewDefaultSchemeRegistry() *SchemeRegistry {
 		{Scheme: "cfg", Backing: "workspace", WriteTier: WriteTierApproval, ReadSupersede: true, Description: "AsterLab/AsterNous user configuration"},
 		{Scheme: "ledger", Backing: "ledger", WriteTier: WriteTierAuto, ReadSupersede: true, Description: "Session working memory (constraints, decisions, open questions)"},
 		{Scheme: "obj", Backing: "docengine", WriteTier: WriteTierReadOnly, ReadSupersede: true, Description: "Inspect specific scientific block/object in active notebook"},
-		{Scheme: "help", Backing: "runtime", WriteTier: WriteTierReadOnly, ReadSupersede: false, Description: "Progressive-disclosure action catalog (help://actions, help://actions/<domain>)"},
+		{Scheme: "help", Backing: "runtime", WriteTier: WriteTierReadOnly, ReadSupersede: false, Description: "Progressive-disclosure docs (help://cards[/<kind>], help://actions[/<domain>], help://uris)"},
 		{Scheme: "skill", Backing: "runtime", WriteTier: WriteTierReadOnly, ReadSupersede: false, Description: "On-demand SOP & workflow skill definitions"},
 		{Scheme: "agent", Backing: "runtime", WriteTier: WriteTierReadOnly, ReadSupersede: false, Description: "Delegated subagent structured outputs"},
 		{Scheme: "cmd", Backing: "docengine", WriteTier: WriteTierReadOnly, ReadSupersede: false, Description: "Discover deterministic astercmd/docengine commands"},

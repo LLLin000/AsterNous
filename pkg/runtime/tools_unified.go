@@ -91,7 +91,7 @@ func buildUnifiedTools(h *ScientificHarness, cfg HarnessConfig, effectiveHost *h
 		WorkspaceLedger: cfg.Workspace,
 		Skills:          reg,
 		MCP:             mcpReg,
-		SpillMaxByte:    16384,
+		SpillMaxByte:    12 * 1024,
 		Telemetry:       nil, // unified middleware owns telemetry
 	}
 	editTool := &EditTool{
@@ -104,10 +104,7 @@ func buildUnifiedTools(h *ScientificHarness, cfg HarnessConfig, effectiveHost *h
 		AutoApproveEdit: cfg.AutoApproveEdit,
 	}
 
-	readInfo, _ := readTool.Info(context.Background())
-	if readInfo != nil {
-		readInfo.Desc = "Unified pure-URL read over ALL AsterLab URIs: asterml://current/{raw|objects|graph|schedule|assess|outline}, obj://<id|?q=...>, ledger://{current|open_questions|decisions|evidence|constraints|facts}, vault://{relpath|index}, vivarium://..., pantry://..., calendar://..., timer://..., run://..., labguide://..., gallery://..., krt://..., ui://..., app://..., cfg://..., help://actions[/<domain>], reagent://..., skill://{index|<name>}, agent://<id>, cmd://{list|describe/<id>}, capability://search?q=..., scheme://index, source://search/{web|lit}?q=..., doi://..., pmid://..., pmc://..., rrid://..., pubchem://..., mcp://..., https://..."
-	}
+	readInfo := unifiedReadToolInfo(readTool)
 
 	editInfo := unifiedEditToolInfo()
 
@@ -123,11 +120,22 @@ func buildUnifiedTools(h *ScientificHarness, cfg HarnessConfig, effectiveHost *h
 		buildUnifiedEditTool(h, editTool, editInfo, cfg),
 		buildActTool(effectiveHost.Workspace),
 		buildEvalTool(cfg),
-		buildDelegateTool(h, cfg, readTool),
+		buildDelegateTool(h, cfg, readTool, readInfo),
 		buildAskUserTool(cfg.AskUserHandler),
 	}
 
 	return tools
+}
+
+func unifiedReadToolInfo(readTool *ReadTool) *schema.ToolInfo {
+	if readTool == nil {
+		readTool = &ReadTool{}
+	}
+	readInfo, _ := readTool.Info(context.Background())
+	if readInfo != nil {
+		readInfo.Desc = "Pure-URL read across AsterLab URIs: asterml://current/{raw|objects|graph|schedule|assess|outline}, obj://<id>, ledger://..., vault://..., vivarium://..., pantry://..., calendar://..., timer://..., run://..., krt://..., gallery://..., labguide://..., ui://..., cfg://..., reagent://..., help://{cards|actions|uris|edit}[/<topic>], skill://..., agent://..., scheme://index, source://search/{web|lit}?q=..., doi://, pmid://, pmc://, rrid://, pubchem://, mcp://, https://"
+	}
+	return readInfo
 }
 
 // isLegacyComputeAlias reports whether name is one of the 7 previously
@@ -488,36 +496,29 @@ func runUnifiedRead(ctx context.Context, h *ScientificHarness, rt *ReadTool, arg
 func unifiedEditToolInfo() *schema.ToolInfo {
 	return &schema.ToolInfo{
 		Name: "edit",
-		Desc: "Symmetric atomic edit across AsterLab URI schemes governed by SchemeRegistry + HarnessGate + Intent WAL with automatic post-write SciGraph diagnostics. Supports: (1) asterml:// / vault:// document edits (action='insert'|'update' or raw ops batch), (2) ledger://current state updates, and (3) workspace/app schemes (pantry://, vivarium://, calendar://, timer://, run://, gallery://, krt://, app://, cfg://).",
+		Desc: `Atomic edit for .asterml/Markdown (approval-gated) or ledger://current. Prefer edits:[{old_text,new_text,all?}] (old_text:"" appends), old_text/new_text shorthand, or hashline patch (PUT/CUT). See read("help://edit").`,
 		ParamsOneOf: schema.NewParamsOneOfByParams(map[string]*schema.ParameterInfo{
-			"action":          {Type: schema.String, Desc: "Optional mode: 'insert' | 'update' | 'ops' | 'ledger' (auto-inferred when omitted)"},
-			"uri":             {Type: schema.String, Desc: "Target URI (e.g. asterml://current, vault://exp.asterml, ledger://current, pantry://..., calendar://..., timer://..., app://..., cfg://...)"},
-			"expected_hash":   {Type: schema.String, Desc: "SHA-256 of current on-disk content (optional for ACI insert/update, workspace schemes, and ledger://current)"},
-			"idempotency_key": {Type: schema.String, Desc: "Unique idempotency key per edit intent"},
-			"kind":            {Type: schema.String, Desc: "For action='insert': step | param_table | checklist | timer | data_table | group_table | calculator | prose | plate | figure | attachment | subflow"},
-			"title":           {Type: schema.String, Desc: "For action='insert': human-readable component title"},
-			"step_id":         {Type: schema.String, Desc: "Optional enclosing step ID"},
-			"preset":          {Type: schema.String, Desc: "Optional component/Wave 3-6 preset name"},
-			"index":           {Type: schema.Integer, Desc: "Optional insertion index"},
-			"module_id":       {Type: schema.String, Desc: "For action='update': target module ID"},
-			"lab_action":      {Type: schema.String, Desc: "For action='update': lab.check | lab.param_actual | lab.plate_exclude | doc.append_note"},
-			"props":           {Type: schema.Object, Desc: "Component or subsystem fields for insert/update"},
-			"ops": {
+			"uri": {Type: schema.String, Desc: `Default "asterml://current"; also vault://<path>, ledger://current`},
+			"edits": {
 				Type: schema.Array,
-				Desc: "For raw ops or ledger://current edits: [{command_id, args, client_ref, anchor, replacement, target_block_id, field, value}]",
+				Desc: `Replace list [{old_text,new_text,all?}]; old_text:"" appends`,
 				ElemInfo: &schema.ParameterInfo{
 					Type: schema.Object,
 					SubParams: map[string]*schema.ParameterInfo{
-						"command_id":      {Type: schema.String},
-						"args":            {Type: schema.Object},
-						"client_ref":      {Type: schema.String},
-						"anchor":          {Type: schema.String},
-						"replacement":     {Type: schema.String},
-						"target_block_id": {Type: schema.String},
-						"field":           {Type: schema.String},
-						"value":           {Type: schema.String},
+						"old_text": {Type: schema.String},
+						"new_text": {Type: schema.String},
+						"all":      {Type: schema.Boolean},
 					},
 				},
+			},
+			"old_text":      {Type: schema.String, Desc: "Single-edit text to replace (empty appends)"},
+			"new_text":      {Type: schema.String, Desc: "Single-edit replacement/appended text"},
+			"patch":         {Type: schema.String, Desc: "Hashline patch (PUT N.=M:, PUT <N:, PUT >N:, PUT >$:, CUT N.=M)"},
+			"expected_hash": {Type: schema.String, Desc: "Optional expected SHA-256"},
+			"ops": {
+				Type:     schema.Array,
+				Desc:     "Optional ledger:// or legacy astercmd ops",
+				ElemInfo: &schema.ParameterInfo{Type: schema.Object},
 			},
 		}),
 	}
@@ -609,7 +610,25 @@ func buildUnifiedEditTool(h *ScientificHarness, et *EditTool, info *schema.ToolI
 				return &PendingWrite{ToolName: "edit", CallID: callID, ArgsJSON: argsJSON, BlockedOutput: out}, nil
 			}
 
-			// 2. ACI component insert / update route.
+			// 2. OMP Replace + Hashline Patch route for asterml:// and vault:// documents.
+			ompReq, isOMP, ompErr := isOMPEditRequest(argsJSON)
+			if ompErr != nil {
+				return nil, codedErr("INVALID_ARGS", "invalid OMP edit arguments: "+ompErr.Error(), `use edits:[{old_text,new_text,all?}], edits:[{append:"..."}], old_text/new_text, or patch; see read("help://edit")`)
+			}
+			if isOMP {
+				uri := strings.TrimSpace(ompReq.URI)
+				if uri == "" {
+					uri = "asterml://current"
+					ompReq.URI = uri
+				}
+				if h != nil && h.Schemes != nil {
+					unlock := h.Schemes.LockRewrite(uri)
+					defer unlock()
+				}
+				return prepareOMPEdit(et, callID, argsJSON, ompReq, cfg)
+			}
+
+			// 3. Legacy ACI component insert / update route (backward compatible).
 			act := strings.ToLower(strings.TrimSpace(probe.Action))
 			if act == "" {
 				if probe.Kind != "" && len(probe.Ops) == 0 {
@@ -644,7 +663,7 @@ func buildUnifiedEditTool(h *ScientificHarness, et *EditTool, info *schema.ToolI
 				}, nil
 			}
 
-			// 3. Raw hybrid / astercmd ops route.
+			// 4. Legacy raw hybrid / astercmd ops route.
 			if h != nil && h.Schemes != nil {
 				unlock := h.Schemes.LockRewrite(probe.URI)
 				defer unlock()
@@ -680,6 +699,9 @@ func buildUnifiedEditTool(h *ScientificHarness, et *EditTool, info *schema.ToolI
 					return "", err
 				}
 				return resp.ToModelResult().CompactJSON(), nil
+			}
+			if isOMPPending(pw) {
+				return commitOMPEdit(et, pw, cfg)
 			}
 			return commitRawEdit(et, pw)
 		},
@@ -806,13 +828,13 @@ type DelegateOutput struct {
 	URI           string   `json:"uri"`
 }
 
-func buildDelegateTool(h *ScientificHarness, cfg HarnessConfig, rt *ReadTool) LoopTool {
+func buildDelegateTool(h *ScientificHarness, cfg HarnessConfig, rt *ReadTool, readInfo *schema.ToolInfo) LoopTool {
 	info := &schema.ToolInfo{
 		Name: "delegate",
 		Desc: "Spawn an isolated read-only subagent (reusing the unified agent loop with child budget and read-only tools) to research literature, audit documents, or verify evidence without polluting the main conversation window. Returns structured JSON persisted at agent://<id>.",
 		ParamsOneOf: schema.NewParamsOneOfByParams(map[string]*schema.ParameterInfo{
-			"task":     {Type: schema.String, Required: true, Desc: "Focused read-only research/audit task"},
-			"max_steps":{Type: schema.Integer, Desc: "Optional child tool step budget (default 6, max 12)"},
+			"task":      {Type: schema.String, Required: true, Desc: "Focused read-only research/audit task"},
+			"max_steps": {Type: schema.Integer, Desc: "Optional child tool step budget (default 6, max 12)"},
 		}),
 	}
 	return LoopTool{
@@ -847,6 +869,8 @@ func buildDelegateTool(h *ScientificHarness, cfg HarnessConfig, rt *ReadTool) Lo
 				Skills:          h.Skills,
 				MCP:             h.MCP,
 				ReadTool:        rt,
+				ReadInfo:        readInfo,
+				Schemes:         h.Schemes,
 				ACI:             h.ACI,
 				Agents:          h.Agents,
 				Bus:             h.Bus,
@@ -873,6 +897,8 @@ type DelegateConfig struct {
 	Skills          *skills.Registry
 	MCP             *mcp.Registry
 	ReadTool        *ReadTool
+	ReadInfo        *schema.ToolInfo
+	Schemes         *SchemeRegistry
 	ACI             *aci.Service
 	Agents          *AgentStore
 	Bus             *control.EventBus
@@ -901,16 +927,23 @@ func RunDelegateSubagent(ctx context.Context, cfg DelegateConfig) (*DelegateOutp
 	childDoom := control.NewDoomLoopGuard(2)
 	rt := cfg.ReadTool
 	if rt == nil {
-		rt = &ReadTool{Router: cfg.Router, Skills: cfg.Skills, MCP: cfg.MCP, SpillMaxByte: 16384}
+		rt = &ReadTool{Router: cfg.Router, Skills: cfg.Skills, MCP: cfg.MCP, SpillMaxByte: 12 * 1024}
 	}
-	readInfo, _ := rt.Info(ctx)
+	readInfo := cfg.ReadInfo
+	if readInfo == nil {
+		readInfo = unifiedReadToolInfo(rt)
+	}
+	schemes := cfg.Schemes
+	if schemes == nil {
+		schemes = NewDefaultSchemeRegistry()
+	}
 	subTools := []LoopTool{
 		{
 			Name:     "read",
 			Info:     readInfo,
 			ReadOnly: true,
 			Run: func(ctx context.Context, _ string, argsJSON string) (string, error) {
-				return runUnifiedRead(ctx, &ScientificHarness{ACI: cfg.ACI, Agents: cfg.Agents}, rt, argsJSON)
+				return runUnifiedRead(ctx, &ScientificHarness{ACI: cfg.ACI, Agents: cfg.Agents, Schemes: schemes}, rt, argsJSON)
 			},
 		},
 	}

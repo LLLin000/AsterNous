@@ -74,19 +74,23 @@ func buildAskUserTool(handler AskUserHandler) LoopTool {
 			// Suspend turn cleanly via checkpoint so host UI renders the ask_user card.
 			preview, _ := json.Marshal(req)
 			return &PendingWrite{
-				ToolName:    "ask_user",
-				CallID:      callID,
-				ArgsJSON:    argsJSON,
-				URI:         "ask_user://prompt",
-				DiffPreview: string(preview),
+				ToolName:      "ask_user",
+				CallID:        callID,
+				ArgsJSON:      argsJSON,
+				URI:           "ask_user://prompt",
+				DiffPreview:   string(preview),
+				ForceApproval: true,
 			}, nil
 		},
 		CommitWrite: func(_ context.Context, pw *PendingWrite) (string, error) {
 			var req AskUserRequest
 			_ = json.Unmarshal([]byte(pw.ArgsJSON), &req)
-			ans := req.DefaultValue
+			ans := strings.TrimSpace(pw.UserAnswer)
+			if ans == "" {
+				ans = strings.TrimSpace(req.DefaultValue)
+			}
 			if ans == "" && len(req.Options) > 0 {
-				ans = req.Options[0]
+				ans = strings.TrimSpace(req.Options[0])
 			}
 			if ans == "" {
 				ans = "confirmed"

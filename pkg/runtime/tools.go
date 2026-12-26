@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -302,7 +303,7 @@ func (t *ReadTool) InvokableRun(ctx context.Context, argsJSON string, _ ...tool.
 	}
 
 	if strings.HasPrefix(req.URI, "help://") {
-		out, err := renderHelpActionsURI(req.URI)
+		out, err := RenderHelpURI(req.URI)
 		return out, t.Telemetry.record("read", argsJSON, start, err)
 	}
 
@@ -377,15 +378,33 @@ func (t *ReadTool) InvokableRun(ctx context.Context, argsJSON string, _ ...tool.
 	}
 
 	if strings.HasPrefix(req.URI, "asterml://") {
-		if strings.HasSuffix(req.URI, ".asterml") {
+		normURI := strings.TrimSuffix(strings.TrimSpace(req.URI), "/")
+		if normURI == "asterml://current" || strings.HasSuffix(normURI, ".asterml") {
 			req.URI = "asterml://current/raw"
+			normURI = req.URI
 		}
 		if t.Docs != nil {
 			out, err := t.Docs.Inspect(req.URI)
+			if err == nil && normURI == "asterml://current/raw" {
+				name := filepath.Base(t.Docs.Path())
+				if name == "" || name == "." {
+					name = "current.asterml"
+				}
+				rawSrc := StripHashlinePrefixes(out)
+				_, out = FormatHashlinesWithHeader(name, rawSrc)
+			}
 			return out, t.Telemetry.record("read", argsJSON, start, err)
 		}
 		if t.Doc == nil {
 			return "", t.Telemetry.record("read", argsJSON, start, fmt.Errorf("no active LiveDocument"))
+		}
+		if normURI == "asterml://current/raw" {
+			name := filepath.Base(t.Doc.Path)
+			if name == "" || name == "." {
+				name = "current.asterml"
+			}
+			_, out := FormatHashlinesWithHeader(name, t.Doc.Buffer)
+			return out, t.Telemetry.record("read", argsJSON, start, nil)
 		}
 		out, err := asterml.ReadURI(t.Doc.Buffer, req.URI)
 		return out, t.Telemetry.record("read", argsJSON, start, err)
@@ -425,8 +444,38 @@ func (t *ReadTool) InvokableRun(ctx context.Context, argsJSON string, _ ...tool.
 	if err != nil {
 		return "", t.Telemetry.record("read", argsJSON, start, err)
 	}
-	out, err := json.Marshal(rec)
+	out, err := marshalReadSourceRecord(req.URI, rec)
 	return string(out), t.Telemetry.recordSource("read", argsJSON, start, rec.SourceID, rec.Title, rec.URI, err)
+}
+
+func isEditableTextVaultURI(uri string) bool {
+	if !strings.HasPrefix(uri, "vault://") {
+		return false
+	}
+	clean := strings.ToLower(strings.SplitN(uri, "?", 2)[0])
+	switch filepath.Ext(clean) {
+	case ".asterml", ".md", ".markdown", ".txt", ".yaml", ".yml", ".json", ".csv", ".tsv":
+		return true
+	default:
+		return false
+	}
+}
+
+func marshalReadSourceRecord(uri string, rec *source.SourceRecord) ([]byte, error) {
+	if rec == nil || rec.Truncated || rec.Content == "" || len(rec.Content) > 8192 || !isEditableTextVaultURI(uri) {
+		return json.Marshal(rec)
+	}
+	tag, numbered := FormatHashlines(rec.Content)
+	type enrichedSourceRecord struct {
+		*source.SourceRecord
+		HashlineTag string `json:"hashline_tag,omitempty"`
+		Hashlines   string `json:"hashlines,omitempty"`
+	}
+	return json.Marshal(enrichedSourceRecord{
+		SourceRecord: rec,
+		HashlineTag:  tag,
+		Hashlines:    numbered,
+	})
 }
 
 // --- 2. calc ---

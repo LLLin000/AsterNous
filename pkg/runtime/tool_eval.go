@@ -260,10 +260,7 @@ func runEmbeddedJS(ctx context.Context, req evalRequest, vaultRoot string, polic
 		return string(b)
 	})
 
-	timeout := time.Duration(req.TimeoutSec) * time.Second
-	if timeout <= 0 || timeout > 30*time.Second {
-		timeout = 15 * time.Second
-	}
+	timeout := clampEmbeddedJSTimeout(req.TimeoutSec)
 	done := make(chan struct{})
 	go func() {
 		timer := time.NewTimer(timeout)
@@ -398,54 +395,108 @@ func mediaKindByExt(path string) string {
 	}
 }
 
-func snapshotMediaFiles(dir string) map[string]time.Time {
-	snap := map[string]time.Time{}
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		return snap
+const evalMediaMaxDepth = 4
+
+func clampEmbeddedJSTimeout(timeoutSec int) time.Duration {
+	if timeoutSec <= 0 {
+		return 15 * time.Second
 	}
-	for _, e := range entries {
-		if e.IsDir() || strings.HasPrefix(e.Name(), ".") {
-			continue
-		}
-		if mediaKindByExt(e.Name()) == "" {
-			continue
-		}
-		if info, err := e.Info(); err == nil {
-			snap[e.Name()] = info.ModTime()
-		}
+	timeout := time.Duration(timeoutSec) * time.Second
+	if timeout > 30*time.Second {
+		return 30 * time.Second
 	}
+	return timeout
+}
+
+type mediaFileSnap struct {
+	ModTime time.Time
+	Size    int64
+}
+
+func shouldSkipEvalMediaDir(name string) bool {
+	if name == "" {
+		return false
+	}
+	if strings.HasPrefix(name, ".") {
+		return true
+	}
+	switch strings.ToLower(name) {
+	case ".git", "node_modules", ".asterlab", "tool_out":
+		return true
+	default:
+		return false
+	}
+}
+
+func walkEvalMediaFiles(rootDir string, maxDepth int, fn func(relKey, absPath, kind string, info os.FileInfo)) {
+	if strings.TrimSpace(rootDir) == "" {
+		return
+	}
+	cleanRoot := filepath.Clean(rootDir)
+	_ = filepath.WalkDir(cleanRoot, func(path string, d os.DirEntry, err error) error {
+		if err != nil {
+			return nil
+		}
+		if path == cleanRoot {
+			return nil
+		}
+		rel, rerr := filepath.Rel(cleanRoot, path)
+		if rerr != nil {
+			return nil
+		}
+		relSlash := filepath.ToSlash(rel)
+		name := d.Name()
+		if d.IsDir() {
+			if shouldSkipEvalMediaDir(name) {
+				return filepath.SkipDir
+			}
+			depth := strings.Count(relSlash, "/") + 1
+			if maxDepth > 0 && depth > maxDepth {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if strings.HasPrefix(name, ".") {
+			return nil
+		}
+		kind := mediaKindByExt(name)
+		if kind == "" {
+			return nil
+		}
+		info, ierr := d.Info()
+		if ierr != nil {
+			return nil
+		}
+		fn(relSlash, path, kind, info)
+		return nil
+	})
+}
+
+func snapshotMediaFiles(dir string) map[string]mediaFileSnap {
+	snap := map[string]mediaFileSnap{}
+	walkEvalMediaFiles(dir, evalMediaMaxDepth, func(relKey, _ string, _ string, info os.FileInfo) {
+		snap[relKey] = mediaFileSnap{
+			ModTime: info.ModTime(),
+			Size:    info.Size(),
+		}
+	})
 	return snap
 }
 
-func detectNewMediaFiles(dir, vaultRoot string, before map[string]time.Time) []EvalArtifact {
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		return nil
-	}
+func detectNewMediaFiles(dir, vaultRoot string, before map[string]mediaFileSnap) []EvalArtifact {
 	var out []EvalArtifact
-	for _, e := range entries {
-		if e.IsDir() || strings.HasPrefix(e.Name(), ".") {
-			continue
+	walkEvalMediaFiles(dir, evalMediaMaxDepth, func(relKey, absPath, kind string, info os.FileInfo) {
+		prev, existed := before[relKey]
+		if existed && !info.ModTime().After(prev.ModTime) && info.Size() == prev.Size {
+			return
 		}
-		kind := mediaKindByExt(e.Name())
-		if kind == "" {
-			continue
-		}
-		info, err := e.Info()
-		if err != nil {
-			continue
-		}
-		prev, existed := before[e.Name()]
-		if existed && !info.ModTime().After(prev) {
-			continue
-		}
-		absPath := filepath.Join(dir, e.Name())
-		relPath := e.Name()
+		relPath := relKey
 		if vaultRoot != "" {
 			if absVault, err := filepath.Abs(vaultRoot); err == nil {
-				if r, err := filepath.Rel(absVault, absPath); err == nil {
-					relPath = filepath.ToSlash(r)
+				if absFile, err := filepath.Abs(absPath); err == nil {
+					if r, err := filepath.Rel(absVault, absFile); err == nil {
+						relPath = filepath.ToSlash(r)
+					}
 				}
 			}
 		}
@@ -455,7 +506,7 @@ func detectNewMediaFiles(dir, vaultRoot string, before map[string]time.Time) []E
 			Kind:     kind,
 			SizeByte: info.Size(),
 		})
-	}
+	})
 	sort.Slice(out, func(i, j int) bool { return out[i].RelPath < out[j].RelPath })
 	return out
 }

@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -64,16 +65,27 @@ func openAIMock(t *testing.T, hang bool, entered chan struct{}) *httptest.Server
 	}))
 }
 
-func waitFor(t *testing.T, what string, cond func() bool) {
+func waitForLocked(t *testing.T, mu *sync.Mutex, what string, cond func() bool) {
 	t.Helper()
 	deadline := time.Now().Add(10 * time.Second)
 	for time.Now().Before(deadline) {
-		if cond() {
+		mu.Lock()
+		ok := cond()
+		mu.Unlock()
+		if ok {
 			return
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
 	t.Fatalf("timeout waiting for %s", what)
+}
+
+func makeTestPostFn(mu *sync.Mutex) func(func()) {
+	return func(fn func()) {
+		mu.Lock()
+		defer mu.Unlock()
+		fn()
+	}
 }
 
 func anyTurnText(store *ChatStore, substr string) bool {
@@ -88,10 +100,12 @@ func anyTurnText(store *ChatStore, substr string) bool {
 func TestLiveControllerSendAndUsage(t *testing.T) {
 	srv := openAIMock(t, false, nil)
 	defer srv.Close()
+	var uiMu sync.Mutex
 	store := NewChatStore()
 	store.SetAPIKey("test-key")
 	ctrl := NewLiveController(store, ControllerConfig{
 		VaultRoot: t.TempDir(), SessionID: "test-send", DocID: "exp-01", Goal: "mock send",
+		PostFn: makeTestPostFn(&uiMu),
 	})
 	defer func() { _ = ctrl.Close() }()
 	st := DefaultSettings()
@@ -101,7 +115,7 @@ func TestLiveControllerSendAndUsage(t *testing.T) {
 		t.Fatalf("ApplySettings: %v", err)
 	}
 	ctrl.Send("say hello", nil)
-	waitFor(t, "streamed text delta", func() bool { return anyTurnText(store, "Hello live") })
+	waitForLocked(t, &uiMu, "streamed text delta", func() bool { return anyTurnText(store, "Hello live") })
 	done := make(chan struct{})
 	go func() { ctrl.Wait(); close(done) }()
 	select {
@@ -111,25 +125,28 @@ func TestLiveControllerSendAndUsage(t *testing.T) {
 		_ = afterWait
 		t.Fatal("controller goroutine did not finish")
 	}
+	waitForLocked(t, &uiMu, "streaming stops", func() bool { return !store.Streaming.Peek() })
+	uiMu.Lock()
 	u := store.Usage.Peek()
+	tr := store.Trace.Peek()
+	uiMu.Unlock()
 	if u.InputTokens != 123 || u.CachedTokens != 45 || u.OutputTokens != 7 {
 		t.Fatalf("usage = %+v, want input=123 cached=45 output=7", u)
 	}
-	tr := store.Trace.Peek()
 	if tr.TotalTurns < 1 || tr.CacheHitRate <= 0 {
 		t.Fatalf("trace = %+v, want turns>=1 hitrate>0", tr)
 	}
-	waitFor(t, "streaming stops", func() bool { return !store.Streaming.Peek() })
 }
 
 func TestLiveControllerApprovalAndCancel(t *testing.T) {
 	// No-key Send: informative error on a turn, no crash.
 	{
+		var uiMu2 sync.Mutex
 		s2 := NewChatStore()
-		c2 := NewLiveController(s2, ControllerConfig{VaultRoot: t.TempDir(), SessionID: "nokey"})
+		c2 := NewLiveController(s2, ControllerConfig{VaultRoot: t.TempDir(), SessionID: "nokey", PostFn: makeTestPostFn(&uiMu2)})
 		defer func() { _ = c2.Close() }()
 		c2.Send("hi", nil)
-		waitFor(t, "no-key error turn", func() bool {
+		waitForLocked(t, &uiMu2, "no-key error turn", func() bool {
 			for _, tm := range s2.Turns.Peek() {
 				if !tm.Mine && strings.Contains(tm.Error.Peek(), "API 密钥") {
 					return true
@@ -139,9 +156,10 @@ func TestLiveControllerApprovalAndCancel(t *testing.T) {
 		})
 	}
 	// Approval: RespondApproval without a session clears the card.
+	var uiMu sync.Mutex
 	store := NewChatStore()
 	store.HydratePending(&asternous.ApprovalReq{InterruptID: "int-42", URI: "vault://exp.asterml", DiffPreview: "--- a\n+++ b\n-x\n+y\n"})
-	ctrl := NewLiveController(store, ControllerConfig{VaultRoot: t.TempDir(), SessionID: "appr"})
+	ctrl := NewLiveController(store, ControllerConfig{VaultRoot: t.TempDir(), SessionID: "appr", PostFn: makeTestPostFn(&uiMu)})
 	defer func() { _ = ctrl.Close() }()
 	turns := store.Turns.Peek()
 	if len(turns) != 1 || turns[0].Approval.Peek() == nil {
@@ -182,7 +200,7 @@ func TestLiveControllerApprovalAndCancel(t *testing.T) {
 		_ = afterWait
 		t.Fatal("cancel did not finish goroutine")
 	}
-	waitFor(t, "streaming stops after cancel", func() bool { return !store.Streaming.Peek() })
+	waitForLocked(t, &uiMu, "streaming stops after cancel", func() bool { return !store.Streaming.Peek() })
 	if err := ctrl.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
@@ -204,6 +222,7 @@ func TestLiveControllerWave3A_LedgerSceneMutateRestoreAndEnvFallback(t *testing.
 		t.Fatal(err)
 	}
 
+	var uiMu1 sync.Mutex
 	store1 := NewChatStore()
 	ctrl1 := NewLiveController(store1, ControllerConfig{
 		VaultRoot: vault,
@@ -211,6 +230,7 @@ func TestLiveControllerWave3A_LedgerSceneMutateRestoreAndEnvFallback(t *testing.
 		DocID:     "exp-01",
 		Goal:      "wave3a",
 		DocPath:   docPath,
+		PostFn:    makeTestPostFn(&uiMu1),
 	})
 	st := DefaultSettings()
 	if err := ctrl1.ApplySettings(context.Background(), st); err != nil {
@@ -228,7 +248,7 @@ func TestLiveControllerWave3A_LedgerSceneMutateRestoreAndEnvFallback(t *testing.
 	}); err != nil {
 		t.Fatalf("OnUpsertLedger: %v", err)
 	}
-	waitFor(t, "ledger updated from bus", func() bool {
+	waitForLocked(t, &uiMu1, "ledger updated from bus", func() bool {
 		l := store1.Ledger.Peek()
 		return len(l) == 1 && l[0].Kind == asternous.StateCandidateOption
 	})
@@ -248,6 +268,7 @@ func TestLiveControllerWave3A_LedgerSceneMutateRestoreAndEnvFallback(t *testing.
 
 	// Restarted controller/store on same VaultRoot + SessionID + DocID + DocPath
 	// must immediately hydrate both Ledger and restored scenes.
+	var uiMu2 sync.Mutex
 	store2 := NewChatStore()
 	ctrl2 := NewLiveController(store2, ControllerConfig{
 		VaultRoot: vault,
@@ -255,6 +276,7 @@ func TestLiveControllerWave3A_LedgerSceneMutateRestoreAndEnvFallback(t *testing.
 		DocID:     "exp-01",
 		Goal:      "wave3a",
 		DocPath:   docPath,
+		PostFn:    makeTestPostFn(&uiMu2),
 	})
 	defer func() { _ = ctrl2.Close() }()
 	if err := ctrl2.ApplySettings(context.Background(), st); err != nil {
@@ -276,11 +298,15 @@ func TestLiveControllerLocalhostKeylessAndStreamIncludeUsage(t *testing.T) {
 		t.Setenv(k, "")
 	}
 
+	var srvMu sync.Mutex
 	var sawIncludeUsage bool
 	var sawAuthHeader string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		sawAuthHeader = r.Header.Get("Authorization")
+		authHdr := r.Header.Get("Authorization")
 		if r.URL.Path == "/v1/models" {
+			srvMu.Lock()
+			sawAuthHeader = authHdr
+			srvMu.Unlock()
 			_, _ = w.Write([]byte(`{"data":[]}`))
 			return
 		}
@@ -291,7 +317,10 @@ func TestLiveControllerLocalhostKeylessAndStreamIncludeUsage(t *testing.T) {
 			} `json:"stream_options"`
 		}
 		_ = json.NewDecoder(r.Body).Decode(&body)
+		srvMu.Lock()
+		sawAuthHeader = authHdr
 		sawIncludeUsage = body.StreamOptions.IncludeUsage
+		srvMu.Unlock()
 		w.Header().Set("Content-Type", "text/event-stream")
 		_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":\"local ok\"}}]}\n\n"))
 		_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]," + mockUsage + "}\n\n"))
@@ -310,9 +339,11 @@ func TestLiveControllerLocalhostKeylessAndStreamIncludeUsage(t *testing.T) {
 
 	// Replace 127.0.0.1 with localhost form to exercise keyless localhost connection + streaming usage.
 	localURL := strings.Replace(srv.URL, "127.0.0.1", "localhost", 1) + "/v1"
+	var uiMu sync.Mutex
 	store := NewChatStore()
 	ctrl := NewLiveController(store, ControllerConfig{
 		VaultRoot: t.TempDir(), SessionID: "local-keyless", DocID: "exp-local", Goal: "local llm",
+		PostFn: makeTestPostFn(&uiMu),
 	})
 	defer func() { _ = ctrl.Close() }()
 
@@ -325,14 +356,20 @@ func TestLiveControllerLocalhostKeylessAndStreamIncludeUsage(t *testing.T) {
 	if _, err := ctrl.TestConnection(context.Background(), st); err != nil {
 		t.Fatalf("TestConnection keyless localhost failed: %v", err)
 	}
-	if sawAuthHeader != "" {
-		t.Fatalf("expected empty Authorization header for keyless localhost, got %q", sawAuthHeader)
+	srvMu.Lock()
+	gotAuth := sawAuthHeader
+	srvMu.Unlock()
+	if gotAuth != "" {
+		t.Fatalf("expected empty Authorization header for keyless localhost, got %q", gotAuth)
 	}
 
 	ctrl.Send("hello local", nil)
-	waitFor(t, "local streamed response", func() bool { return anyTurnText(store, "local ok") })
+	waitForLocked(t, &uiMu, "local streamed response", func() bool { return anyTurnText(store, "local ok") })
 	ctrl.Wait()
-	if !sawIncludeUsage {
+	srvMu.Lock()
+	gotIncludeUsage := sawIncludeUsage
+	srvMu.Unlock()
+	if !gotIncludeUsage {
 		t.Fatal("expected stream_options.include_usage=true on OpenAI streaming request")
 	}
 

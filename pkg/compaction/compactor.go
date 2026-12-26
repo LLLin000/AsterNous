@@ -7,9 +7,20 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"time"
+	"unicode/utf8"
 
+	einomodel "github.com/cloudwego/eino/components/model"
 	"github.com/cloudwego/eino/schema"
 )
+
+// HandoffGenerator is the minimal LLM generation interface for Tier-1
+// LLM-assisted scientific handoff compaction. Any eino chat model satisfies it.
+type HandoffGenerator interface {
+	Generate(ctx context.Context, input []*schema.Message, opts ...einomodel.Option) (*schema.Message, error)
+}
+
+const defaultHandoffTimeout = 15 * time.Second
 
 // Invariant is a scientific or conversational fact that must survive compaction.
 type Invariant struct {
@@ -22,6 +33,12 @@ type Config struct {
 	MaxMessages int
 	KeepRecent  int
 	Summarizer  func(ctx context.Context, old []*schema.Message) (string, error)
+	// HandoffModel optionally enables Tier-1 LLM scientific handoff compaction
+	// via BuildScientificHandoffPrompt + VerifyIdentifierFidelity verification,
+	// falling back to Summarizer (DefaultScientificSummarizer) on error/timeout
+	// or identifier fidelity failure. When nil, deterministic compaction runs directly.
+	HandoffModel   HandoffGenerator
+	HandoffTimeout time.Duration
 }
 
 type CompactionResult struct {
@@ -29,6 +46,8 @@ type CompactionResult struct {
 	Anchored        []Invariant
 	SummarizedCount int
 	Report          FidelityReport
+	TierUsed        string // "none" | "handoff_llm" | "deterministic" | "deterministic_fallback"
+	FallbackReason  string
 }
 
 type FidelityReport struct {
@@ -54,6 +73,9 @@ func NewCompactor(config Config) *Compactor {
 	if config.Summarizer == nil {
 		config.Summarizer = DefaultScientificSummarizer
 	}
+	if config.HandoffTimeout <= 0 {
+		config.HandoffTimeout = defaultHandoffTimeout
+	}
 	return &Compactor{config: config}
 }
 
@@ -63,11 +85,13 @@ var (
 	timeRE     = regexp.MustCompile(`(?i)(?:\b(?:[01]?\d|2[0-3]):[0-5]\d\b|\bovernight\b)`)
 	doiRE      = regexp.MustCompile(`(?i)\b10\.\d{4,9}/[-._;()/:A-Za-z0-9]+`)
 	pmidRE     = regexp.MustCompile(`(?i)\bPMID[:\s]*\d{6,9}\b`)
-	catNoRE    = regexp.MustCompile(`(?i)\b(?:Cat\.?\s*#?|Catalog\s*#?|货号[:：]?)\s*[A-Za-z0-9][A-Za-z0-9._-]{2,24}`)
+	rridRE     = regexp.MustCompile(`(?i)\bRRID:\s*[A-Za-z]+_[A-Za-z0-9-]+\b`)
+	cageCodeRE = regexp.MustCompile(`\b(?:vivarium://cage/|cage[\s#:]+)?([CMRV]-\d{3,4})\b`)
+	catNoRE    = regexp.MustCompile(`(?i)(?:\b(?:Catalog\s*(?:No\.?|#|:)?|Cat(?:\.\s*(?:No\.?|#)?|\s*#))|货号[:：]?)\s*[A-Za-z0-9][A-Za-z0-9._-]{2,24}`)
 	blockIDRE  = regexp.MustCompile(`\b(?:blk|plate|calc|step|grp|draft)_[A-Za-z0-9_-]{2,40}\b|\b(?:blk|draft)-[A-Za-z0-9_-]{2,40}\b`)
 )
 
-// ExtractInvariants finds scientific identifiers (DOI, PMID, Cat#, BlockIDs),
+// ExtractInvariants finds scientific identifiers (DOI, PMID, RRID, CageCode, Cat#, BlockIDs),
 // quantities/concentrations, counts, and time constraints in message text,
 // preserving pinned invariants first and deduplicating by kind and value.
 func ExtractInvariants(messages []*schema.Message, pinned []Invariant) []Invariant {
@@ -97,6 +121,14 @@ func ExtractInvariants(messages []*schema.Message, pinned []Invariant) []Invaria
 		for _, match := range pmidRE.FindAllString(message.Content, -1) {
 			add(Invariant{Kind: "pmid", Value: match, Source: src})
 		}
+		for _, match := range rridRE.FindAllString(message.Content, -1) {
+			add(Invariant{Kind: "rrid", Value: match, Source: src})
+		}
+		for _, sub := range cageCodeRE.FindAllStringSubmatch(message.Content, -1) {
+			if len(sub) > 1 {
+				add(Invariant{Kind: "cage_code", Value: sub[1], Source: src})
+			}
+		}
 		for _, match := range catNoRE.FindAllString(message.Content, -1) {
 			add(Invariant{Kind: "catalog_no", Value: match, Source: src})
 		}
@@ -117,13 +149,13 @@ func ExtractInvariants(messages []*schema.Message, pinned []Invariant) []Invaria
 }
 
 // VerifyIdentifierFidelity performs verbatim verification strictly on scientific
-// identifiers (DOI, PMID, Cat#, quantities/concentrations, sample counts, BlockIDs)
+// identifiers (DOI, PMID, RRID, CageCode, Cat#, quantities/concentrations, sample counts, BlockIDs)
 // rather than arbitrary free-form prose, avoiding false-positive compaction retries.
 func VerifyIdentifierFidelity(required []Invariant, compacted []*schema.Message) FidelityReport {
 	filtered := make([]Invariant, 0, len(required))
 	for _, inv := range required {
 		switch strings.ToLower(inv.Kind) {
-		case "doi", "pmid", "catalog_no", "block_id", "quantity", "sample_count", "time_constraint":
+		case "doi", "pmid", "rrid", "cage_code", "catalog_no", "block_id", "quantity", "sample_count", "time_constraint":
 			filtered = append(filtered, inv)
 		}
 	}
@@ -152,7 +184,12 @@ func VerifyFidelity(required []Invariant, compacted []*schema.Message) FidelityR
 func (c *Compactor) Compact(ctx context.Context, messages []*schema.Message, pinned []Invariant) (*CompactionResult, error) {
 	anchored := ExtractInvariants(messages, pinned)
 	if len(messages) <= c.config.MaxMessages {
-		return &CompactionResult{Messages: messages, Anchored: anchored, Report: VerifyFidelity(anchored, messages)}, nil
+		return &CompactionResult{
+			Messages: messages,
+			Anchored: anchored,
+			Report:   VerifyFidelity(anchored, messages),
+			TierUsed: "none",
+		}, nil
 	}
 	keep := c.config.KeepRecent
 	if keep > len(messages) {
@@ -160,11 +197,8 @@ func (c *Compactor) Compact(ctx context.Context, messages []*schema.Message, pin
 	}
 	old := messages[:len(messages)-keep]
 	recent := messages[len(messages)-keep:]
-	summarizer := c.config.Summarizer
-	if summarizer == nil {
-		summarizer = DefaultScientificSummarizer
-	}
-	summary, err := summarizer(ctx, old)
+
+	summary, tierUsed, fallbackReason, err := c.runCompactionCascade(ctx, old, recent, anchored)
 	if err != nil {
 		return nil, err
 	}
@@ -208,7 +242,100 @@ func (c *Compactor) Compact(ctx context.Context, messages []*schema.Message, pin
 		Anchored:        anchored,
 		SummarizedCount: len(old),
 		Report:          VerifyFidelity(anchored, result),
+		TierUsed:        tierUsed,
+		FallbackReason:  fallbackReason,
 	}, nil
+}
+
+// runCompactionCascade executes the ordered compaction tiers:
+//  1. Tier 1 (when HandoffModel is configured): BuildScientificHandoffPrompt ->
+//     LLM Generate (bounded by HandoffTimeout) -> VerifyIdentifierFidelity check.
+//  2. Tier 2 (deterministic fallback / default): c.config.Summarizer
+//     (DefaultScientificSummarizer).
+func (c *Compactor) runCompactionCascade(
+	ctx context.Context,
+	old []*schema.Message,
+	recent []*schema.Message,
+	anchored []Invariant,
+) (summary string, tierUsed string, fallbackReason string, err error) {
+	if c.config.HandoffModel != nil {
+		cand, reason := c.tryLLMHandoff(ctx, old, recent, anchored)
+		if reason == "" && cand != "" {
+			return cand, "handoff_llm", "", nil
+		}
+		fallbackReason = reason
+	}
+	summarizer := c.config.Summarizer
+	if summarizer == nil {
+		summarizer = DefaultScientificSummarizer
+	}
+	summary, err = summarizer(ctx, old)
+	if err != nil {
+		return "", "", fallbackReason, err
+	}
+	if c.config.HandoffModel != nil {
+		return summary, "deterministic_fallback", fallbackReason, nil
+	}
+	return summary, "deterministic", "", nil
+}
+
+func (c *Compactor) tryLLMHandoff(
+	ctx context.Context,
+	old []*schema.Message,
+	recent []*schema.Message,
+	anchored []Invariant,
+) (summary string, fallbackReason string) {
+	timeout := c.config.HandoffTimeout
+	if timeout <= 0 {
+		timeout = defaultHandoffTimeout
+	}
+	tctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	handoffPrompt := BuildScientificHandoffPrompt(old, anchored)
+	var transcript strings.Builder
+	for i, m := range old {
+		if m == nil {
+			continue
+		}
+		role := string(m.Role)
+		if m.ToolName != "" {
+			role += "(" + m.ToolName + ")"
+		}
+		txt := strings.TrimSpace(m.Content)
+		if txt == "" {
+			continue
+		}
+		if len(txt) > 2048 {
+			txt = txt[:2048] + "...[truncated]"
+		}
+		fmt.Fprintf(&transcript, "[%d %s]: %s\n", i, role, txt)
+	}
+	input := []*schema.Message{
+		schema.SystemMessage(handoffPrompt),
+		schema.UserMessage("Session transcript to compact:\n" + transcript.String() + "\nProduce the 4-section scientific handoff summary now."),
+	}
+	reply, err := c.config.HandoffModel.Generate(tctx, input)
+	if err != nil {
+		if tctx.Err() == context.DeadlineExceeded {
+			return "", "handoff_timeout"
+		}
+		return "", "handoff_error: " + err.Error()
+	}
+	if reply == nil || strings.TrimSpace(reply.Content) == "" {
+		return "", "empty_handoff_output"
+	}
+	cand := strings.TrimSpace(reply.Content)
+	// Verify scientific identifier fidelity across summary + kept recent turns
+	// before accepting the LLM handoff; if any verbatim identifier was dropped,
+	// fall back to deterministic summarization.
+	checkMsgs := make([]*schema.Message, 0, len(recent)+1)
+	checkMsgs = append(checkMsgs, schema.SystemMessage(cand))
+	checkMsgs = append(checkMsgs, recent...)
+	if rep := VerifyIdentifierFidelity(anchored, checkMsgs); !rep.Passed {
+		return "", fmt.Sprintf("identifier_fidelity_failed: %d missing", len(rep.Missing))
+	}
+	return cand, ""
 }
 
 func totalMessageBytes(msgs []*schema.Message) int {
@@ -457,25 +584,329 @@ func PostCompactionReminder(res *CompactionResult) string {
 	)
 }
 
-// ReduceToolResult spills oversized content and returns a bounded notice and excerpt.
+// MaxToolLineBytes caps any single line inside a reduced tool excerpt so
+// minified JSON or giant CSV rows cannot blow out a single-line spill preview.
+const MaxToolLineBytes = 512
+
+// ToolReduceMeta captures exact byte/line recovery metadata for ReduceToolResultWithMeta.
+type ToolReduceMeta struct {
+	Reduced      string
+	Spilled      bool
+	Handle       string
+	TotalBytes   int
+	TotalLines   int
+	HeadLines    int
+	TailLines    int
+	ElidedLines  int
+	ElidedBytes  int
+	CappedLines  int
+	RecoveryHint string
+}
+
+func isHelpSpillExempt(toolName, content string) bool {
+	if strings.HasPrefix(strings.ToLower(strings.TrimSpace(toolName)), "help://") {
+		return true
+	}
+	trimmed := strings.TrimSpace(content)
+	if strings.HasPrefix(trimmed, "[help://") {
+		return true
+	}
+	if strings.HasPrefix(trimmed, "{") && strings.Contains(trimmed, "help://") {
+		var probe struct {
+			URI string `json:"uri"`
+		}
+		if json.Unmarshal([]byte(trimmed), &probe) == nil &&
+			strings.HasPrefix(strings.ToLower(strings.TrimSpace(probe.URI)), "help://") {
+			return true
+		}
+	}
+	return false
+}
+
+// truncateUTF8Prefix truncates s to at most maxBytes without splitting a multi-byte UTF-8 rune.
+func truncateUTF8Prefix(s string, maxBytes int) string {
+	if maxBytes <= 0 {
+		return ""
+	}
+	if len(s) <= maxBytes {
+		return s
+	}
+	n := maxBytes
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:n]
+}
+
+// truncateUTF8Suffix returns the last at most maxBytes of s on a valid UTF-8 rune boundary.
+func truncateUTF8Suffix(s string, maxBytes int) string {
+	if maxBytes <= 0 {
+		return ""
+	}
+	if len(s) <= maxBytes {
+		return s
+	}
+	start := len(s) - maxBytes
+	for start < len(s) && !utf8.RuneStart(s[start]) {
+		start++
+	}
+	return s[start:]
+}
+
+func capToolLine(line string, capBytes int) (string, bool) {
+	if capBytes <= 0 || len(line) <= capBytes {
+		return line, false
+	}
+	extra := len(line) - capBytes
+	suffix := fmt.Sprintf("... [+%d B]", extra)
+	if len(suffix) >= capBytes {
+		return truncateUTF8Prefix(line, capBytes), true
+	}
+	keep := capBytes - len(suffix)
+	// Recompute exact omitted bytes after reserving suffix room.
+	prefix := truncateUTF8Prefix(line, keep)
+	omitted := len(line) - len(prefix)
+	suffix = fmt.Sprintf("... [+%d B]", omitted)
+	if len(prefix)+len(suffix) > capBytes {
+		prefix = truncateUTF8Prefix(line, capBytes-len(suffix))
+	}
+	return prefix + suffix, true
+}
+
+// ReduceToolResult spills oversized content and returns a bounded head+tail
+// excerpt with 512 B per-line column cap and exact byte/line recovery metadata.
+// Progressive-disclosure help:// payloads are strictly exempt and returned verbatim.
 func ReduceToolResult(toolName, content string, maxBytes int, spillFn func(string) (string, error)) (reduced string, spilled bool, err error) {
-	if maxBytes < 0 || len(content) <= maxBytes {
-		return content, false, nil
-	}
-	if spillFn == nil {
-		return "", false, fmt.Errorf("spill function is required for oversized %s result", toolName)
-	}
-	handle, err := spillFn(content)
+	meta, err := ReduceToolResultWithMeta(toolName, content, maxBytes, spillFn)
 	if err != nil {
 		return "", false, err
 	}
-	notice := fmt.Sprintf("[%s result spilled to %s; excerpt follows]\n", toolName, handle)
+	return meta.Reduced, meta.Spilled, nil
+}
+
+// ReduceToolResultWithMeta performs head+tail middle elision with a 512 B/line
+// column cap, exempts help:// content, and returns structured recovery metadata.
+func ReduceToolResultWithMeta(toolName, content string, maxBytes int, spillFn func(string) (string, error)) (*ToolReduceMeta, error) {
+	totalLines := strings.Count(content, "\n") + 1
+	meta := &ToolReduceMeta{
+		Reduced:    content,
+		TotalBytes: len(content),
+		TotalLines: totalLines,
+	}
+	if isHelpSpillExempt(toolName, content) || maxBytes < 0 || len(content) <= maxBytes {
+		return meta, nil
+	}
+	if spillFn == nil {
+		return nil, fmt.Errorf("spill function is required for oversized %s result", toolName)
+	}
+	handle, err := spillFn(content)
+	if err != nil {
+		return nil, err
+	}
+	meta.Spilled = true
+	meta.Handle = handle
+
+	notice := fmt.Sprintf("[%s result spilled to %s (%d bytes, %d lines)]\n", toolName, handle, len(content), totalLines)
 	if len(notice) >= maxBytes {
-		return notice[:maxBytes], true, nil
+		meta.Reduced = truncateUTF8Prefix(notice, maxBytes)
+		meta.ElidedLines = totalLines
+		meta.ElidedBytes = len(content)
+		meta.RecoveryHint = fmt.Sprintf("read(%q)", handle)
+		return meta, nil
 	}
+
 	remaining := maxBytes - len(notice)
-	if remaining > len(content) {
-		remaining = len(content)
+	lines := strings.Split(content, "\n")
+
+	// Single-line or 2-line giant payload (e.g. minified JSON): head+tail slice
+	// capped so no displayed line exceeds MaxToolLineBytes and total <= maxBytes.
+	if len(lines) < 3 {
+		marker := fmt.Sprintf("\n... [elided %%d bytes; read(%q) for full output] ...\n", handle)
+		shortMarker := "...[elided]..."
+		maxLineSlice := MaxToolLineBytes / 2
+		// Check if full marker fits with at least 16 bytes of head+tail content.
+		testMarker := fmt.Sprintf(marker, len(content))
+		useMarker := testMarker
+		if len(useMarker)+16 > remaining {
+			useMarker = shortMarker
+		}
+		if len(useMarker) >= remaining {
+			sliceBudget := remaining
+			if sliceBudget > MaxToolLineBytes {
+				sliceBudget = MaxToolLineBytes
+			}
+			head := truncateUTF8Prefix(content, sliceBudget)
+			meta.HeadLines = 1
+			meta.ElidedBytes = len(content) - len(head)
+			if len(content) > MaxToolLineBytes {
+				meta.CappedLines = 1
+			}
+			meta.RecoveryHint = fmt.Sprintf("read(%q)", handle)
+			meta.Reduced = notice + head
+			return meta, nil
+		}
+		avail := remaining - len(useMarker)
+		headLen := (avail + 1) / 2
+		tailLen := avail - headLen
+		if headLen > maxLineSlice {
+			headLen = maxLineSlice
+		}
+		if tailLen > maxLineSlice {
+			tailLen = maxLineSlice
+		}
+		head := truncateUTF8Prefix(content, headLen)
+		tail := truncateUTF8Suffix(content, tailLen)
+		elidedBytes := len(content) - len(head) - len(tail)
+		if elidedBytes < 0 {
+			elidedBytes = 0
+		}
+		finalMarker := useMarker
+		if useMarker == testMarker {
+			finalMarker = fmt.Sprintf(marker, elidedBytes)
+		}
+		combined := notice + head + finalMarker + tail
+		if len(combined) > maxBytes {
+			// Re-trim tail slightly if digit count changed marker length.
+			excess := len(combined) - maxBytes
+			if len(tail) > excess {
+				tail = truncateUTF8Suffix(tail, len(tail)-excess)
+			} else {
+				tail = ""
+			}
+			combined = notice + head + finalMarker + tail
+			if len(combined) > maxBytes {
+				combined = truncateUTF8Prefix(combined, maxBytes)
+			}
+		}
+		meta.HeadLines = 1
+		meta.TailLines = 1
+		meta.ElidedBytes = elidedBytes
+		if len(lines[0]) > MaxToolLineBytes || (len(lines) == 2 && len(lines[1]) > MaxToolLineBytes) {
+			meta.CappedLines = len(lines)
+		}
+		meta.RecoveryHint = fmt.Sprintf("read(%q)", handle)
+		meta.Reduced = combined
+		return meta, nil
 	}
-	return notice + content[:remaining], true, nil
+
+	// Multi-line head+tail middle elision with 512 B per-line column cap.
+	// Reserve budget for the middle elision marker with exact line-range recovery hint.
+	sampleHint := fmt.Sprintf("%s#lines=%d-%d", handle, totalLines, totalLines)
+	sampleMarker := fmt.Sprintf("\n... [%d lines / %d bytes elided; recover via read(%q)] ...\n", totalLines, len(content), sampleHint)
+	compactMarker := "\n... [elided] ...\n"
+	markerReserve := len(sampleMarker)
+	useCompactMarker := false
+	if markerReserve+32 > remaining {
+		markerReserve = len(compactMarker)
+		useCompactMarker = true
+	}
+	if markerReserve >= remaining {
+		meta.Reduced = truncateUTF8Prefix(notice+content, maxBytes)
+		meta.RecoveryHint = fmt.Sprintf("read(%q)", handle)
+		return meta, nil
+	}
+
+	excerptBudget := remaining - markerReserve
+	headBudget := (excerptBudget * 55) / 100
+	tailBudget := excerptBudget - headBudget
+
+	var headOut []string
+	headUsed := 0
+	capped := 0
+	for i := 0; i < len(lines); i++ {
+		cl, wasCap := capToolLine(lines[i], MaxToolLineBytes)
+		add := len(cl)
+		if len(headOut) > 0 {
+			add++ // '\n'
+		}
+		if headUsed+add > headBudget {
+			if len(headOut) == 0 && headBudget > 0 {
+				cl = truncateUTF8Prefix(cl, headBudget)
+				headOut = append(headOut, cl)
+				headUsed += len(cl)
+				if wasCap || len(cl) < len(lines[i]) {
+					capped++
+				}
+			}
+			break
+		}
+		headOut = append(headOut, cl)
+		headUsed += add
+		if wasCap {
+			capped++
+		}
+	}
+
+	var tailRev []string
+	tailUsed := 0
+	minTailIdx := len(headOut)
+	for i := len(lines) - 1; i >= minTailIdx; i-- {
+		cl, wasCap := capToolLine(lines[i], MaxToolLineBytes)
+		add := len(cl)
+		if len(tailRev) > 0 {
+			add++ // '\n'
+		}
+		if tailUsed+add > tailBudget {
+			if len(tailRev) == 0 && tailBudget > 0 {
+				cl = truncateUTF8Prefix(cl, tailBudget)
+				tailRev = append(tailRev, cl)
+				tailUsed += len(cl)
+				if wasCap || len(cl) < len(lines[i]) {
+					capped++
+				}
+			}
+			break
+		}
+		tailRev = append(tailRev, cl)
+		tailUsed += add
+		if wasCap {
+			capped++
+		}
+	}
+
+	// Reverse tailRev into chronological order.
+	for i, j := 0, len(tailRev)-1; i < j; i, j = i+1, j-1 {
+		tailRev[i], tailRev[j] = tailRev[j], tailRev[i]
+	}
+
+	headCount := len(headOut)
+	tailCount := len(tailRev)
+	elidedLines := totalLines - headCount - tailCount
+	if elidedLines < 0 {
+		elidedLines = 0
+	}
+	elidedBytes := 0
+	for i := headCount; i < len(lines)-tailCount; i++ {
+		elidedBytes += len(lines[i]) + 1
+	}
+
+	firstElidedLine := headCount + 1
+	lastElidedLine := totalLines - tailCount
+	recoveryHint := fmt.Sprintf("%s#lines=%d-%d", handle, firstElidedLine, lastElidedLine)
+	if elidedLines == 0 {
+		recoveryHint = handle
+	}
+
+	headText := strings.Join(headOut, "\n")
+	tailText := strings.Join(tailRev, "\n")
+	var midMarker string
+	if useCompactMarker {
+		midMarker = compactMarker
+	} else {
+		midMarker = fmt.Sprintf("\n... [%d lines / %d bytes elided; recover via read(%q)] ...\n", elidedLines, elidedBytes, recoveryHint)
+	}
+
+	out := notice + headText + midMarker + tailText
+	if len(out) > maxBytes {
+		out = truncateUTF8Prefix(out, maxBytes)
+	}
+
+	meta.Reduced = out
+	meta.HeadLines = headCount
+	meta.TailLines = tailCount
+	meta.ElidedLines = elidedLines
+	meta.ElidedBytes = elidedBytes
+	meta.CappedLines = capped
+	meta.RecoveryHint = recoveryHint
+	return meta, nil
 }

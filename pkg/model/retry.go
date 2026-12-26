@@ -4,17 +4,30 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
+	"math/rand/v2"
 	"net"
+	"net/http"
+	"strconv"
+	"strings"
 	"time"
 
 	einomodel "github.com/cloudwego/eino/components/model"
 	"github.com/cloudwego/eino/schema"
 )
 
+const defaultMaxRetryAfter = 60 * time.Second
+
 type RetryConfig struct {
 	MaxAttempts    int
 	InitialBackoff time.Duration
 	MaxBackoff     time.Duration
+	// MaxRetryAfter caps server-supplied Retry-After / x-ratelimit-reset* delays
+	// (defaults to 60s when <= 0).
+	MaxRetryAfter time.Duration
+	// JitterRand optionally returns a float in [0, 1) to scale exponential backoff
+	// into the 75–100% range (defaults to math/rand/v2.Float64).
+	JitterRand func() float64
 }
 
 func (c RetryConfig) withDefaults() RetryConfig {
@@ -30,7 +43,137 @@ func (c RetryConfig) withDefaults() RetryConfig {
 	if c.InitialBackoff > c.MaxBackoff {
 		c.InitialBackoff = c.MaxBackoff
 	}
+	if !(c.MaxRetryAfter > 0) {
+		c.MaxRetryAfter = defaultMaxRetryAfter
+	}
 	return c
+}
+
+// ParseRetryAfterHeader parses standard provider rate-limit wait headers in
+// priority order: retry-after-ms, Retry-After (seconds or HTTP-date), and
+// x-ratelimit-reset* / anthropic-ratelimit-*-reset (Go duration, RFC3339,
+// epoch seconds, or plain seconds). Negative durations clamp to 0; parsed
+// durations are capped at defaultMaxRetryAfter (60s).
+func ParseRetryAfterHeader(h http.Header, now time.Time) time.Duration {
+	if h == nil {
+		return 0
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	clamp := func(d time.Duration) time.Duration {
+		if d <= 0 {
+			return 0
+		}
+		if d > defaultMaxRetryAfter {
+			return defaultMaxRetryAfter
+		}
+		return d
+	}
+
+	// 1. retry-after-ms (Anthropic / OpenAI high-resolution backoff header)
+	if v := strings.TrimSpace(h.Get("retry-after-ms")); v != "" {
+		if ms, err := strconv.ParseFloat(v, 64); err == nil && !math.IsNaN(ms) && !math.IsInf(ms, 0) {
+			return clamp(time.Duration(ms * float64(time.Millisecond)))
+		}
+	}
+
+	// 2. Standard Retry-After (integer/float seconds or HTTP-date)
+	if v := strings.TrimSpace(h.Get("Retry-After")); v != "" {
+		if secs, err := strconv.ParseFloat(v, 64); err == nil && !math.IsNaN(secs) && !math.IsInf(secs, 0) {
+			return clamp(time.Duration(secs * float64(time.Second)))
+		}
+		if t, err := http.ParseTime(v); err == nil {
+			return clamp(t.Sub(now))
+		}
+	}
+
+	// 3. x-ratelimit-reset* / anthropic-ratelimit-*-reset headers
+	resetHeaders := []string{
+		"x-ratelimit-reset-requests",
+		"x-ratelimit-reset-tokens",
+		"x-ratelimit-reset",
+		"anthropic-ratelimit-tokens-reset",
+		"anthropic-ratelimit-requests-reset",
+	}
+	var best time.Duration
+	for _, key := range resetHeaders {
+		v := strings.TrimSpace(h.Get(key))
+		if v == "" {
+			continue
+		}
+		if d, ok := parseRateLimitResetValue(v, now); ok && d > best {
+			best = d
+		}
+	}
+	return clamp(best)
+}
+
+func parseRateLimitResetValue(v string, now time.Time) (time.Duration, bool) {
+	// Go duration strings like "250ms", "1.5s", "1m30s"
+	if d, err := time.ParseDuration(v); err == nil {
+		return d, true
+	}
+	// RFC3339 / RFC3339Nano timestamps
+	if t, err := time.Parse(time.RFC3339Nano, v); err == nil {
+		return t.Sub(now), true
+	}
+	if t, err := time.Parse(time.RFC3339, v); err == nil {
+		return t.Sub(now), true
+	}
+	// Numeric: either Unix epoch seconds (> 1e9) or relative seconds
+	if f, err := strconv.ParseFloat(v, 64); err == nil && !math.IsNaN(f) && !math.IsInf(f, 0) {
+		if f >= 1_000_000_000 {
+			sec := int64(f)
+			nsec := int64((f - float64(sec)) * float64(time.Second))
+			return time.Unix(sec, nsec).Sub(now), true
+		}
+		return time.Duration(f * float64(time.Second)), true
+	}
+	return 0, false
+}
+
+// IsContextOverflowError reports whether err represents a provider context-length
+// or payload-size overflow (typically HTTP 400 or 413) that can be recovered by
+// stripping the failed turn and running forced compaction.
+func IsContextOverflowError(err error) bool {
+	if err == nil {
+		return false
+	}
+	body := ""
+	var apiErr *APIError
+	if errors.As(err, &apiErr) {
+		if apiErr.StatusCode == 413 {
+			return true
+		}
+		if apiErr.StatusCode != 400 && apiErr.StatusCode != 422 {
+			return false
+		}
+		body = strings.ToLower(apiErr.Body)
+	} else {
+		body = strings.ToLower(err.Error())
+	}
+	needles := []string{
+		"context_length_exceeded",
+		"maximum context length",
+		"context window",
+		"prompt is too long",
+		"input is too long",
+		"too many tokens",
+		"token limit",
+		"exceeds the model's maximum",
+		"exceed_context_size",
+		"reduce the length of the messages",
+		"request too large",
+		"payload too large",
+		"context length",
+	}
+	for _, n := range needles {
+		if strings.Contains(body, n) {
+			return true
+		}
+	}
+	return false
 }
 
 func retryableError(err error) bool {
@@ -52,21 +195,44 @@ func retryableError(err error) bool {
 }
 
 func backoffFor(cfg RetryConfig, attempt int, err error) time.Duration {
+	cfg = cfg.withDefaults()
 	var apiErr *APIError
 	if errors.As(err, &apiErr) && apiErr.RetryAfter > 0 {
-		return apiErr.RetryAfter
+		d := apiErr.RetryAfter
+		if cfg.MaxRetryAfter > 0 && d > cfg.MaxRetryAfter {
+			d = cfg.MaxRetryAfter
+		}
+		return d
 	}
 	d := cfg.InitialBackoff
 	for range attempt - 1 {
 		d *= 2
-		if d > cfg.MaxBackoff {
-			return cfg.MaxBackoff
+		if d >= cfg.MaxBackoff {
+			d = cfg.MaxBackoff
+			break
 		}
 	}
 	if d > cfg.MaxBackoff {
 		d = cfg.MaxBackoff
 	}
-	return d
+	// Apply 75–100% random jitter (Anthropic/OMP-style backoff spread).
+	r := 0.0
+	if cfg.JitterRand != nil {
+		r = cfg.JitterRand()
+	} else {
+		r = rand.Float64()
+	}
+	if r < 0 {
+		r = 0
+	} else if r > 1 {
+		r = 1
+	}
+	factor := 0.75 + 0.25*r
+	jittered := time.Duration(float64(d) * factor)
+	if jittered <= 0 && d > 0 {
+		return 1
+	}
+	return jittered
 }
 
 func waitBackoff(ctx context.Context, d time.Duration) error {

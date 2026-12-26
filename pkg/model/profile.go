@@ -2,16 +2,42 @@ package model
 
 import "strings"
 
+// DefaultCompactionTokenCeiling caps default compaction thresholds for 1M-class
+// context windows so sessions compact before degrading into the 800K+ tail.
+const DefaultCompactionTokenCeiling = 690_000
+
 // ModelProfile selects per-model harness scaffolding (design §5): strong
 // reasoning models get no step-by-step reminders; smaller/shorter-context
 // models compact earlier.
 type ModelProfile struct {
-	Name                  string
-	Dialect               Dialect
-	ContextWindow         int
-	ThinkingEffort        string // "off" | "low" | "medium" | "high"
-	CompactThresholdRatio float64
-	InjectStepReminder    bool
+	Name                   string
+	Dialect                Dialect
+	ContextWindow          int
+	ThinkingEffort         string // "off" | "low" | "medium" | "high"
+	CompactThresholdRatio  float64
+	CompactThresholdTokens int // optional explicit token cap; 0 derives from ratio & 690K ceiling
+	InjectStepReminder     bool
+}
+
+// EffectiveCompactionThreshold returns the effective outbound token threshold
+// for compaction, combining CompactThresholdRatio, optional CompactThresholdTokens,
+// and the 690,000-token ceiling for 1M-class context windows.
+func (p ModelProfile) EffectiveCompactionThreshold() int {
+	if p.ContextWindow <= 0 {
+		return 0
+	}
+	ratio := p.CompactThresholdRatio
+	if ratio <= 0 {
+		ratio = 0.65
+	}
+	limit := int(float64(p.ContextWindow) * ratio)
+	if p.CompactThresholdTokens > 0 && (limit <= 0 || p.CompactThresholdTokens < limit) {
+		limit = p.CompactThresholdTokens
+	}
+	if p.ContextWindow >= 1_000_000 && limit > DefaultCompactionTokenCeiling {
+		limit = DefaultCompactionTokenCeiling
+	}
+	return limit
 }
 
 // DefaultProfile returns sensible defaults for a model name within a dialect.
@@ -51,9 +77,14 @@ func DefaultProfile(dialect Dialect, modelName string) ModelProfile {
 	case small:
 		ratio = 0.65
 	case ctx >= 1000000:
-		ratio = 0.80
+		ratio = 0.69
 	case ctx >= 200000:
 		ratio = 0.75
+	}
+
+	threshTokens := int(float64(ctx) * ratio)
+	if ctx >= 1_000_000 && threshTokens > DefaultCompactionTokenCeiling {
+		threshTokens = DefaultCompactionTokenCeiling
 	}
 
 	effort := "medium"
@@ -65,11 +96,12 @@ func DefaultProfile(dialect Dialect, modelName string) ModelProfile {
 	}
 
 	return ModelProfile{
-		Name:                  name,
-		Dialect:               dialect,
-		ContextWindow:         ctx,
-		ThinkingEffort:        effort,
-		CompactThresholdRatio: ratio,
-		InjectStepReminder:    !strong,
+		Name:                   name,
+		Dialect:                dialect,
+		ContextWindow:          ctx,
+		ThinkingEffort:         effort,
+		CompactThresholdRatio:  ratio,
+		CompactThresholdTokens: threshTokens,
+		InjectStepReminder:     !strong,
 	}
 }

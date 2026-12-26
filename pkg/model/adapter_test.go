@@ -181,8 +181,8 @@ func TestAnthropicPromptCache(t *testing.T) {
 		t.Fatalf("last tool=%v", tools[1])
 	}
 	u := msg.ResponseMeta.Usage
-	if u.PromptTokenDetails.CachedTokens != 11 || u.PromptTokenDetails.CacheWriteTokens != 3 {
-		t.Fatalf("cached=%+v", u.PromptTokenDetails)
+	if u.PromptTokens != 19 || u.TotalTokens != 21 || u.PromptTokenDetails.CachedTokens != 11 || u.PromptTokenDetails.CacheWriteTokens != 3 {
+		t.Fatalf("usage=%+v want prompt=19 total=21 cached=11 write=3", u)
 	}
 
 	// Disabled: plain string system, no cache_control on tools.
@@ -223,6 +223,9 @@ func TestAnthropicStreamCacheTokens(t *testing.T) {
 			t.Fatal(e)
 		}
 		chunks = append(chunks, m)
+	}
+	if chunks[0].ResponseMeta.Usage.PromptTokens != 14 {
+		t.Fatalf("message_start PromptTokens=%d want 14 (5+7+2)", chunks[0].ResponseMeta.Usage.PromptTokens)
 	}
 	got, e := schema.ConcatMessages(chunks)
 	if e != nil {
@@ -310,7 +313,7 @@ func TestDefaultProfile(t *testing.T) {
 	}{
 		{DialectAnthropic, "claude-opus-4-1", 200000, 0.75, "high", false},
 		{DialectAnthropic, "claude-haiku-3-5", 200000, 0.65, "low", true},
-		{DialectGemini, "gemini-2.5-pro", 1000000, 0.80, "medium", true},
+		{DialectGemini, "gemini-2.5-pro", 1000000, 0.69, "medium", true},
 		{DialectOpenAI, "gpt-4o-mini", 128000, 0.65, "low", true},
 		{DialectOpenAI, "gpt-5", 400000, 0.75, "high", false},
 		{DialectOpenAI, "unknown-model", 128000, 0.65, "medium", true},
@@ -323,6 +326,15 @@ func TestDefaultProfile(t *testing.T) {
 	}
 	if p := DefaultProfile(DialectOpenAI, ""); p.Name != string(DialectOpenAI) {
 		t.Fatalf("empty-name profile=%+v", p)
+	}
+	// Verify 690K ceiling holds even for 1M and 2M context windows.
+	p1m := DefaultProfile(DialectGemini, "gemini-2.5-pro")
+	if got := p1m.EffectiveCompactionThreshold(); got != DefaultCompactionTokenCeiling {
+		t.Fatalf("1M EffectiveCompactionThreshold=%d want %d", got, DefaultCompactionTokenCeiling)
+	}
+	p2m := ModelProfile{ContextWindow: 2_000_000, CompactThresholdRatio: 0.80}
+	if got := p2m.EffectiveCompactionThreshold(); got != DefaultCompactionTokenCeiling {
+		t.Fatalf("2M EffectiveCompactionThreshold=%d want %d", got, DefaultCompactionTokenCeiling)
 	}
 }
 
@@ -421,5 +433,230 @@ func TestOpenAIExtraBodyReasoningAndCost(t *testing.T) {
 	}
 	if conc.ReasoningContent != "step" || conc.Content != "ok" || conc.Extra["cost_usd"] != 0.000012 || conc.ResponseMeta.Usage.PromptTokenDetails.CachedTokens != 40 {
 		t.Fatalf("concat=%+v extra=%+v", conc, conc.Extra)
+	}
+}
+
+func TestAnthropicFourBreakpointAllocatorAndDecimation(t *testing.T) {
+	a, err := NewAdapter(Config{
+		Dialect:           DialectAnthropic,
+		BaseURL:           "https://api.anthropic.com/v1",
+		Model:             "claude-sonnet-4-5",
+		EnablePromptCache: true,
+		PromptCacheTTL:    "1h",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	boundRaw, err := a.WithTools(cacheTools())
+	if err != nil {
+		t.Fatal(err)
+	}
+	bound := boundRaw.(*Adapter)
+
+	// Build 19 non-system messages (indices 0..18).
+	// Expect breakpoints on: system (1), last tool (1), messages[15] (decimation anchor i%15==0), messages[18] (last) = 4 total.
+	msgs := []*schema.Message{schema.SystemMessage("L0 static system prefix")}
+	for i := 0; i < 19; i++ {
+		if i%2 == 0 {
+			msgs = append(msgs, schema.UserMessage("user turn"))
+		} else {
+			msgs = append(msgs, schema.AssistantMessage("assistant reply", nil))
+		}
+	}
+	body, _, err := bound.BuildRequestBody(msgs, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var payload map[string]any
+	if err := json.Unmarshal(body, &payload); err != nil {
+		t.Fatal(err)
+	}
+
+	// Count total cache_control blocks and inspect exact indices.
+	sysCC := payload["system"].([]any)[0].(map[string]any)["cache_control"].(map[string]any)
+	if sysCC["type"] != "ephemeral" || sysCC["ttl"] != "1h" {
+		t.Fatalf("system cache_control=%v", sysCC)
+	}
+	tools := payload["tools"].([]any)
+	toolCC := tools[len(tools)-1].(map[string]any)["cache_control"].(map[string]any)
+	if toolCC["type"] != "ephemeral" || toolCC["ttl"] != "1h" {
+		t.Fatalf("tool cache_control=%v", toolCC)
+	}
+	wireMsgs := payload["messages"].([]any)
+	var marked []int
+	for i, rawM := range wireMsgs {
+		blocks := rawM.(map[string]any)["content"].([]any)
+		for _, rawB := range blocks {
+			if cc, ok := rawB.(map[string]any)["cache_control"].(map[string]any); ok {
+				if cc["type"] != "ephemeral" || cc["ttl"] != "1h" {
+					t.Fatalf("msg[%d] cache_control=%v", i, cc)
+				}
+				marked = append(marked, i)
+			}
+		}
+	}
+	if len(marked) != 2 || marked[0] != 15 || marked[1] != 18 {
+		t.Fatalf("expected message breakpoints at [15 18], got %v", marked)
+	}
+}
+
+func TestAnthropicTTLTwoStageDegradation(t *testing.T) {
+	var seenCC []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var p map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&p)
+		ccDesc := "none"
+		if sysArr, ok := p["system"].([]any); ok && len(sysArr) > 0 {
+			if cc, ok := sysArr[0].(map[string]any)["cache_control"].(map[string]any); ok {
+				if ttl, ok := cc["ttl"].(string); ok {
+					ccDesc = "ttl:" + ttl
+				} else {
+					ccDesc = "ephemeral"
+				}
+			}
+		}
+		seenCC = append(seenCC, ccDesc)
+		switch ccDesc {
+		case "ttl:1h":
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = io.WriteString(w, `{"error":{"type":"invalid_request_error","message":"cache_control.ttl unsupported"}}`)
+		case "ephemeral":
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = io.WriteString(w, `{"error":{"type":"invalid_request_error","message":"cache_control extra_forbidden"}}`)
+		default:
+			_, _ = io.WriteString(w, `{"content":[{"type":"text","text":"degraded-ok"}],"stop_reason":"end_turn","usage":{"input_tokens":4,"output_tokens":2}}`)
+		}
+	}))
+	defer srv.Close()
+
+	a, err := NewAdapter(Config{
+		Dialect:           DialectAnthropic,
+		BaseURL:           srv.URL + "/v1",
+		Model:             "claude-sonnet-4-5",
+		EnablePromptCache: true,
+		PromptCacheTTL:    "1h",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	msg, err := a.Generate(context.Background(), []*schema.Message{schema.SystemMessage("sys"), schema.UserMessage("hi")})
+	if err != nil {
+		t.Fatalf("Generate failed: %v", err)
+	}
+	if msg.Content != "degraded-ok" {
+		t.Fatalf("content=%q", msg.Content)
+	}
+	if len(seenCC) != 3 || seenCC[0] != "ttl:1h" || seenCC[1] != "ephemeral" || seenCC[2] != "none" {
+		t.Fatalf("expected 2-stage degradation [ttl:1h ephemeral none], got %v", seenCC)
+	}
+
+	// Next call remembers disabled state without wasting round-trips.
+	seenCC = nil
+	if _, err := a.Generate(context.Background(), []*schema.Message{schema.SystemMessage("sys"), schema.UserMessage("hi2")}); err != nil {
+		t.Fatal(err)
+	}
+	if len(seenCC) != 1 || seenCC[0] != "none" {
+		t.Fatalf("expected learned disabled cache state [none], got %v", seenCC)
+	}
+}
+
+func TestAnthropicStreamTTLDegradationOnSSEError(t *testing.T) {
+	var seenCC []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var p map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&p)
+		ccDesc := "none"
+		if sysArr, ok := p["system"].([]any); ok && len(sysArr) > 0 {
+			if cc, ok := sysArr[0].(map[string]any)["cache_control"].(map[string]any); ok {
+				if ttl, ok := cc["ttl"].(string); ok {
+					ccDesc = "ttl:" + ttl
+				} else {
+					ccDesc = "ephemeral"
+				}
+			}
+		}
+		seenCC = append(seenCC, ccDesc)
+		w.Header().Set("Content-Type", "text/event-stream")
+		if ccDesc == "ttl:1h" {
+			_, _ = io.WriteString(w, `event: error`+"\n"+`data: {"type":"error","error":{"type":"invalid_request_error","message":"cache_control ttl not supported"}}`+"\n\n")
+			return
+		}
+		_, _ = io.WriteString(w, "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":3,\"output_tokens\":0,\"cache_read_input_tokens\":10,\"cache_creation_input_tokens\":2}}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"ok\"}}\n\nevent: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":2}}\n\n")
+	}))
+	defer srv.Close()
+
+	a, err := NewAdapter(Config{
+		Dialect:           DialectAnthropic,
+		BaseURL:           srv.URL + "/v1",
+		Model:             "claude-sonnet-4-5",
+		EnablePromptCache: true,
+		PromptCacheTTL:    "1h",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sr, err := a.Stream(context.Background(), []*schema.Message{schema.SystemMessage("sys"), schema.UserMessage("hi")})
+	if err != nil {
+		t.Fatalf("Stream failed: %v", err)
+	}
+	defer sr.Close()
+	var chunks []*schema.Message
+	for {
+		c, e := sr.Recv()
+		if e == io.EOF {
+			break
+		}
+		if e != nil {
+			t.Fatal(e)
+		}
+		chunks = append(chunks, c)
+	}
+	if len(seenCC) != 2 || seenCC[0] != "ttl:1h" || seenCC[1] != "ephemeral" {
+		t.Fatalf("expected SSE fallback [ttl:1h ephemeral], got %v", seenCC)
+	}
+	if chunks[0].ResponseMeta.Usage.PromptTokens != 15 {
+		t.Fatalf("expected PromptTokens=15 (3+10+2), got %d", chunks[0].ResponseMeta.Usage.PromptTokens)
+	}
+}
+
+func TestOpenAIResponsesPromptCacheRetention(t *testing.T) {
+	a, err := NewAdapter(Config{
+		Dialect:              DialectOpenAIResponses,
+		BaseURL:              "https://api.openai.com/v1",
+		Model:                "gpt-5",
+		EnablePromptCache:    true,
+		PromptCacheKey:       "sess-24h",
+		PromptCacheRetention: "24h",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _, err := a.BuildRequestBody([]*schema.Message{schema.UserMessage("hi")}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var payload map[string]any
+	if err := json.Unmarshal(body, &payload); err != nil {
+		t.Fatal(err)
+	}
+	if payload["prompt_cache_retention"] != "24h" {
+		t.Fatalf("prompt_cache_retention=%v want 24h", payload["prompt_cache_retention"])
+	}
+	if payload["prompt_cache_key"] != "sess-24h" {
+		t.Fatalf("prompt_cache_key=%v want sess-24h", payload["prompt_cache_key"])
+	}
+
+	// Disabled by default when retention is not opted in.
+	a2, _ := NewAdapter(Config{
+		Dialect:        DialectOpenAIResponses,
+		BaseURL:        "https://api.openai.com/v1",
+		Model:          "gpt-5",
+		PromptCacheKey: "sess-default",
+	})
+	body2, _, _ := a2.BuildRequestBody([]*schema.Message{schema.UserMessage("hi")}, true)
+	var payload2 map[string]any
+	_ = json.Unmarshal(body2, &payload2)
+	if _, exists := payload2["prompt_cache_retention"]; exists {
+		t.Fatalf("unexpected prompt_cache_retention when not enabled: %v", payload2)
 	}
 }

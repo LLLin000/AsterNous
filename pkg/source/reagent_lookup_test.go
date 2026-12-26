@@ -581,8 +581,12 @@ func TestExtractorSpecsAndPerformance(t *testing.T) {
 		_ = ExtractReagentFromPastedText(sample, "")
 	}
 	avg := time.Since(start) / 100
-	if avg > 2*time.Millisecond {
-		t.Fatalf("extractor too slow: avg %v per call", avg)
+	limit := 2 * time.Millisecond
+	if raceDetectorEnabled {
+		limit = 30 * time.Millisecond
+	}
+	if avg > limit {
+		t.Fatalf("extractor too slow: avg %v per call (limit %v)", avg, limit)
 	}
 	t.Logf("avg KB extraction latency: %v", avg)
 }

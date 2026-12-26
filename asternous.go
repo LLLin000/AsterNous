@@ -24,6 +24,9 @@ type (
 	SessionConfig  = runtime.SessionConfig
 	SessionSummary = runtime.SessionSummary
 	ApprovalMode   = runtime.ApprovalMode
+	EvalPolicy     = runtime.EvalPolicy
+	EvalArtifact   = runtime.EvalArtifact
+	EvalResult     = runtime.EvalResult
 	TurnResult     = runtime.TurnResult
 	ApprovalReq    = runtime.ApprovalRequest
 	Attachment     = runtime.Attachment

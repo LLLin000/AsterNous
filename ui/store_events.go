@@ -5,10 +5,12 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/LLLin000/AsterCore/asterviz"
 	"github.com/LLLin000/AsterCore/vizui"
+	"github.com/LLLin000/AsterCore/vizui/chatfence"
 	"github.com/LLLin000/AsterUI/agent"
 	"github.com/LLLin000/AsterUI/components"
 
@@ -139,9 +141,12 @@ func (s *ChatStore) ApplyEvent(ev control.HarnessEvent) {
 		if id == "" {
 			id = fmt.Sprintf("%s-%d", ev.ToolName, len(acts)+1)
 		}
+		actLabel, actDetail := humanToolActionZH(ev.ToolName, ev.ToolArgsJSON)
 		acts = append(acts, agent.ActivityItem{
 			ID:       id,
 			ToolName: ev.ToolName,
+			Action:   actLabel,
+			Detail:   actDetail,
 			Status:   agent.StatusRunning,
 		})
 		tm.Activities.Set(acts)
@@ -186,9 +191,12 @@ func (s *ChatStore) ApplyEvent(ev control.HarnessEvent) {
 			if id == "" {
 				id = fmt.Sprintf("%s-%d", ev.ToolName, len(acts)+1)
 			}
+			actLabel, actDetail := humanToolActionZH(ev.ToolName, ev.ToolArgsJSON)
 			item := agent.ActivityItem{
 				ID:         id,
 				ToolName:   ev.ToolName,
+				Action:     actLabel,
+				Detail:     actDetail,
 				Status:     st,
 				DurationMs: ev.DurationMs,
 				Output:     ev.ToolOutput,
@@ -219,6 +227,35 @@ func (s *ChatStore) ApplyEvent(ev control.HarnessEvent) {
 				ext.TxSummary.Set(fmt.Sprintf("已写入 %d 个模块 · SciGraph 无异常", n))
 			} else {
 				ext.TxSummary.Set("已写入文档 · SciGraph 无异常")
+			}
+		}
+		if !ev.IsError && ext.Artifacts != nil {
+			if newArts := extractMediaArtifactsFromEvent(ev); len(newArts) > 0 {
+				cur := append([]chatfence.MediaArtifact(nil), ext.Artifacts.Peek()...)
+				seen := make(map[string]bool, len(cur))
+				for _, a := range cur {
+					key := a.Path
+					if key == "" {
+						key = a.RelPath
+					}
+					seen[key] = true
+				}
+				changed := false
+				for _, a := range newArts {
+					key := a.Path
+					if key == "" {
+						key = a.RelPath
+					}
+					if key == "" || seen[key] {
+						continue
+					}
+					seen[key] = true
+					cur = append(cur, a)
+					changed = true
+				}
+				if changed {
+					ext.Artifacts.Set(cur)
+				}
 			}
 		}
 
@@ -252,13 +289,29 @@ func (s *ChatStore) ApplyEvent(ev control.HarnessEvent) {
 			aid = "subagent-default"
 		}
 		subs := append([]SubagentStatus(nil), ext.Subagents.Peek()...)
-		done := strings.Contains(ev.Text, "完成") || strings.Contains(strings.ToLower(ev.Text), "done") || strings.Contains(strings.ToLower(ev.Text), "completed")
+		text := strings.TrimSpace(ev.Text)
+		done := ev.IsError ||
+			strings.Contains(text, "完成") ||
+			strings.Contains(strings.ToLower(text), "done") ||
+			strings.Contains(strings.ToLower(text), "completed")
+		if ev.IsError {
+			errMsg := strings.TrimSpace(ev.Error)
+			if errMsg == "" {
+				errMsg = text
+			}
+			if errMsg == "" {
+				text = "子任务执行失败"
+			} else {
+				text = "失败：" + errMsg
+			}
+		}
 		replaced := false
 		for i := range subs {
 			if subs[i].AgentID == aid {
-				subs[i].Text = ev.Text
+				subs[i].Text = text
 				subs[i].UpdatedAt = time.Now()
 				subs[i].Done = done
+				subs[i].IsError = ev.IsError
 				replaced = true
 				break
 			}
@@ -267,22 +320,34 @@ func (s *ChatStore) ApplyEvent(ev control.HarnessEvent) {
 			subs = append(subs, SubagentStatus{
 				AgentID:      aid,
 				ParentTurnID: ev.ParentTurnID,
-				Text:         ev.Text,
+				Text:         text,
 				UpdatedAt:    time.Now(),
 				Done:         done,
+				IsError:      ev.IsError,
 			})
 		}
 		ext.Subagents.Set(subs)
 
 	case control.EventApprovalRequired:
-		if s.approvalArmedAt == nil {
-			s.approvalArmedAt = make(map[string]time.Time)
+		s.armApprovalIfUnset(ev.InterruptID)
+		if ev.ForceApproval {
+			s.SetApprovalForced(ev.InterruptID, true)
 		}
-		s.approvalArmedAt[ev.InterruptID] = time.Now()
+		// Deduplicate if HydratePending previously mounted a restored-approval placeholder.
+		if ev.InterruptID != "" && tm.ID != "restored-approval" {
+			if restored := s.turns["restored-approval"]; restored != nil {
+				if cur := restored.Approval.Peek(); cur != nil && cur.InterruptID == ev.InterruptID {
+					restored.Approval.Set(nil)
+					restored.Status.Set(agent.StatusCompleted)
+				}
+			}
+		}
+		modeLab := (s.ModeLab.Peek() || s.Settings.Peek().ModeLabShield) && isProtocolDocWriteURI(ev.URI)
 		tm.Approval.Set(&agent.ApprovalSpec{
 			InterruptID: ev.InterruptID,
+			URI:         ev.URI,
 			DiffPreview: ev.DiffPreview,
-			ModeLab:     s.ModeLab.Peek() || s.Settings.Peek().ModeLabShield,
+			ModeLab:     modeLab,
 		})
 		tm.Status.Set(agent.StatusWaiting)
 		tm.Done.Set(true)
@@ -340,12 +405,278 @@ func (s *ChatStore) updateActivityFromEvent(a *agent.ActivityItem, ev control.Ha
 	} else {
 		a.Status = agent.StatusCompleted
 	}
+	if a.Action == "" {
+		actLabel, actDetail := humanToolActionZH(ev.ToolName, ev.ToolArgsJSON)
+		if actLabel != "" {
+			a.Action = actLabel
+		}
+		if a.Detail == "" && actDetail != "" {
+			a.Detail = actDetail
+		}
+	}
 	if ev.DurationMs > 0 {
 		a.DurationMs = ev.DurationMs
 	}
 	if ev.ToolOutput != "" {
 		a.Output = ev.ToolOutput
 	}
+}
+
+func extractMediaArtifactsFromEvent(ev control.HarnessEvent) []chatfence.MediaArtifact {
+	if len(ev.Artifacts) > 0 {
+		out := make([]chatfence.MediaArtifact, 0, len(ev.Artifacts))
+		for _, a := range ev.Artifacts {
+			if strings.TrimSpace(a.Path) == "" && strings.TrimSpace(a.RelPath) == "" {
+				continue
+			}
+			out = append(out, chatfence.MediaArtifact{
+				Path:     a.Path,
+				RelPath:  a.RelPath,
+				Kind:     a.Kind,
+				SizeByte: a.SizeByte,
+			})
+		}
+		return out
+	}
+	if !strings.EqualFold(strings.TrimSpace(ev.ToolName), "eval") || strings.TrimSpace(ev.ToolOutput) == "" {
+		return nil
+	}
+	var parsed asternous.EvalResult
+	if err := json.Unmarshal([]byte(ev.ToolOutput), &parsed); err != nil || len(parsed.Artifacts) == 0 {
+		return nil
+	}
+	out := make([]chatfence.MediaArtifact, 0, len(parsed.Artifacts))
+	for _, a := range parsed.Artifacts {
+		if strings.TrimSpace(a.Path) == "" && strings.TrimSpace(a.RelPath) == "" {
+			continue
+		}
+		out = append(out, chatfence.MediaArtifact{
+			Path:     a.Path,
+			RelPath:  a.RelPath,
+			Kind:     a.Kind,
+			SizeByte: a.SizeByte,
+		})
+	}
+	return out
+}
+
+func humanToolActionZH(toolName, argsJSON string) (string, string) {
+	tn := strings.ToLower(strings.TrimSpace(toolName))
+	if strings.TrimSpace(argsJSON) == "" {
+		return "", ""
+	}
+	switch tn {
+	case "act":
+		var req struct {
+			Action string `json:"action"`
+			Target string `json:"target"`
+		}
+		if err := json.Unmarshal([]byte(argsJSON), &req); err != nil {
+			return "", ""
+		}
+		return humanActVerbZH(req.Action), strings.TrimSpace(req.Target)
+	case "eval":
+		var req struct {
+			Runtime string `json:"runtime"`
+		}
+		if err := json.Unmarshal([]byte(argsJSON), &req); err != nil {
+			return "", ""
+		}
+		switch strings.ToLower(strings.TrimSpace(req.Runtime)) {
+		case "python", "py":
+			return "科学计算与绘图 · Python", ""
+		case "r", "rscript":
+			return "科学计算与绘图 · R", ""
+		case "shell", "sh", "bash":
+			return "本地脚本执行", ""
+		case "js", "javascript":
+			return "科学计算 · JS 沙箱", ""
+		default:
+			return "科学计算与绘图", ""
+		}
+	case "ask_user":
+		var req struct {
+			Question string `json:"question"`
+		}
+		if err := json.Unmarshal([]byte(argsJSON), &req); err != nil {
+			return "", ""
+		}
+		q := strings.TrimSpace(req.Question)
+		if r := []rune(q); len(r) > 40 {
+			q = string(r[:39]) + "…"
+		}
+		return "向研究者确认", q
+	default:
+		return "", ""
+	}
+}
+
+func humanActVerbZH(action string) string {
+	norm := strings.ToLower(strings.TrimSpace(action))
+	if norm == "" {
+		return ""
+	}
+	switch norm {
+	case "vivarium.create":
+		return "新建动物笼位"
+	case "vivarium.update":
+		return "更新笼位信息"
+	case "vivarium.delete":
+		return "删除笼位记录"
+	case "vivarium.split":
+		return "分笼操作"
+	case "vivarium.plan_batch":
+		return "规划动物批次"
+	case "vivarium.weigh":
+		return "记录动物体重"
+	case "vivarium.attrition":
+		return "记录动物减员"
+	case "vivarium.apply_template":
+		return "应用里程碑模板"
+	case "vivarium.shift_milestones":
+		return "顺延动物日程"
+	case "vivarium.toggle_milestone":
+		return "更新动物里程碑"
+	case "vivarium.assign_experiment":
+		return "关联实验方案"
+	case "vivarium.harvest_to_cryobox":
+		return "取材入冻存盒"
+	case "pantry.upsert":
+		return "录入/更新试剂"
+	case "pantry.batch_upsert":
+		return "批量更新试剂"
+	case "pantry.delete":
+		return "删除试剂记录"
+	case "pantry.dispense":
+		return "试剂领用出库"
+	case "pantry.discard":
+		return "报废试剂库存"
+	case "pantry.relocate":
+		return "调整试剂库位"
+	case "pantry.deplete":
+		return "标记试剂耗尽"
+	case "pantry.attach_manual":
+		return "关联试剂说明书"
+	case "pantry.box_upsert":
+		return "更新冻存盒布局"
+	case "pantry.box_delete":
+		return "删除冻存盒"
+	case "pantry.place_slots":
+		return "放入冻存盒位"
+	case "pantry.move_slot":
+		return "移动冻存盒位"
+	case "pantry.remove_slot":
+		return "移出冻存盒位"
+	case "pantry.export":
+		return "导出试剂库存"
+	case "calendar.create_event":
+		return "新建日程事件"
+	case "calendar.reschedule":
+		return "调整实验日程"
+	case "calendar.cascade_shift":
+		return "级联顺延日程"
+	case "calendar.toggle_done":
+		return "更新日程状态"
+	case "gallery.update":
+		return "更新图库标注"
+	case "gallery.batch_update":
+		return "批量更新图库"
+	case "gallery.pick_best":
+		return "选定最佳图像"
+	case "gallery.insert_to_doc":
+		return "插图至实验记录"
+	case "krt.upsert_row":
+		return "更新关键资源表"
+	case "krt.delete_row":
+		return "删除关键资源行"
+	case "krt.sync_pantry":
+		return "同步关键资源至库存"
+	case "krt.export":
+		return "导出关键资源表"
+	case "timer.start":
+		return "启动计时器"
+	case "timer.pause":
+		return "暂停计时器"
+	case "timer.resume":
+		return "继续计时器"
+	case "timer.reset":
+		return "重置计时器"
+	case "timer.set":
+		return "设定计时器"
+	case "run.check":
+		return "勾选执行步骤"
+	case "run.actual":
+		return "记录实测参数"
+	case "run.exclude_wells":
+		return "排除异常孔位"
+	case "run.unblind":
+		return "实验揭盲"
+	case "vault.create":
+		return "新建实验文档"
+	case "vault.mkdir":
+		return "新建目录"
+	case "vault.rename":
+		return "重命名文件"
+	case "vault.move":
+		return "移动文件"
+	case "vault.duplicate":
+		return "复制实验文档"
+	case "vault.delete":
+		return "移入回收站"
+	case "vault.restore_trash":
+		return "从回收站恢复"
+	case "vault.save_template":
+		return "保存为方案模板"
+	case "vault.backup_zip":
+		return "导出库备份"
+	case "vault.seal":
+		return "签封实验记录"
+	case "ui.open":
+		return "打开视图"
+	case "ui.select":
+		return "更新界面选中"
+	case "ui.prefill_new":
+		return "预填新建表单"
+	case "ui.set_mode":
+		return "切换设计/执行模式"
+	case "ui.undo":
+		return "撤销操作"
+	case "ui.redo":
+		return "重做操作"
+	case "ui.export":
+		return "导出实验文档"
+	case "ui.sync_lan":
+		return "局域网同步"
+	case "ui.pin":
+		return "置顶快捷项"
+	case "cfg.set":
+		return "更新工作区配置"
+	}
+	if dot := strings.IndexByte(norm, '.'); dot > 0 {
+		switch norm[:dot] {
+		case "vivarium":
+			return "动物房操作"
+		case "pantry":
+			return "试剂库存操作"
+		case "calendar":
+			return "日程操作"
+		case "gallery":
+			return "图库操作"
+		case "krt":
+			return "关键资源表操作"
+		case "timer":
+			return "计时器操作"
+		case "run":
+			return "台面执行操作"
+		case "vault":
+			return "文档库操作"
+		case "ui":
+			return "界面操作"
+		case "cfg":
+			return "配置更新"
+		}
+	}
+	return "工作区操作"
 }
 
 func (s *ChatStore) setLastErrorLocked(code, msg string) {
@@ -653,7 +984,9 @@ func (s *ChatStore) BindBus(bus *control.EventBus, postFn func(func())) func() {
 	}
 	ch, unsub := bus.Subscribe(128)
 	done := make(chan struct{})
+	exited := make(chan struct{})
 	go func() {
+		defer close(exited)
 		for {
 			select {
 			case <-done:
@@ -671,8 +1004,12 @@ func (s *ChatStore) BindBus(bus *control.EventBus, postFn func(func())) func() {
 			}
 		}
 	}()
+	var once sync.Once
 	return func() {
-		close(done)
-		unsub()
+		once.Do(func() {
+			close(done)
+			unsub()
+			<-exited
+		})
 	}
 }

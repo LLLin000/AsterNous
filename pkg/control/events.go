@@ -61,21 +61,32 @@ type HarnessEvent struct {
 	CompactedCount      int      `json:"compacted_count,omitempty"`       // ContextCompacted: number of messages compacted
 	PreservedInvariants []string `json:"preserved_invariants,omitempty"`  // ContextCompacted: anchored L1 invariants preserved
 	InterruptID         string   // ApprovalRequired: checkpoint/interrupt to resume
-	DiffPreview   string // ApprovalRequired: pending diff preview
-	Error         string // EventError / actionable tool error text
-	Timestamp     string // RFC3339Nano; filled by Publish when empty
-	SessionID     string // Session identifier for explicit scene/turn attribution
-	SceneID       string // SceneUpdated: scene identifier
-	SceneRevision    uint64 // SceneUpdated: monotonic authoritative scene revision
-	SceneJSON        string // SceneUpdated: recomposable evaluated scene snapshot JSON
-	LedgerJSON       string // LedgerUpdated: serialized WorkspaceLedger JSON
-	DraftID          string // DraftWidgetUpdated: session-scoped trial widget ID
-	DraftComponent   string // DraftWidgetUpdated: SC component / widget kind
-	DraftStatus      string // DraftWidgetUpdated: draft | draft_waiting_input | committed | blocked
-	DraftPayloadJSON string // DraftWidgetUpdated: serialized DraftWidget JSON
-	DraftAsterML     string // DraftWidgetUpdated: preview AsterML snippet
-	DraftCommitted   bool   // DraftWidgetUpdated: true only after explicit user/document commit
-	ToolOutput       string // ToolResult: compact tool output summary (optional)
+	URI                 string   `json:"uri,omitempty"`            // ApprovalRequired: target resource URI (e.g. asterml://current, ask_user://prompt)
+	ForceApproval       bool     `json:"force_approval,omitempty"` // ApprovalRequired: irreversible/destructive op forbidding session grant
+	DiffPreview         string   // ApprovalRequired: pending diff preview
+	Error               string   // EventError / actionable tool error text
+	Timestamp           string   // RFC3339Nano; filled by Publish when empty
+	SessionID           string   // Session identifier for explicit scene/turn attribution
+	SceneID             string   // SceneUpdated: scene identifier
+	SceneRevision       uint64   // SceneUpdated: monotonic authoritative scene revision
+	SceneJSON           string   // SceneUpdated: recomposable evaluated scene snapshot JSON
+	LedgerJSON          string   // LedgerUpdated: serialized WorkspaceLedger JSON
+	DraftID             string   // DraftWidgetUpdated: session-scoped trial widget ID
+	DraftComponent      string   // DraftWidgetUpdated: SC component / widget kind
+	DraftStatus         string   // DraftWidgetUpdated: draft | draft_waiting_input | committed | blocked
+	DraftPayloadJSON    string   // DraftWidgetUpdated: serialized DraftWidget JSON
+	DraftAsterML        string   // DraftWidgetUpdated: preview AsterML snippet
+	DraftCommitted      bool     // DraftWidgetUpdated: true only after explicit user/document commit
+	ToolOutput          string   // ToolResult: compact tool output summary (optional)
+	Artifacts           []ToolArtifact `json:"artifacts,omitempty"` // ToolResult: side-channel media/report artifacts produced by eval
+}
+
+// ToolArtifact describes a side-channel file artifact produced by a tool (e.g. eval plots).
+type ToolArtifact struct {
+	Path     string `json:"path"`
+	RelPath  string `json:"rel_path"`
+	Kind     string `json:"kind"` // image | svg | pdf | html | data
+	SizeByte int64  `json:"size_bytes"`
 }
 
 type subscriber struct {

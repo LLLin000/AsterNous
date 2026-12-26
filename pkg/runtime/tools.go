@@ -311,8 +311,12 @@ func (t *ReadTool) InvokableRun(ctx context.Context, argsJSON string, _ ...tool.
 	isVaultListing := req.URI == "vault://index" ||
 		strings.HasPrefix(req.URI, "vault://index?") ||
 		req.URI == "vault://files" ||
-		strings.HasPrefix(req.URI, "vault://files?")
-	isVaultFile := strings.HasPrefix(req.URI, "vault://file/")
+		strings.HasPrefix(req.URI, "vault://files?") ||
+		req.URI == "vault://assets" ||
+		strings.HasPrefix(req.URI, "vault://assets?")
+	isVaultFile := strings.HasPrefix(req.URI, "vault://file/") ||
+		strings.HasPrefix(req.URI, "vault://asset/") ||
+		strings.HasPrefix(req.URI, "vault://assets/")
 
 	if strings.HasPrefix(req.URI, "cmd://") ||
 		strings.HasPrefix(req.URI, "calendar://") ||

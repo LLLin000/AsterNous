@@ -1014,6 +1014,8 @@ func humanActVerbZH(action string) string {
 		return "从回收站恢复"
 	case "vault.save_template":
 		return "保存为方案模板"
+	case "vault.import_asset":
+		return "导入数据/附件至实验库"
 	case "vault.backup_zip":
 		return "导出库备份"
 	case "vault.seal":

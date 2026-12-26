@@ -475,7 +475,7 @@ func RenderHelpURIs() (string, error) {
 			"krt":      "rows / row (also krt://, krt://all, krt://table)",
 			"timer":    "timers / timer",
 			"run":      "runs / run, steps / step",
-			"vault":    "files / file",
+			"vault":    "files / file, assets / asset (import CSV/data/files via act vault.import_asset -> vault://assets)",
 			"cfg":      "settings / setting, keys / key",
 		},
 	})

@@ -514,6 +514,14 @@ func buildDefaultActionRegistry() *ActionRegistry {
 			ParamsHint:  "template_name, category",
 		},
 		{
+			Action:      "vault.import_asset",
+			Domain:      "vault",
+			Description: "Import an external local data/attachment file (CSV, TSV, XLSX, JSON, PDF, TXT, MD, PNG, etc.) into the vault's assets/ folder with SHA-256 deduplication and optional link to an experiment document",
+			WriteTier:   WriteTierAuto,
+			TargetHint:  "vault://assets",
+			ParamsHint:  "path (local file path), name? (target filename), link_to? (experiment .asterml rel_path to append markdown link)",
+		},
+		{
 			Action:      "vault.backup_zip",
 			Domain:      "vault",
 			Description: "Export a point-in-time ZIP backup archive of the vault",

@@ -239,6 +239,39 @@ func resolveSelector(out *ParsedURI, segs []string) error {
 		return nil
 	}
 
+	// 1b. Vault nested file/asset paths: vault://file/<nested/path>, vault://assets[/<nested>], vault://asset/<nested>
+	if out.Scheme == "vault" {
+		switch head {
+		case "file", "asset":
+			if len(tail) > 0 {
+				rel := strings.Join(tail, "/")
+				if head == "asset" && !strings.HasPrefix(strings.ToLower(rel), "assets/") {
+					rel = "assets/" + rel
+				}
+				out.Collection = "files"
+				out.ResourceType = "file"
+				out.Selector = SelectorSingle
+				out.Path = rel
+				out.ID = rel
+				return nil
+			}
+		case "assets":
+			if len(tail) == 0 {
+				out.Collection = "assets"
+				out.ResourceType = "asset"
+				out.Selector = SelectorCollection
+				return nil
+			}
+			rel := "assets/" + strings.Join(tail, "/")
+			out.Collection = "files"
+			out.ResourceType = "file"
+			out.Selector = SelectorSingle
+			out.Path = rel
+			out.ID = rel
+			return nil
+		}
+	}
+
 	// 2. Canonical plural / singular nouns for the scheme
 	if noun, isPlural, ok := matchSchemeNoun(out.Scheme, head); ok {
 		out.Collection = noun.collection

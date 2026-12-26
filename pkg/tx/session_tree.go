@@ -16,7 +16,7 @@ import (
 var validSessionKinds = map[string]bool{
 	"user": true, "assistant": true, "tool": true, "compaction": true,
 	"branch": true, "rewind": true, "doc_snapshot": true, "approval_decision": true,
-	"session_meta": true,
+	"confirmed_decision": true, "session_meta": true,
 }
 
 // ToolCallRecord persists a tool call inside an assistant SessionEntry so
@@ -28,13 +28,14 @@ type ToolCallRecord struct {
 	Arguments string `json:"arguments"`
 }
 
-// TurnUsageRecord persists token, cache, latency, cost, and model telemetry
-// alongside assistant SessionEntry records for reload fidelity.
+// TurnUsageRecord persists token, cache, latency, cost, active context occupancy,
+// and model telemetry alongside assistant SessionEntry records for reload fidelity.
 type TurnUsageRecord struct {
 	InputTokens      int     `json:"input_tokens,omitempty"`
 	OutputTokens     int     `json:"output_tokens,omitempty"`
 	CacheReadTokens  int     `json:"cache_read_tokens,omitempty"`
 	CacheWriteTokens int     `json:"cache_write_tokens,omitempty"`
+	ContextTokens    int     `json:"context_tokens,omitempty"`
 	CostUSD          float64 `json:"cost_usd,omitempty"`
 	FirstTokenMs     int64   `json:"first_token_ms,omitempty"`
 	DurationMs       int64   `json:"duration_ms,omitempty"`
@@ -57,6 +58,8 @@ type SessionEntry struct {
 	ToolCalls   []ToolCallRecord `json:"tool_calls,omitempty"`
 	ToolCallID  string           `json:"tool_call_id,omitempty"`
 	ToolName    string           `json:"tool_name,omitempty"`
+	Question    string           `json:"question,omitempty"`
+	Answer      string           `json:"answer,omitempty"`
 	Invariants  []string         `json:"invariants,omitempty"`
 	Approved    *bool            `json:"approved,omitempty"`
 	DocHash     string           `json:"doc_hash,omitempty"`

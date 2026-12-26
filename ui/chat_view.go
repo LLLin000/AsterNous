@@ -20,6 +20,7 @@ import (
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/markdown"
+	"github.com/egoist/mygo/ui/markdown/parser"
 
 	asternous "github.com/LLLin000/AsterNous"
 )
@@ -87,6 +88,22 @@ func RenderChat(store *ChatStore, cb ChatCallbacks) ui.Element {
 		}
 	}
 	mdOpts := chatfence.Apply(&markdown.Options{
+		Theme: &markdown.Theme{
+			TableBorder:      tok.Line1,
+			TableHeader:      tok.Fill1,
+			TableStripe:      tok.Fill1.Alpha(0.45),
+			TableCellPadding: [2]float32{0.55, 0.4},
+			TableMaxColumn:   16,
+		},
+		Block: func(d *parser.Document, i int) bool {
+			if d == nil || i < 0 || i >= d.Len() {
+				return false
+			}
+			if d.Block(i).Kind != parser.Table {
+				return false
+			}
+			return renderCalmMarkdownTable(tok, d, i)
+		},
 		Reveal:         &markdown.Reveal{Unit: markdown.ByWord},
 		ShareSelection: true,
 	}, chatfence.Config{
@@ -404,12 +421,12 @@ func renderAssistantTurnZH(tok tokens.Tokens, turn *agent.TurnModel, ext *TurnEx
 				renderThinkingPillZH(tok, turn, ext)
 			})
 
-			// Calm frameless Work Fold (groups read calls, action receipts & tool timeline).
+			// Calm frameless Work Fold (groups read calls, folded pre-tool narrations, action receipts & tool timeline).
 			hasActivities := ui.NewMemo(func() bool {
 				return len(turn.Activities.Get()) > 0
 			})
 			ui.Show(hasActivities, func() {
-				renderWorkFoldZH(tok, turn.Activities, turn.Expanded, ext, store)
+				renderWorkFoldZH(tok, turn.Activities, turn.Expanded, turn.Done, ext, store)
 			})
 
 			// Dedicated SubagentCards (cap 4 visible).
@@ -1451,6 +1468,7 @@ func renderWorkFoldZH(
 	tok tokens.Tokens,
 	activities *ui.Signal[[]agent.ActivityItem],
 	expanded *ui.Signal[bool],
+	turnDone *ui.Signal[bool],
 	ext *TurnExt,
 	store *ChatStore,
 ) {
@@ -1470,7 +1488,15 @@ func renderWorkFoldZH(
 			var totalMs int64
 			running := 0
 			failed := 0
-			for _, a := range acts {
+			stepCount := 0
+			var lastTool *agent.ActivityItem
+			for i := range acts {
+				a := acts[i]
+				if a.ToolName == "narration" {
+					continue
+				}
+				stepCount++
+				lastTool = &acts[i]
 				totalMs += a.DurationMs
 				if a.Status == agent.StatusRunning {
 					running++
@@ -1478,36 +1504,44 @@ func renderWorkFoldZH(
 					failed++
 				}
 			}
-			if len(acts) == 0 {
+			if stepCount == 0 {
 				return "已执行"
 			}
-			last := acts[len(acts)-1]
-			lastLabel := strings.TrimSpace(last.Action)
-			if lastLabel == "" {
-				lastLabel = humanToolLabelZH(last.ToolName, false)
+			lastLabel := ""
+			if lastTool != nil {
+				lastLabel = strings.TrimSpace(lastTool.Action)
+				if lastLabel == "" {
+					lastLabel = humanToolLabelZH(lastTool.ToolName, false)
+				}
 			}
 			switch {
 			case running > 0:
-				return fmt.Sprintf("执行中 · %s（%d 步）", lastLabel, len(acts))
+				return fmt.Sprintf("执行中 · %s（%d 步）", lastLabel, stepCount)
 			case failed > 0:
-				return fmt.Sprintf("已完成 · %d 项异常 · %d 步", failed, len(acts))
+				return fmt.Sprintf("已完成 · %d 项异常 · %d 步", failed, stepCount)
 			case totalMs >= 1000:
 				return fmt.Sprintf("已完成 · %.1fs ›", float64(totalMs)/1000.0)
 			case totalMs > 0:
 				return fmt.Sprintf("已完成 · %d ms", totalMs)
 			default:
-				return fmt.Sprintf("已完成 · %d 步", len(acts))
+				return fmt.Sprintf("已完成 · %d 步", stepCount)
 			}
 		}
 
 		headerIconKind := func() int {
 			acts := activities.Get()
 			for _, a := range acts {
+				if a.ToolName == "narration" {
+					continue
+				}
 				if a.Status == agent.StatusRunning {
 					return 1
 				}
 			}
 			for _, a := range acts {
+				if a.ToolName == "narration" {
+					continue
+				}
 				if a.Status == agent.StatusFailed {
 					return 2
 				}
@@ -1585,8 +1619,24 @@ func renderWorkFoldZH(
 							verbose := transcriptMode() == agent.TranscriptVerbose
 							dbg := store.DebugMode != nil && store.DebugMode.Get()
 							acts := activities.Get()
+							isLive := turnDone != nil && !turnDone.Get()
+							startIdx := 0
+							// Alma live sliding tail: while streaming, show the most recent 4 items
+							// to keep vertical rhythm calm; full trace is shown once expanded after completion.
+							if isLive && len(acts) > 4 {
+								startIdx = len(acts) - 4
+								ui.Text(fmt.Sprintf("已折叠较早 %d 项过程记录", startIdx)).Style(
+									s.FontSize(float32(tok.TextMeta)),
+									s.TextColor(tok.TextPlaceholder),
+								)
+							}
 							// Group consecutive read calls into calm GroupedReadRow ("已查阅 N 项").
-							for i := 0; i < len(acts); {
+							for i := startIdx; i < len(acts); {
+								if acts[i].ToolName == "narration" {
+									renderNarrationRowZH(tok, acts[i])
+									i++
+									continue
+								}
 								if isReadToolName(acts[i].ToolName) {
 									j := i
 									var reads []agent.ActivityItem
@@ -1613,6 +1663,194 @@ func renderWorkFoldZH(
 			})
 		})
 	})
+}
+
+func renderNarrationRowZH(tok tokens.Tokens, act agent.ActivityItem) {
+	body := strings.TrimSpace(act.Output)
+	if body == "" {
+		body = strings.TrimSpace(act.Detail)
+	}
+	if body == "" {
+		return
+	}
+	ui.Row().Style(
+		s.Width(s.Fill),
+		s.Padding(float32(tok.Spacing4)*0.5, 0),
+		s.Gap(float32(tok.Spacing8)),
+	).Children(func() {
+		ui.Box().Style(
+			s.Width(2),
+			s.Background(tok.Line2),
+			s.NoShrink(true),
+		)
+		ui.Text(body).Selectable().Style(
+			s.FontSize(float32(tok.TextMeta)),
+			s.TextColor(tok.TextMuted),
+			s.Grow(1),
+			s.MinWidth(0),
+		)
+	})
+}
+
+// renderCalmMarkdownTable renders a GFM Markdown table inside a calm,
+// horizontally scrollable viewport with wrap-first, scroll-second column
+// sizing and edge-fade cues so wide scientific tables (5–6+ columns) never
+// clip on 402px mobile viewports and stay 1-click TSV copyable for Excel/Prism.
+func renderCalmMarkdownTable(tok tokens.Tokens, d *parser.Document, idx int) bool {
+	b := d.Block(idx)
+	cols := len(b.Align)
+	if cols <= 0 {
+		return false
+	}
+	type tableRowData struct {
+		header bool
+		cells  []string
+	}
+	var rows []tableRowData
+	for k := idx + 1; k < b.Next; k = d.Block(k).Next {
+		rb := d.Block(k)
+		if rb.Kind != parser.TableRow {
+			continue
+		}
+		cells := make([]string, 0, cols)
+		for cell := k + 1; cell < rb.Next && len(cells) < cols; cell = d.Block(cell).Next {
+			cells = append(cells, strings.TrimSpace(parser.PlainText(d.Inlines(cell))))
+		}
+		for len(cells) < cols {
+			cells = append(cells, "")
+		}
+		rows = append(rows, tableRowData{header: rb.Header, cells: cells})
+	}
+	if len(rows) == 0 {
+		return false
+	}
+
+	// Compute calm wrap-first, scroll-second column widths on the 4px grid.
+	colWidths := make([]float32, cols)
+	for c := 0; c < cols; c++ {
+		maxUnits := 0
+		for _, r := range rows {
+			units := 0
+			for _, ch := range r.cells[c] {
+				if ch > 127 {
+					units += 2
+				} else {
+					units++
+				}
+			}
+			if units > maxUnits {
+				maxUnits = units
+			}
+		}
+		// Base width: ~7px per ASCII unit + 24px cell padding, clamped to [72, 184]px on 4px grid.
+		w := float32(maxUnits*7 + 24)
+		if w < 72 {
+			w = 72
+		}
+		if w > 184 {
+			w = 184
+		}
+		w = float32(int((w+3)/4) * 4)
+		colWidths[c] = w
+	}
+
+	var tsvLines []string
+	for _, r := range rows {
+		tsvLines = append(tsvLines, strings.Join(r.cells, "\t"))
+	}
+	tsvPayload := strings.Join(tsvLines, "\n")
+
+	ui.Column().Style(
+		s.Width(s.Fill),
+		s.Gap(float32(tok.Spacing4)),
+		s.Padding(float32(tok.Spacing4), 0),
+	).Children(func() {
+		ui.Row().Style(
+			s.Width(s.Fill),
+			s.Align(s.Center),
+			s.Justify(s.End),
+		).Children(func() {
+			renderInlineCopyBtn(tok, "复制表格", func() string { return tsvPayload })
+		})
+
+		scrollEl := ui.Column().Style(
+			s.Width(s.Fill),
+			s.Overflow(s.ScrollX),
+			s.Align(s.Start),
+		)
+		motion.EdgeFadeX(scrollEl, true, true)
+		scrollEl.Children(func() {
+			ui.Column().Role(ui.RoleTable).Style(
+				s.NoShrink(true),
+				s.Radius(float32(tok.ControlRadius)),
+				s.BorderWidth(1),
+				s.BorderColor(tok.Line1),
+				s.Overflow(s.Clip),
+				s.Background(tok.Surface),
+			).Children(func() {
+				for rIdx, r := range rows {
+					if rIdx > 0 {
+						ruleCol := tok.Line1
+						if rows[rIdx-1].header {
+							ruleCol = tok.Line2
+						}
+						ui.Box().Style(s.Width(s.Fill), s.Height(1), s.Background(ruleCol))
+					}
+					rowBg := s.Transparent
+					if r.header {
+						rowBg = tok.Fill1
+					} else if rIdx%2 == 0 {
+						rowBg = tok.Fill1.Alpha(0.35)
+					}
+					ui.Row().Role(ui.RoleRow).Style(
+						s.Align(s.Stretch),
+						s.Background(rowBg),
+					).Children(func() {
+						for cIdx, cellText := range r.cells {
+							if cIdx > 0 {
+								ui.Box().Style(s.Width(1), s.Background(tok.Line1))
+							}
+							role := ui.RoleCell
+							if r.header {
+								role = ui.RoleColumnHeader
+							}
+							align := s.Start
+							if cIdx < len(b.Align) {
+								switch b.Align[cIdx] {
+								case parser.AlignCenter:
+									align = s.Center
+								case parser.AlignRight:
+									align = s.End
+								}
+							}
+							ui.Box().Role(role).Style(
+								s.Width(colWidths[cIdx]),
+								s.NoShrink(true),
+								s.Padding(float32(tok.Spacing8), float32(tok.Spacing8)),
+							).Children(func() {
+								txtCol := tok.Text
+								weight := s.Regular
+								fontSz := float32(tok.TextData)
+								if r.header {
+									txtCol = tok.TextMuted
+									weight = s.Semibold
+									fontSz = float32(tok.TextMeta)
+								}
+								ui.Text(cellText).Selectable().Style(
+									s.FontSize(fontSz),
+									s.FontWeight(weight),
+									s.FontFeatures("tnum"),
+									s.TextColor(txtCol),
+									s.TextAlign(align),
+								)
+							})
+						}
+					})
+				}
+			})
+		})
+	})
+	return true
 }
 
 func renderGroupedReadRowZH(tok tokens.Tokens, reads []agent.ActivityItem, debugOn bool) {

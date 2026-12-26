@@ -321,6 +321,9 @@ func (m *SessionManager) createSessionLocked(sid, customTitle string) *ManagedSe
 	if title == "" {
 		title = m.resolveInitialTitleLocked(sid, st)
 	}
+	if st.ActiveSessionTitle != nil && title != "" {
+		st.ActiveSessionTitle.Set(title)
+	}
 
 	now := time.Now()
 	ms := &ManagedSession{
@@ -723,6 +726,9 @@ func (m *SessionManager) updateSessionTitle(sessionID, title, src string) {
 		m.postUI(func() {
 			if ms.Title != nil {
 				ms.Title.Set(clean)
+			}
+			if ms.Store != nil && ms.Store.ActiveSessionTitle != nil {
+				ms.Store.ActiveSessionTitle.Set(clean)
 			}
 			m.Version.Set(m.Version.Peek() + 1)
 		})

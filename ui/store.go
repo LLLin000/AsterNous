@@ -20,7 +20,9 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/LLLin000/AsterCore/vizui"
 	"github.com/LLLin000/AsterCore/vizui/chatfence"
@@ -96,13 +98,14 @@ type ReferenceCandidate struct {
 	URI      string
 }
 
-// TurnTelemetry captures per-turn model usage, latency, throughput, and cost.
+// TurnTelemetry captures per-turn model usage, latency, throughput, active context, and cost.
 type TurnTelemetry struct {
 	ModelID          string
 	InputTokens      int
 	OutputTokens     int
 	CacheReadTokens  int
 	CacheWriteTokens int
+	ContextTokens    int
 	CostUSD          float64
 	FirstTokenMs     int64
 	DurationMs       int64
@@ -173,21 +176,22 @@ type AskUserEcho struct {
 // TurnExt stores AsterNous-specific reactive extensions keyed per TurnModel.ID
 // without modifying AsterUI/agent.TurnModel.
 type TurnExt struct {
-	EntryID       string
-	EntryIDSig    *ui.Signal[string]
-	ToolMeta      map[string]ToolCallMeta // keyed by CallID / ToolCallID
-	Subagents     *ui.Signal[[]SubagentStatus]
-	Compactions   *ui.Signal[[]CompactionDivider]
-	Artifacts     *ui.Signal[[]chatfence.MediaArtifact]
-	AskAnswers    *ui.Signal[[]AskUserEcho]
-	Cancelled     *ui.Signal[bool]
-	StartedAt     time.Time
-	FinishedAt    time.Time
-	ThinkingMs    *ui.Signal[int64]
-	TxSummary     *ui.Signal[string]
-	TxDiff        *ui.Signal[string]
-	Telemetry     *ui.Signal[TurnTelemetry]
-	usageRecorded bool
+	EntryID           string
+	EntryIDSig        *ui.Signal[string]
+	ToolMeta          map[string]ToolCallMeta // keyed by CallID / ToolCallID
+	PreToolNarrations *ui.Signal[[]string]
+	Subagents         *ui.Signal[[]SubagentStatus]
+	Compactions       *ui.Signal[[]CompactionDivider]
+	Artifacts         *ui.Signal[[]chatfence.MediaArtifact]
+	AskAnswers        *ui.Signal[[]AskUserEcho]
+	Cancelled         *ui.Signal[bool]
+	StartedAt         time.Time
+	FinishedAt        time.Time
+	ThinkingMs        *ui.Signal[int64]
+	TxSummary         *ui.Signal[string]
+	TxDiff            *ui.Signal[string]
+	Telemetry         *ui.Signal[TurnTelemetry]
+	usageRecorded     bool
 }
 
 // UIError powers the docked non-focus-stealing error banner above the composer.
@@ -255,38 +259,40 @@ type TraceSnapshot struct {
 // ChatStore is the headless Signal-backed ViewModel connecting
 // control.EventBus, auth.Store, and asternous.Session to the Tern-OMP UI.
 type ChatStore struct {
-	mu                sync.Mutex
-	turns             map[string]*agent.TurnModel
-	turnExt           map[string]*TurnExt
-	turnOrd           []string
-	sceneCards        map[string]*vizui.SceneCardState
-	draftCards        map[string]*DraftWidgetCardState
-	settingsDraft     *SettingsDraft
-	nextSeq           int
-	apiKey            string
-	exaKey            string
-	authStore         *auth.Store
-	skillsReg         *asternous.SkillsRegistry
-	mcpReg            *asternous.MCPRegistry
-	approvalMetaMu    sync.Mutex
-	approvalArmedAt   map[string]time.Time
-	approvalForced    map[string]bool
-	lastPrompt        string
-	activeModelProv   string
-	draftRefs         map[string]ReferenceCandidate
-	promptHistory     []string
-	historyIdx        int
-	historySavedDraft string
+	mu                 sync.Mutex
+	turns              map[string]*agent.TurnModel
+	turnExt            map[string]*TurnExt
+	turnOrd            []string
+	sceneCards         map[string]*vizui.SceneCardState
+	draftCards         map[string]*DraftWidgetCardState
+	settingsDraft      *SettingsDraft
+	nextSeq            int
+	apiKey             string
+	exaKey             string
+	authStore          *auth.Store
+	skillsReg          *asternous.SkillsRegistry
+	mcpReg             *asternous.MCPRegistry
+	approvalMetaMu     sync.Mutex
+	approvalArmedAt    map[string]time.Time
+	approvalForced     map[string]bool
+	lastPrompt         string
+	activeModelProv    string
+	draftRefs          map[string]ReferenceCandidate
+	promptHistory      []string
+	historyIdx         int
+	historySavedDraft  string
 	sessionDrafts      map[string]string
 	lastPageIdentity   string
-	recordedUsageTurns map[string]bool
-	onAttentionChange  func()
+	recordedUsageTurns   map[string]bool
+	onAttentionChange    func()
+	lastCompactionTurnID atomic.Pointer[string]
 
 	Turns                 *ui.Signal[[]*agent.TurnModel]
 	Input                 *ui.Signal[string]
 	Streaming             *ui.Signal[bool]
 	Effort                *ui.Signal[agent.EffortLevel]
 	Usage                 *ui.Signal[agent.UsageSnapshot]
+	ActiveContextTokens   *ui.Signal[int]
 	CacheWriteTokens      *ui.Signal[int]
 	Settings              *ui.Signal[SettingsState]
 	Trace                 *ui.Signal[TraceSnapshot]
@@ -298,6 +304,7 @@ type ChatStore struct {
 	MobileInDetail        *ui.Signal[bool]
 	Sessions              *ui.Signal[[]SessionMeta]
 	ActiveSessionID       *ui.Signal[string]
+	ActiveSessionTitle    *ui.Signal[string]
 	ActiveBranch          *ui.Signal[string]
 	Branches              *ui.Signal[[]BranchOption]
 	BranchLeaves          *ui.Signal[[]tx.BranchLeaf]
@@ -392,6 +399,7 @@ func NewChatStore() *ChatStore {
 		Streaming:             ui.NewSignal(false),
 		Effort:                ui.NewSignal(def.Effort),
 		Usage:                 ui.NewSignal(agent.UsageSnapshot{MaxToolSteps: def.MaxToolSteps}),
+		ActiveContextTokens:   ui.NewSignal(0),
 		CacheWriteTokens:      ui.NewSignal(0),
 		Settings:              ui.NewSignal(def),
 		Trace:                 ui.NewSignal(TraceSnapshot{}),
@@ -403,6 +411,7 @@ func NewChatStore() *ChatStore {
 		MobileInDetail:        ui.NewSignal(false),
 		Sessions:              ui.NewSignalFunc[[]SessionMeta](nil, nil),
 		ActiveSessionID:       ui.NewSignal("default"),
+		ActiveSessionTitle:    ui.NewSignal(""),
 		ActiveBranch:          ui.NewSignal(""),
 		Branches:              ui.NewSignalFunc[[]BranchOption](nil, nil),
 		BranchLeaves:          ui.NewSignalFunc[[]tx.BranchLeaf](nil, nil),
@@ -453,18 +462,19 @@ func (s *ChatStore) ensureTurnExtLocked(turnID string) *TurnExt {
 		return ext
 	}
 	ext := &TurnExt{
-		EntryIDSig:  ui.NewSignal(""),
-		ToolMeta:    make(map[string]ToolCallMeta),
-		Subagents:   ui.NewSignalFunc[[]SubagentStatus](nil, nil),
-		Compactions: ui.NewSignalFunc[[]CompactionDivider](nil, nil),
-		Artifacts:   ui.NewSignalFunc[[]chatfence.MediaArtifact](nil, nil),
-		AskAnswers:  ui.NewSignalFunc[[]AskUserEcho](nil, nil),
-		Cancelled:   ui.NewSignal(false),
-		StartedAt:   time.Now(),
-		ThinkingMs:  ui.NewSignal[int64](0),
-		TxSummary:   ui.NewSignal(""),
-		TxDiff:      ui.NewSignal(""),
-		Telemetry:   ui.NewSignalFunc(TurnTelemetry{}, nil),
+		EntryIDSig:        ui.NewSignal(""),
+		ToolMeta:          make(map[string]ToolCallMeta),
+		PreToolNarrations: ui.NewSignalFunc[[]string](nil, nil),
+		Subagents:         ui.NewSignalFunc[[]SubagentStatus](nil, nil),
+		Compactions:       ui.NewSignalFunc[[]CompactionDivider](nil, nil),
+		Artifacts:         ui.NewSignalFunc[[]chatfence.MediaArtifact](nil, nil),
+		AskAnswers:        ui.NewSignalFunc[[]AskUserEcho](nil, nil),
+		Cancelled:         ui.NewSignal(false),
+		StartedAt:         time.Now(),
+		ThinkingMs:        ui.NewSignal[int64](0),
+		TxSummary:         ui.NewSignal(""),
+		TxDiff:            ui.NewSignal(""),
+		Telemetry:         ui.NewSignalFunc(TurnTelemetry{}, nil),
 	}
 	s.turnExt[turnID] = ext
 	return ext
@@ -610,19 +620,70 @@ func (s *ChatStore) CloseOverlay() {
 	}
 }
 
-// EstimateSessionTokens estimates active context token load from usage + turn text.
+// estimateCompactionTokens computes a realistic post-compaction active context
+// token seed from ev.OutputTokens (when provided) or the compaction summary text.
+func estimateCompactionTokens(summary string, outputTokens int) int {
+	if outputTokens > 0 {
+		return outputTokens
+	}
+	trimmed := strings.TrimSpace(summary)
+	if trimmed == "" {
+		return 0
+	}
+	est := utf8.RuneCountInString(trimmed) / 2
+	if est < 1 {
+		est = 1
+	}
+	return est
+}
+
+func (s *ChatStore) setLastCompactionTurnID(id string) {
+	if id == "" {
+		s.lastCompactionTurnID.Store(nil)
+		return
+	}
+	v := id
+	s.lastCompactionTurnID.Store(&v)
+}
+
+func (s *ChatStore) getLastCompactionTurnID() string {
+	if p := s.lastCompactionTurnID.Load(); p != nil {
+		return *p
+	}
+	return ""
+}
+
+// EstimateSessionTokens returns the active context occupancy (latest
+// non-aborted API step's input+output tokens), falling back to a local tail
+// character estimate ONLY before the first API usage report or right after
+// /compact — strictly scanning turns AFTER the latest CompactionDivider and
+// NEVER summing pre-compaction scrollback or cumulative billing tokens!
+// Note: must remain completely lock-free because reactive memos (e.g.
+// renderTopEdgeContextMeter) invoke it synchronously inside Signal.Set flushes
+// while ChatStore methods still hold s.mu.
 func (s *ChatStore) EstimateSessionTokens() int {
-	u := s.Usage.Peek()
-	if total := u.InputTokens + u.OutputTokens; total > 0 {
-		return total
+	if s.ActiveContextTokens != nil {
+		if active := s.ActiveContextTokens.Peek(); active > 0 {
+			return active
+		}
+	}
+	turns := s.Turns.Peek()
+	startIdx := 0
+	if compTurnID := s.getLastCompactionTurnID(); compTurnID != "" {
+		for i := len(turns) - 1; i >= 0; i-- {
+			if turns[i] != nil && turns[i].ID == compTurnID {
+				startIdx = i + 1
+				break
+			}
+		}
 	}
 	chars := 0
-	for _, tm := range s.Turns.Peek() {
+	for _, tm := range turns[startIdx:] {
 		if tm == nil {
 			continue
 		}
-		chars += len([]rune(tm.Text.Peek()))
-		chars += len([]rune(tm.Thinking.Peek()))
+		chars += utf8.RuneCountInString(tm.Text.Peek())
+		chars += utf8.RuneCountInString(tm.Thinking.Peek())
 	}
 	if chars == 0 {
 		return 0
@@ -650,7 +711,7 @@ func (s *ChatStore) ContextWindow() int {
 	return cw
 }
 
-// ContextFraction returns [0, 1] usage against the active model's real window.
+// ContextFraction returns [0, 1] active context occupancy against the active model's real window.
 func (s *ChatStore) ContextFraction() float32 {
 	cw := s.ContextWindow()
 	if cw <= 0 {
@@ -665,6 +726,45 @@ func (s *ChatStore) ContextFraction() float32 {
 		f = 1
 	}
 	return f
+}
+
+func outputReserveForWindow(cw int) int {
+	switch {
+	case cw <= 0:
+		return 0
+	case cw >= 64000:
+		return 16384
+	case cw >= 16000:
+		return 4096
+	default:
+		return cw / 4
+	}
+}
+
+// EffectiveCompactThresholdPct returns Alma's effective auto-compaction threshold
+// percentage: min(userThresholdPct, floor((window - outputReserve) / window * 100)).
+func (s *ChatStore) EffectiveCompactThresholdPct() float32 {
+	cw := s.ContextWindow()
+	if cw <= 0 {
+		return 80
+	}
+	userPct := 80
+	if thresh := s.AutoCompactThresholdTokens(); thresh > 0 {
+		userPct = int(float64(thresh) / float64(cw) * 100.0)
+	}
+	reserve := outputReserveForWindow(cw)
+	reservePct := int(float64(cw-reserve) / float64(cw) * 100.0)
+	eff := userPct
+	if reservePct > 0 && reservePct < eff {
+		eff = reservePct
+	}
+	if eff < 5 {
+		eff = 5
+	}
+	if eff > 98 {
+		eff = 98
+	}
+	return float32(eff)
 }
 
 // RecordLearnedHint increments usage count for an auto-retiring composer hint.
@@ -898,13 +998,17 @@ func isProtocolDocWriteURI(uri string) bool {
 	return strings.HasSuffix(u, ".asterml")
 }
 
-// RecordTurnUsage accumulates token & prompt-cache stats returned by Session.Send.
+// RecordTurnUsage accumulates cumulative billing token & prompt-cache stats
+// while updating ActiveContextTokens to the latest turn's occupancy (never summing).
 func (s *ChatStore) RecordTurnUsage(inputTokens, cachedTokens, outputTokens int) {
 	u := s.Usage.Peek()
 	u.InputTokens += inputTokens
 	u.CachedTokens += cachedTokens
 	u.OutputTokens += outputTokens
 	s.Usage.Set(u)
+	if s.ActiveContextTokens != nil && inputTokens+outputTokens > 0 {
+		s.ActiveContextTokens.Set(inputTokens + outputTokens)
+	}
 }
 
 // HydratePending restores a pending approval card returned by Session.PendingApproval(),
@@ -1300,6 +1404,9 @@ func (s *ChatStore) RecordTurnTelemetry(turnID string, tel TurnTelemetry) {
 			if merged.CacheWriteTokens == 0 {
 				merged.CacheWriteTokens = prev.CacheWriteTokens
 			}
+			if merged.ContextTokens == 0 {
+				merged.ContextTokens = prev.ContextTokens
+			}
 			if merged.CostUSD == 0 {
 				merged.CostUSD = prev.CostUSD
 			}
@@ -1323,6 +1430,13 @@ func (s *ChatStore) RecordTurnTelemetry(turnID string, tel TurnTelemetry) {
 	}
 	s.mu.Unlock()
 
+	if s.ActiveContextTokens != nil {
+		if tel.ContextTokens > 0 {
+			s.ActiveContextTokens.Set(tel.ContextTokens)
+		} else if !alreadyRecorded && tel.InputTokens+tel.OutputTokens > 0 {
+			s.ActiveContextTokens.Set(tel.InputTokens + tel.OutputTokens)
+		}
+	}
 	if !alreadyRecorded && (tel.InputTokens > 0 || tel.CacheReadTokens > 0 || tel.OutputTokens > 0 || tel.CostUSD > 0 || tel.CacheWriteTokens > 0) {
 		u := s.Usage.Peek()
 		u.InputTokens += tel.InputTokens

@@ -57,7 +57,7 @@ var builtinCardSpecs = []CardHelpSpec{
 		Kind:           "ratio_dilution",
 		Aliases:        []string{"mastermix", "ratio_prep", "solution_prep"},
 		Fence:          "asterlab",
-		Purpose:        "Proportional stock:diluent ratio bar and scimath-computed working volume KPIs (1:N dilution).",
+		Purpose:        "Liquid stock:diluent 1:N ratio bar and scimath-computed working volume KPIs (for liquid stocks; use mass_volume for w/v solids).",
 		RequiredFields: []string{"kind", "ratio_denom (>=1)", "volume_per_target_ul (or volume_per_well_ul)", "target_count (or wells)"},
 		OptionalFields: []string{"title", "overage_pct (default 10)", "stock_name", "diluent_name"},
 		CardActions:    []string{"插入笔记"},
@@ -70,6 +70,30 @@ var builtinCardSpecs = []CardHelpSpec{
 			"overage_pct: 10\n" +
 			"stock_name: Ki67 原液\n" +
 			"diluent_name: 1% BSA/PBST\n" +
+			"```",
+	},
+	{
+		Kind:           "mass_volume",
+		Aliases:        []string{"solid_prep", "wv_prep", "weigh_prep"},
+		Fence:          "asterlab",
+		Purpose:        "Solid mass-volume (w/v % or mg/mL) weighing & solvent prep card (never uses liquid 1:N ratio).",
+		RequiredFields: []string{"kind", "solute (e.g. BSA)", "final_volume", "volume_unit (mL|µL|L)", "target_pct (w/v %) or target_conc + target_unit"},
+		OptionalFields: []string{"title", "mass_needed", "mass_unit (g|mg|µg)", "solvent (e.g. TBST)", "overage_pct", "storage", "notes"},
+		CardActions:    []string{"插入笔记"},
+		Template: "```asterlab\n" +
+			"kind: mass_volume\n" +
+			"title: 5% BSA 封闭液配制 (w/v)\n" +
+			"solute: BSA 干粉\n" +
+			"solvent: 1× TBST\n" +
+			"target_pct: 5\n" +
+			"final_volume: 44\n" +
+			"volume_unit: mL\n" +
+			"mass_needed: 2.2\n" +
+			"mass_unit: g\n" +
+			"overage_pct: 10\n" +
+			"storage: 4°C 避光保存\n" +
+			"notes:\n" +
+			"  - 先加约 80% 体积 TBST 充分溶解后再定容至 44 mL\n" +
 			"```",
 	},
 	{

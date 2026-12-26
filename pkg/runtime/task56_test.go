@@ -295,12 +295,36 @@ func TestModelProfileBudgetsWiredIntoSessionAndGuards(t *testing.T) {
 	if sess.Harness == nil || sess.Harness.Budget == nil {
 		t.Fatal("expected Harness.Budget initialized")
 	}
-	// ContextWindow=32000 -> MaxSessionTokens should be capped <= 32000 (or half / profile budget).
-	// Verify RecordTokens transitions through warn/exceeded without panics.
+	// Default MaxSessionTokens == 0 (unlimited cumulative multi-turn billing):
+	// accumulating 40k billing tokens on a 32k context window must NOT lock out tools.
+	for i := 0; i < 40; i++ {
+		if w, ex := sess.Harness.Budget.RecordTokens(1000); w || ex {
+			t.Fatalf("expected default MaxSessionTokens=0 to stay unlimited at %dk tokens, got warn=%v exceeded=%v", i+1, w, ex)
+		}
+	}
+
+	// Explicit MaxSessionTokens > 0 must still honor CompactThresholdRatio warning and hard cap.
+	sessCap, err := OpenSession(ctx, SessionConfig{
+		VaultRoot:        vault,
+		SessionID:        "s-profile-cap",
+		DocID:            "exp-prof",
+		Goal:             "verify explicit session token budget",
+		Model:            &scriptedModel{},
+		Doc:              doc,
+		Gate:             gate,
+		Router:           router,
+		ModelProfile:     &prof,
+		MaxSessionTokens: 32000,
+	})
+	if err != nil {
+		t.Fatalf("OpenSession with explicit MaxSessionTokens: %v", err)
+	}
+	defer sessCap.Close()
+
 	warn := false
 	exceeded := false
 	for i := 0; i < 40; i++ {
-		w, ex := sess.Harness.Budget.RecordTokens(1000)
+		w, ex := sessCap.Harness.Budget.RecordTokens(1000)
 		if w {
 			warn = true
 		}
@@ -310,6 +334,6 @@ func TestModelProfileBudgetsWiredIntoSessionAndGuards(t *testing.T) {
 		}
 	}
 	if !warn || !exceeded {
-		t.Fatalf("expected ModelProfile token budget to warn and eventually exceed within 40k tokens on 32k context window, got warn=%v exceeded=%v", warn, exceeded)
+		t.Fatalf("expected explicit MaxSessionTokens=32000 to warn and eventually exceed within 40k tokens, got warn=%v exceeded=%v", warn, exceeded)
 	}
 }

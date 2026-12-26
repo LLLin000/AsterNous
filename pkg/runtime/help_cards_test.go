@@ -52,7 +52,7 @@ func TestHelpCardsIndexAndAllTenKinds(t *testing.T) {
 		t.Fatalf("unmarshal help://cards: %v", err)
 	}
 	wantCards := []string{
-		"plate_layout", "ratio_dilution", "serial_dilution",
+		"plate_layout", "ratio_dilution", "mass_volume", "serial_dilution",
 		"schedule_calendar", "calendar_agenda", "antibody",
 		"protocol_brief", "vivarium", "timer_plan", "krt_table",
 	}

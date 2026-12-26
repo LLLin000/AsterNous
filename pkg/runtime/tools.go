@@ -141,11 +141,11 @@ func (tt *toolTelemetry) recordFull(toolName, argsJSON string, start time.Time, 
 		errCode = err.Error()
 	}
 	if len(outStr) > 8192 {
-		outStr = outStr[:8192] + "..."
+		outStr = truncateUTF8Bytes(outStr, 8192) + "..."
 	}
 	trimArgs := argsJSON
 	if len(trimArgs) > 4096 {
-		trimArgs = trimArgs[:4096] + "..."
+		trimArgs = truncateUTF8Bytes(trimArgs, 4096) + "..."
 	}
 	callID := fmt.Sprintf("rt-%d", runtimeCallSeq.Add(1))
 	if tt != nil && tt.Bus != nil {
@@ -1592,8 +1592,9 @@ func (t *EditTool) runLedgerEdit(argsJSON string, start time.Time, uri string, o
 }
 
 func safeShort(s string) string {
-	if len(s) <= 8 {
+	r := []rune(s)
+	if len(r) <= 8 {
 		return s
 	}
-	return strings.TrimSpace(s[:8])
+	return strings.TrimSpace(string(r[:8]))
 }

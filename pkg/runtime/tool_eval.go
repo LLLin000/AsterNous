@@ -60,7 +60,7 @@ type evalRequest struct {
 }
 
 func evalToolInfo(policy EvalPolicy) *schema.ToolInfo {
-	desc := "Execute scientific calculations, data analysis, CSV/plate processing, plotting (SVG/PNG), or standalone HTML interactive outputs. On desktop, runs native Python/R/Shell under ApprovalMode and falls back seamlessly to embedded pure-Go JavaScript when Python is unavailable. On mobile, runs embedded pure-Go ES6 JavaScript. Any PNG/SVG/PDF/HTML/CSV files saved in the working directory are returned in artifacts[] and auto-rendered inline in chat — do NOT re-embed them with Markdown ![](...) links."
+	desc := "Run scientific calculations, data analysis, plotting (SVG/PNG), or HTML outputs (desktop: Python/R/Shell with JS fallback; mobile: embedded JS). Saved PNG/SVG/PDF/HTML/CSV/TSV files appear in artifacts[] and auto-render inline (save multi-row tables to .csv/.tsv for Excel/Prism copy; never re-embed images via ![](...))."
 	rtDesc := "Execution runtime: 'auto' (default: native python if installed, else embedded js) | 'python' | 'r' | 'shell' | 'js'"
 	if policy.MobileMode {
 		desc = "Execute lightweight scientific calculations, unit conversions, dilution math, and CSV/JSON data analysis in the embedded pure-Go ES6 JavaScript sandbox."
@@ -116,7 +116,7 @@ func buildEvalTool(cfg HarnessConfig) LoopTool {
 			// Native desktop Python/R/Shell goes through unified ApprovalMode.
 			preview := fmt.Sprintf("# eval (%s)\n%s", resolvedRT, req.Code)
 			if len(preview) > 4000 {
-				preview = preview[:4000] + "\n... (truncated)"
+				preview = truncateUTF8Bytes(preview, 4000) + "\n... (truncated)"
 			}
 			return &PendingWrite{
 				ToolName:    "eval",
@@ -387,7 +387,7 @@ func truncateOutput(s string, maxBytes int) string {
 	if maxBytes <= 0 || len(s) <= maxBytes {
 		return s
 	}
-	return s[:maxBytes] + "\n... [output truncated]"
+	return truncateUTF8Bytes(s, maxBytes) + "\n... [output truncated]"
 }
 
 func mediaKindByExt(path string) string {

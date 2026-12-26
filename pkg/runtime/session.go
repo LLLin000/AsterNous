@@ -87,11 +87,12 @@ type TurnResult struct {
 	Reasoning        string
 	PendingApproval  *ApprovalRequest
 	Compacted        bool
-	InputTokens      int
-	CachedTokens     int
-	CacheWriteTokens int
-	OutputTokens     int
-	FinishReason     string
+	InputTokens         int
+	CachedTokens        int
+	CacheWriteTokens    int
+	OutputTokens        int
+	ActiveContextTokens int
+	FinishReason        string
 	CostUSD          float64
 	Provider         string
 	ResolvedModel    string
@@ -563,10 +564,76 @@ func (s *Session) docHash() string {
 	return ""
 }
 
+const cancelledTurnCoalesceNotice = "[上一条请求已被用户中断，请忽略上述未完成请求，仅回应以下新请求]"
+
+func sanitizeReplayToolArgs(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "{}"
+	}
+	if json.Valid([]byte(trimmed)) {
+		return trimmed
+	}
+	if repaired, ok := model.RepairToolArgsJSON(trimmed); ok && json.Valid([]byte(repaired)) {
+		return repaired
+	}
+	return "{}"
+}
+
+func lineageEndedWithHollowCancel(entries []tx.SessionEntry) bool {
+	for i := len(entries) - 1; i >= 0; i-- {
+		e := entries[i]
+		switch e.Kind {
+		case "branch", "approval_decision", "confirmed_decision", "doc_snapshot", "rewind", "session_meta":
+			continue
+		case "assistant":
+			return e.Cancelled && strings.TrimSpace(e.Content) == "" && len(e.ToolCalls) == 0
+		default:
+			return false
+		}
+	}
+	return false
+}
+
+func appendOrCoalesceUserMessage(msgs []*schema.Message, userMsg *schema.Message, prevWasCancelled bool) []*schema.Message {
+	if userMsg == nil {
+		return msgs
+	}
+	if len(msgs) > 0 && msgs[len(msgs)-1] != nil && msgs[len(msgs)-1].Role == schema.User {
+		prev := *msgs[len(msgs)-1]
+		sep := "\n\n"
+		if prevWasCancelled {
+			sep = "\n\n" + cancelledTurnCoalesceNotice + "\n\n"
+		}
+		if len(prev.UserInputMultiContent) > 0 || len(userMsg.UserInputMultiContent) > 0 {
+			var parts []schema.MessageInputPart
+			if len(prev.UserInputMultiContent) > 0 {
+				parts = append(parts, prev.UserInputMultiContent...)
+			} else if strings.TrimSpace(prev.Content) != "" {
+				parts = append(parts, schema.MessageInputPart{Type: schema.ChatMessagePartTypeText, Text: prev.Content})
+			}
+			parts = append(parts, schema.MessageInputPart{Type: schema.ChatMessagePartTypeText, Text: sep})
+			if len(userMsg.UserInputMultiContent) > 0 {
+				parts = append(parts, userMsg.UserInputMultiContent...)
+			} else if strings.TrimSpace(userMsg.Content) != "" {
+				parts = append(parts, schema.MessageInputPart{Type: schema.ChatMessagePartTypeText, Text: userMsg.Content})
+			}
+			prev.UserInputMultiContent = parts
+		}
+		prev.Content = prev.Content + sep + userMsg.Content
+		msgs[len(msgs)-1] = &prev
+		return msgs
+	}
+	return append(msgs, userMsg)
+}
+
 // reconstructMessages scans backward to the latest persisted compaction node
-// and rebuilds full-fidelity messages (including tool_calls, tool_results,
-// reasoning, and pinned compaction invariants) from there so compaction is
-// persisted ONCE and reused — never recomputed every turn.
+// and rebuilds wire-safe full-fidelity messages (including tool_calls, tool_results,
+// reasoning, and pinned confirmed decisions) while enforcing OMP/Alma replay hygiene:
+//   - drops hollow 0-byte cancelled/empty assistant turns (even if they hold reasoning only)
+//   - coalesces adjacent user turns cleanly (marking interrupted prior requests)
+//   - synthesizes aborted tool_result entries for any orphaned tool_use calls
+//   - sanitizes malformed/empty tool_call arguments to valid JSON "{}"
 func reconstructMessages(entries []tx.SessionEntry) []*schema.Message {
 	startIdx := 0
 	for i := len(entries) - 1; i >= 0; i-- {
@@ -576,14 +643,94 @@ func reconstructMessages(entries []tx.SessionEntry) []*schema.Message {
 		}
 	}
 
+	// Collect confirmed_decision entries from before (and up to) the compaction
+	// boundary so every user-confirmed decision survives compaction verbatim.
+	var preCompactDecisions []compaction.ConfirmedDecision
+	if startIdx > 0 {
+		for _, e := range entries[:startIdx] {
+			if e.Kind == "confirmed_decision" {
+				preCompactDecisions = append(preCompactDecisions, compaction.ConfirmedDecision{
+					Question:  e.Question,
+					Answer:    e.Answer,
+					Timestamp: e.Timestamp,
+				})
+			}
+		}
+	}
+
 	msgs := make([]*schema.Message, 0, len(entries)-startIdx)
 	seenCallIDs := make(map[string]struct{})
+	var pendingCalls []schema.ToolCall
+	pendingSet := make(map[string]struct{})
+	prevTurnCancelled := false
+
+	flushPendingAbortedTools := func() {
+		if len(pendingCalls) == 0 {
+			return
+		}
+		for _, tc := range pendingCalls {
+			id := strings.TrimSpace(tc.ID)
+			if id == "" {
+				continue
+			}
+			if _, stillPending := pendingSet[id]; !stillPending {
+				continue
+			}
+			delete(pendingSet, id)
+			msgs = append(msgs, &schema.Message{
+				Role:       schema.Tool,
+				ToolCallID: id,
+				ToolName:   tc.Function.Name,
+				Content:    "[Aborted: tool execution was cancelled by user]",
+			})
+		}
+		pendingCalls = nil
+	}
+
+	appendAssistant := func(e tx.SessionEntry) {
+		var tcs []schema.ToolCall
+		for _, r := range e.ToolCalls {
+			id := strings.TrimSpace(r.ID)
+			if id != "" {
+				seenCallIDs[id] = struct{}{}
+			}
+			tc := schema.ToolCall{
+				ID:       r.ID,
+				Type:     r.Type,
+				Function: schema.FunctionCall{Name: r.Name, Arguments: sanitizeReplayToolArgs(r.Arguments)},
+			}
+			tcs = append(tcs, tc)
+		}
+		// Drop hollow assistant entries (0-byte content & 0 tool calls, including
+		// pre-TTFT cancelled tombstones or reasoning-only aborted turns) so strict
+		// Anthropic/Gemini/OpenAI wire replay never sees empty assistant messages.
+		if strings.TrimSpace(e.Content) == "" && len(tcs) == 0 {
+			if e.Cancelled {
+				prevTurnCancelled = true
+			}
+			return
+		}
+		flushPendingAbortedTools()
+		prevTurnCancelled = false
+		msg := schema.AssistantMessage(e.Content, tcs)
+		msg.ReasoningContent = e.Reasoning
+		msgs = append(msgs, msg)
+		for _, tc := range tcs {
+			if id := strings.TrimSpace(tc.ID); id != "" {
+				pendingCalls = append(pendingCalls, tc)
+				pendingSet[id] = struct{}{}
+			}
+		}
+	}
+
 	for _, e := range entries[startIdx:] {
 		switch e.Kind {
 		case "compaction":
+			flushPendingAbortedTools()
 			var b strings.Builder
-			b.WriteString(strings.TrimSpace(e.Content))
-			if len(e.Invariants) > 0 && !strings.Contains(e.Content, "[Scientific Invariants Anchor]") {
+			compText := compaction.EnsureConfirmedDecisions(strings.TrimSpace(e.Content), preCompactDecisions)
+			b.WriteString(compText)
+			if len(e.Invariants) > 0 && !strings.Contains(compText, "[Scientific Invariants Anchor]") {
 				b.WriteString("\n[Scientific Invariants Anchor]\n")
 				for _, inv := range e.Invariants {
 					b.WriteString("- " + inv + "\n")
@@ -591,22 +738,11 @@ func reconstructMessages(entries []tx.SessionEntry) []*schema.Message {
 			}
 			msgs = append(msgs, schema.SystemMessage(strings.TrimSpace(b.String())))
 		case "user":
-			msgs = append(msgs, schema.UserMessage(e.Content))
+			flushPendingAbortedTools()
+			msgs = appendOrCoalesceUserMessage(msgs, schema.UserMessage(e.Content), prevTurnCancelled)
+			prevTurnCancelled = false
 		case "assistant":
-			var tcs []schema.ToolCall
-			for _, r := range e.ToolCalls {
-				if id := strings.TrimSpace(r.ID); id != "" {
-					seenCallIDs[id] = struct{}{}
-				}
-				tcs = append(tcs, schema.ToolCall{
-					ID:       r.ID,
-					Type:     r.Type,
-					Function: schema.FunctionCall{Name: r.Name, Arguments: r.Arguments},
-				})
-			}
-			msg := schema.AssistantMessage(e.Content, tcs)
-			msg.ReasoningContent = e.Reasoning
-			msgs = append(msgs, msg)
+			appendAssistant(e)
 		case "tool":
 			callID := strings.TrimSpace(e.ToolCallID)
 			if callID == "" {
@@ -615,33 +751,26 @@ func reconstructMessages(entries []tx.SessionEntry) []*schema.Message {
 			if _, ok := seenCallIDs[callID]; !ok {
 				continue
 			}
+			delete(pendingSet, callID)
 			msgs = append(msgs, &schema.Message{
 				Role:       schema.Tool,
 				ToolCallID: e.ToolCallID,
 				ToolName:   e.ToolName,
 				Content:    e.Content,
 			})
-		case "branch", "approval_decision", "doc_snapshot", "rewind", "session_meta":
-			// control metadata records are not model messages.
+		case "branch", "approval_decision", "confirmed_decision", "doc_snapshot", "rewind", "session_meta":
+			// control & decision metadata records are not raw wire role messages.
 		default:
 			// Backwards compatibility for legacy entries lacking Kind.
 			switch e.Role {
 			case "user":
-				msgs = append(msgs, schema.UserMessage(e.Content))
+				flushPendingAbortedTools()
+				msgs = appendOrCoalesceUserMessage(msgs, schema.UserMessage(e.Content), prevTurnCancelled)
+				prevTurnCancelled = false
 			case "assistant":
-				var tcs []schema.ToolCall
-				for _, r := range e.ToolCalls {
-					if id := strings.TrimSpace(r.ID); id != "" {
-						seenCallIDs[id] = struct{}{}
-					}
-					tcs = append(tcs, schema.ToolCall{
-						ID:       r.ID,
-						Type:     r.Type,
-						Function: schema.FunctionCall{Name: r.Name, Arguments: r.Arguments},
-					})
-				}
-				msgs = append(msgs, schema.AssistantMessage(e.Content, tcs))
+				appendAssistant(e)
 			case "system":
+				flushPendingAbortedTools()
 				msgs = append(msgs, schema.SystemMessage(e.Content))
 			case "tool":
 				callID := strings.TrimSpace(e.ToolCallID)
@@ -651,10 +780,12 @@ func reconstructMessages(entries []tx.SessionEntry) []*schema.Message {
 				if _, ok := seenCallIDs[callID]; !ok {
 					continue
 				}
+				delete(pendingSet, callID)
 				msgs = append(msgs, &schema.Message{Role: schema.Tool, ToolCallID: e.ToolCallID, ToolName: e.ToolName, Content: e.Content})
 			}
 		}
 	}
+	flushPendingAbortedTools()
 	return msgs
 }
 
@@ -771,10 +902,11 @@ func (s *Session) SendContent(ctx context.Context, userText string, attachments 
 				keep = 0
 			}
 			tmpComp := compaction.NewCompactor(compaction.Config{
-				MaxMessages:  1,
-				KeepRecent:   keep,
-				Summarizer:   compaction.DefaultScientificSummarizer,
-				HandoffModel: s.Config.SummarizerModel,
+				MaxMessages:        1,
+				KeepRecent:         keep,
+				Summarizer:         compaction.DefaultScientificSummarizer,
+				HandoffModel:       s.Config.SummarizerModel,
+				ConfirmedDecisions: s.confirmedDecisions(),
 			})
 			out, cerr = tmpComp.Compact(ctx, msgs, s.workspaceInvariants())
 		}
@@ -884,7 +1016,7 @@ func (s *Session) SendContent(ctx context.Context, userText string, attachments 
 		}
 		userMsg.UserInputMultiContent = parts
 	}
-	msgs = append(msgs, userMsg)
+	msgs = appendOrCoalesceUserMessage(msgs, userMsg, !res.Compacted && lineageEndedWithHollowCancel(lineage))
 
 	rawPreTurnEst := compaction.EstimateRawTokens(msgs, sysPrompt)
 
@@ -972,10 +1104,11 @@ func (s *Session) SendContent(ctx context.Context, userText string, attachments 
 				keep = len(body) - 1
 			}
 			tmpComp := compaction.NewCompactor(compaction.Config{
-				MaxMessages:  1,
-				KeepRecent:   keep,
-				Summarizer:   compaction.DefaultScientificSummarizer,
-				HandoffModel: s.Config.SummarizerModel,
+				MaxMessages:        1,
+				KeepRecent:         keep,
+				Summarizer:         compaction.DefaultScientificSummarizer,
+				HandoffModel:       s.Config.SummarizerModel,
+				ConfirmedDecisions: s.confirmedDecisions(),
 			})
 			cres, cerr = tmpComp.Compact(fctx, body, s.workspaceInvariants())
 		}
@@ -1051,14 +1184,19 @@ func (s *Session) SendContent(ctx context.Context, userText string, attachments 
 		res.CachedTokens = outcome.CachedTokens
 		res.CacheWriteTokens = outcome.CacheWriteTokens
 		res.OutputTokens = outcome.OutputTokens
+		res.ActiveContextTokens = outcome.ActiveContextTokens
 		res.FinishReason = outcome.FinishReason
 		res.CostUSD = outcome.CostUSD
 		res.Provider = outcome.Provider
 		res.ResolvedModel = outcome.ResolvedModel
 		res.FirstTokenMs = outcome.FirstTokenMs
-		if outcome.InputTokens > 0 {
-			s.estimator.ObserveActual(modelKey, rawPreTurnEst, outcome.InputTokens)
-			s.compGate.RecordPromptUsage(outcome.InputTokens)
+		stepPrompt := outcome.LastStepPromptTokens
+		if stepPrompt <= 0 {
+			stepPrompt = outcome.InputTokens
+		}
+		if stepPrompt > 0 {
+			s.estimator.ObserveActual(modelKey, rawPreTurnEst, stepPrompt)
+			s.compGate.RecordPromptUsage(stepPrompt)
 		}
 	}
 
@@ -1098,16 +1236,20 @@ func (s *Session) SendContent(ctx context.Context, userText string, attachments 
 
 	if runErr != nil {
 		isCancelled := errors.Is(runErr, context.Canceled) || errors.Is(turnCtx.Err(), context.Canceled)
-		// Guarantee partial assistant output is persisted on cancel so reload
-		// never loses streamed text/reasoning or leaves an orphaned user turn.
-		if isCancelled && assistantEntryID == "" && (strings.TrimSpace(res.Text) != "" || strings.TrimSpace(res.Reasoning) != "") {
+		// Always persist a Cancelled tombstone (even on 0-byte pre-TTFT abort)
+		// so reload never leaves an orphaned user bubble without "已停止生成".
+		if isCancelled && assistantEntryID == "" {
+			usage := buildTurnUsageRecord(s.Harness.loopConfig(turnID), outcome, start)
+			if usage != nil {
+				usage.ContextTokens = 0
+			}
 			if id, aerr := s.Harness.Tree.Append(tx.SessionEntry{
 				Kind:      "assistant",
 				Role:      "assistant",
 				Content:   res.Text,
 				Reasoning: res.Reasoning,
 				Cancelled: true,
-				Usage:     buildTurnUsageRecord(s.Harness.loopConfig(turnID), outcome, start),
+				Usage:     usage,
 				DocHash:   s.docHash(),
 			}); aerr == nil {
 				assistantEntryID = id
@@ -1169,6 +1311,7 @@ func (s *Session) SendContent(ctx context.Context, userText string, attachments 
 		OutputTokens:     res.OutputTokens,
 		CachedTokens:     res.CachedTokens,
 		CacheWriteTokens: res.CacheWriteTokens,
+		ContextTokens:    res.ActiveContextTokens,
 	})
 	_ = s.persistScenes()
 	return res, nil
@@ -1324,6 +1467,7 @@ func (s *Session) RespondApprovalWithAnswer(ctx context.Context, interruptID str
 		res.CachedTokens = outcome.CachedTokens
 		res.CacheWriteTokens = outcome.CacheWriteTokens
 		res.OutputTokens = outcome.OutputTokens
+		res.ActiveContextTokens = outcome.ActiveContextTokens
 		res.CostUSD = outcome.CostUSD
 		res.Provider = outcome.Provider
 		res.ResolvedModel = outcome.ResolvedModel
@@ -1366,14 +1510,18 @@ func (s *Session) RespondApprovalWithAnswer(ctx context.Context, interruptID str
 
 	if runErr != nil {
 		isCancelled := errors.Is(runErr, context.Canceled) || errors.Is(ctx.Err(), context.Canceled)
-		if isCancelled && assistantEntryID == "" && (strings.TrimSpace(res.Text) != "" || strings.TrimSpace(res.Reasoning) != "") {
+		if isCancelled && assistantEntryID == "" {
+			usage := buildTurnUsageRecord(s.Harness.loopConfig(turnID), outcome, start)
+			if usage != nil {
+				usage.ContextTokens = 0
+			}
 			if id, aerr := s.Harness.Tree.Append(tx.SessionEntry{
 				Kind:      "assistant",
 				Role:      "assistant",
 				Content:   res.Text,
 				Reasoning: res.Reasoning,
 				Cancelled: true,
-				Usage:     buildTurnUsageRecord(s.Harness.loopConfig(turnID), outcome, start),
+				Usage:     usage,
 				DocHash:   s.docHash(),
 			}); aerr == nil {
 				assistantEntryID = id
@@ -1427,6 +1575,7 @@ func (s *Session) RespondApprovalWithAnswer(ctx context.Context, interruptID str
 		OutputTokens:     res.OutputTokens,
 		CachedTokens:     res.CachedTokens,
 		CacheWriteTokens: res.CacheWriteTokens,
+		ContextTokens:    res.ActiveContextTokens,
 	})
 	return res, nil
 }
@@ -1783,11 +1932,12 @@ func (s *Session) CompactNowWithFocus(ctx context.Context, focus string) (*compa
 		keep = 0
 	}
 	comp := compaction.NewCompactor(compaction.Config{
-		MaxMessages:  1,
-		KeepRecent:   keep,
-		Summarizer:   compaction.DefaultScientificSummarizer,
-		HandoffModel: s.Config.SummarizerModel,
-		Focus:        cleanFocus,
+		MaxMessages:        1,
+		KeepRecent:         keep,
+		Summarizer:         compaction.DefaultScientificSummarizer,
+		HandoffModel:       s.Config.SummarizerModel,
+		Focus:              cleanFocus,
+		ConfirmedDecisions: s.confirmedDecisions(),
 	})
 	out, err := comp.Compact(ctx, msgs, pinned)
 	if err != nil {
@@ -1919,6 +2069,16 @@ func (s *Session) workspaceInvariants() []compaction.Invariant {
 		}
 	}
 	return pinned
+}
+
+func (s *Session) confirmedDecisions() []compaction.ConfirmedDecision {
+	if s == nil {
+		return nil
+	}
+	if s.Harness != nil {
+		return s.Harness.collectConfirmedDecisions(s.Workspace)
+	}
+	return nil
 }
 
 func (s *Session) buildLocalHandoffSummary(lineage []tx.SessionEntry, invs []compaction.Invariant) string {

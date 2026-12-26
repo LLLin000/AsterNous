@@ -1041,6 +1041,9 @@ func (c *LiveController) RenameSession(sessionID, title string) error {
 			cur = append([]SessionMeta{{ID: sid, Title: clean, TitleSource: "user", UpdatedAt: time.Now()}}, cur...)
 		}
 		c.store.Sessions.Set(cur)
+		if c.store.ActiveSessionTitle != nil && c.store.ActiveSessionID.Peek() == sid {
+			c.store.ActiveSessionTitle.Set(clean)
+		}
 	})
 	if onTitle != nil {
 		onTitle(sid, clean, "user")
@@ -1375,6 +1378,9 @@ func (c *LiveController) maybeAutoTitle(sess *asternous.Session, userPrompt, ass
 				cur = append([]SessionMeta{{ID: sid, Title: clean, TitleSource: "auto", UpdatedAt: time.Now()}}, cur...)
 			}
 			c.store.Sessions.Set(cur)
+			if c.store.ActiveSessionTitle != nil && c.store.ActiveSessionID.Peek() == sid {
+				c.store.ActiveSessionTitle.Set(clean)
+			}
 		})
 		if onTitle != nil {
 			onTitle(sid, clean, "auto")
@@ -1438,6 +1444,7 @@ func (c *LiveController) finishTurn(asst *agent.TurnModel, sess *asternous.Sessi
 			OutputTokens:     res.OutputTokens,
 			CacheReadTokens:  res.CachedTokens,
 			CacheWriteTokens: res.CacheWriteTokens,
+			ContextTokens:    res.ActiveContextTokens,
 			CostUSD:          res.CostUSD,
 			FirstTokenMs:     res.FirstTokenMs,
 			DurationMs:       res.TotalLatencyMs,

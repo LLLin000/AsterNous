@@ -3,6 +3,7 @@ package runtime
 import (
 	"context"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -372,18 +373,79 @@ func NewScientificHarness(ctx context.Context, cfg HarnessConfig) (*ScientificHa
 }
 
 // CompactHistory compacts conversation messages while anchoring L1 invariants
-// from WorkspaceLedger so units, sample counts, constraints, and rejected
-// options are never dropped.
+// and persisted confirmed_decision Q&A pairs from SessionTree & WorkspaceLedger
+// so units, sample counts, constraints, and user-confirmed decisions are never dropped.
 func (h *ScientificHarness) CompactHistory(ctx context.Context, messages []*schema.Message, wl *WorkspaceLedger, extra []compaction.Invariant) (*compaction.CompactionResult, error) {
 	pinned := h.collectPinnedInvariants(wl, extra)
-	return h.Comp.Compact(ctx, messages, pinned)
+	decisions := h.collectConfirmedDecisions(wl)
+	if len(decisions) == 0 {
+		return h.Comp.Compact(ctx, messages, pinned)
+	}
+	comp := compaction.NewCompactor(compaction.Config{
+		MaxMessages:        h.Config.MaxMessagesBeforeCompact,
+		KeepRecent:         4,
+		Summarizer:         compaction.DefaultScientificSummarizer,
+		HandoffModel:       h.Config.SummarizerModel,
+		ConfirmedDecisions: decisions,
+	})
+	return comp.Compact(ctx, messages, pinned)
 }
 
 // CompactHistoryForce triggers compaction whenever len(messages) > KeepRecent
 // (used when outbound token threshold fires before MaxMessages is reached).
 func (h *ScientificHarness) CompactHistoryForce(ctx context.Context, messages []*schema.Message, wl *WorkspaceLedger, extra []compaction.Invariant) (*compaction.CompactionResult, error) {
 	pinned := h.collectPinnedInvariants(wl, extra)
-	return h.Comp.CompactForce(ctx, messages, pinned)
+	decisions := h.collectConfirmedDecisions(wl)
+	if len(decisions) == 0 {
+		return h.Comp.CompactForce(ctx, messages, pinned)
+	}
+	comp := compaction.NewCompactor(compaction.Config{
+		MaxMessages:        h.Config.MaxMessagesBeforeCompact,
+		KeepRecent:         4,
+		Summarizer:         compaction.DefaultScientificSummarizer,
+		HandoffModel:       h.Config.SummarizerModel,
+		ConfirmedDecisions: decisions,
+	})
+	return comp.CompactForce(ctx, messages, pinned)
+}
+
+func (h *ScientificHarness) collectConfirmedDecisions(wl *WorkspaceLedger) []compaction.ConfirmedDecision {
+	var out []compaction.ConfirmedDecision
+	if h != nil && h.Tree != nil {
+		if lin, err := h.Tree.Lineage(h.Tree.ActiveLeaf()); err == nil {
+			for _, e := range lin {
+				if e.Kind == "confirmed_decision" {
+					out = append(out, compaction.ConfirmedDecision{
+						Question:  e.Question,
+						Answer:    e.Answer,
+						Timestamp: e.Timestamp,
+					})
+				}
+			}
+		}
+	}
+	if wl != nil {
+		for _, e := range wl.Entries {
+			if e.Kind == StateConfirmedDecision && !e.Resolved && e.Summary != "" {
+				q, a := splitConfirmedSummary(e.Summary)
+				out = append(out, compaction.ConfirmedDecision{
+					Question:  q,
+					Answer:    a,
+					Timestamp: e.UpdatedAt,
+				})
+			}
+		}
+	}
+	return out
+}
+
+func splitConfirmedSummary(s string) (string, string) {
+	for _, sep := range []string{" -> ", " → ", " => "} {
+		if idx := strings.Index(s, sep); idx >= 0 {
+			return strings.TrimSpace(s[:idx]), strings.TrimSpace(s[idx+len(sep):])
+		}
+	}
+	return "", strings.TrimSpace(s)
 }
 
 func (h *ScientificHarness) collectPinnedInvariants(wl *WorkspaceLedger, extra []compaction.Invariant) []compaction.Invariant {
@@ -440,9 +502,10 @@ func resolveModelProfileBudgets(cfg HarnessConfig) (budgetCfg control.BudgetConf
 				maxToolSteps = 24
 			}
 		}
-		if maxSessionTokens <= 0 && p.ContextWindow > 0 {
-			maxSessionTokens = p.ContextWindow
-		}
+		// Keep MaxSessionTokens == 0 (unlimited cumulative multi-turn billing) unless
+		// explicitly configured > 0; active per-turn context occupancy is governed by
+		// compaction, whereas capping cumulative billing at 1x ContextWindow would
+		// permanently lock out tools after ~5-7 turns in long multi-day sessions.
 		if p.CompactThresholdRatio > 0 && p.CompactThresholdRatio <= 1 {
 			warnRatio = p.CompactThresholdRatio
 		}

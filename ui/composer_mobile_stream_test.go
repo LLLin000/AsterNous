@@ -17,7 +17,7 @@ func TestMobile402StreamingBottomBar_ModelChipNotSqueezed(t *testing.T) {
 	store.Streaming.Set(true)
 	store.Input.Set("请改成3次生物重复")
 	store.Effort.Set(agent.EffortMedium)
-	store.Usage.Set(agent.UsageSnapshot{InputTokens: 42000, OutputTokens: 1200})
+	store.RecordTurnUsage(42000, 0, 1200)
 
 	tt := ui.NewTesterWith(func() {
 		RenderChat(store, ChatCallbacks{

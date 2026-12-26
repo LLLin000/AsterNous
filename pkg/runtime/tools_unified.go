@@ -109,6 +109,55 @@ func buildUnifiedTools(h *ScientificHarness, cfg HarnessConfig, effectiveHost *h
 
 	editInfo := unifiedEditToolInfo()
 
+	onAskConfirmed := func(question, answer string) {
+		q := strings.TrimSpace(question)
+		a := strings.TrimSpace(answer)
+		if q == "" && a == "" {
+			return
+		}
+		summary := a
+		if q != "" && a != "" {
+			summary = fmt.Sprintf("%s -> %s", q, a)
+		} else if q != "" {
+			summary = q
+		}
+		if h != nil && h.Tree != nil {
+			_, _ = h.Tree.Append(tx.SessionEntry{
+				Kind:     "confirmed_decision",
+				Role:     "user",
+				ToolName: "ask_user",
+				Question: q,
+				Answer:   a,
+				Content:  summary,
+				DocHash:  h.docHash(),
+			})
+		}
+		if cfg.Workspace != nil {
+			keySeed := strings.ToLower(q)
+			if keySeed == "" {
+				keySeed = strings.ToLower(a)
+			}
+			entry := WorkspaceEntry{
+				ID:        "dec-" + shortHash(hashText(keySeed)),
+				Kind:      StateConfirmedDecision,
+				Summary:   summary,
+				SourceURI: "ask_user://decision",
+			}
+			if err := cfg.Workspace.Upsert(entry); err == nil && h != nil && h.Bus != nil {
+				if snap, serr := cfg.Workspace.SnapshotJSON(); serr == nil {
+					sid, tid := h.telemetry.activeTurn()
+					h.Bus.Publish(control.HarnessEvent{
+						Kind:       control.EventLedgerUpdated,
+						SessionID:  sid,
+						TurnID:     tid,
+						ToolName:   "ask_user",
+						LedgerJSON: string(snap),
+					})
+				}
+			}
+		}
+	}
+
 	tools := []LoopTool{
 		{
 			Name:     "read",
@@ -122,7 +171,7 @@ func buildUnifiedTools(h *ScientificHarness, cfg HarnessConfig, effectiveHost *h
 		buildActTool(effectiveHost.Workspace),
 		buildEvalTool(cfg),
 		buildDelegateTool(h, cfg, readTool, readInfo),
-		buildAskUserTool(cfg.AskUserHandler),
+		buildAskUserTool(cfg.AskUserHandler, onAskConfirmed),
 	}
 
 	return tools
@@ -614,6 +663,9 @@ func buildUnifiedEditTool(h *ScientificHarness, et *EditTool, info *schema.ToolI
 			// 2. OMP Replace + Hashline Patch route for asterml:// and vault:// documents.
 			ompReq, isOMP, ompErr := isOMPEditRequest(argsJSON)
 			if ompErr != nil {
+				if strings.HasPrefix(strings.TrimSpace(ompErr.Error()), "[") {
+					return nil, ompErr
+				}
 				return nil, codedErr("INVALID_ARGS", "invalid OMP edit arguments: "+ompErr.Error(), `use edits:[{old_text,new_text,all?}], edits:[{append:"..."}], old_text/new_text, or patch; see read("help://edit")`)
 			}
 			if isOMP {

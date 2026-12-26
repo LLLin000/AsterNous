@@ -163,6 +163,11 @@ func renderCompactSessionHeader(tok tokens.Tokens, store *ChatStore, cb ChatCall
 			).Children(func() {
 				// Single crisp session title pill opening OverlaySessions.
 				titleFn := func() string {
+					if store.ActiveSessionTitle != nil {
+						if t := strings.TrimSpace(store.ActiveSessionTitle.Get()); t != "" {
+							return t
+						}
+					}
 					activeID := store.ActiveSessionID.Get()
 					for _, sm := range store.Sessions.Get() {
 						if sm.ID == activeID && strings.TrimSpace(sm.Title) != "" {

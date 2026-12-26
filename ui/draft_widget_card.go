@@ -1139,8 +1139,8 @@ func renderDraftFallbackSummary(tok tokens.Tokens, w *asternous.DraftWidget, deb
 		preview := stripDraftDebugTags(strings.TrimSpace(w.AsterMLPreview), debugOn)
 		if preview == "" {
 			preview = stripDraftDebugTags(strings.TrimSpace(string(w.ResultJSON)), debugOn)
-			if len(preview) > 220 {
-				preview = preview[:220] + "…"
+			if r := []rune(preview); len(r) > 220 {
+				preview = string(r[:220]) + "…"
 			}
 		}
 		if preview != "" {

@@ -7,7 +7,6 @@ import (
 	"time"
 
 	"github.com/LLLin000/AsterCore/vizui"
-	"github.com/LLLin000/AsterCore/vizui/chatfence"
 	"github.com/LLLin000/AsterUI/agent"
 
 	asternous "github.com/LLLin000/AsterNous"
@@ -19,11 +18,15 @@ import (
 func (s *ChatStore) resetSessionEphemeraLocked() {
 	maxSteps := s.Settings.Peek().MaxToolSteps
 	s.Usage.Set(agent.UsageSnapshot{MaxToolSteps: maxSteps})
+	if s.ActiveContextTokens != nil {
+		s.ActiveContextTokens.Set(0)
+	}
 	if s.CacheWriteTokens != nil {
 		s.CacheWriteTokens.Set(0)
 	}
 	s.Trace.Set(TraceSnapshot{})
 	s.Compactions.Set(nil)
+	s.setLastCompactionTurnID("")
 	s.LastError.Set(nil)
 	s.ErrorExpanded.Set(false)
 	s.PendingSteerings.Set(nil)
@@ -70,6 +73,9 @@ func (s *ChatStore) NewSession(title, docID string) string {
 	}}, list...)
 	s.Sessions.Set(list)
 	s.ActiveSessionID.Set(id)
+	if s.ActiveSessionTitle != nil {
+		s.ActiveSessionTitle.Set(title)
+	}
 	s.turns = make(map[string]*agent.TurnModel)
 	s.turnExt = make(map[string]*TurnExt)
 	s.turnOrd = nil
@@ -94,6 +100,16 @@ func (s *ChatStore) SwitchSession(id string) {
 		s.SaveSessionDraft(prevID, s.Input.Peek())
 	}
 	s.ActiveSessionID.Set(sid)
+	if s.ActiveSessionTitle != nil {
+		resolvedTitle := ""
+		for _, sm := range s.Sessions.Peek() {
+			if sm.ID == sid && strings.TrimSpace(sm.Title) != "" {
+				resolvedTitle = strings.TrimSpace(sm.Title)
+				break
+			}
+		}
+		s.ActiveSessionTitle.Set(resolvedTitle)
+	}
 	if prevID != sid {
 		s.Input.Set(s.LoadSessionDraft(sid))
 		s.ClearDraftRefs()
@@ -145,8 +161,8 @@ func parseApprovalDecisionAskUser(e tx.SessionEntry) (AskUserEcho, bool) {
 }
 
 // LoadEntries replaces ChatStore turns, tool metadata, diff previews, ask_user
-// decisions, usage/telemetry, branches, and compaction dividers from persisted
-// JSONL SessionEntries returned by LoadHistoryMessages.
+// decisions, usage/telemetry, active context anchor, branches, and compaction
+// dividers from persisted JSONL SessionEntries returned by LoadHistoryMessages.
 func (s *ChatStore) LoadEntries(entries []tx.SessionEntry) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -162,14 +178,69 @@ func (s *ChatStore) LoadEntries(entries []tx.SessionEntry) {
 	var branches []BranchOption
 	var lastAsst *agent.TurnModel
 	var lastExt *TurnExt
+	lastAsstHadTools := false
 
 	usage := agent.UsageSnapshot{MaxToolSteps: s.Settings.Peek().MaxToolSteps}
 	cacheWriteTotal := 0
+	activeCtxTokens := 0
 	trace := TraceSnapshot{}
+
+	applyUsageToTurn := func(ext *TurnExt, e tx.SessionEntry) {
+		if e.Usage == nil {
+			return
+		}
+		if e.Usage.InputTokens > 0 || e.Usage.OutputTokens > 0 || e.Usage.CostUSD > 0 || e.Usage.FirstTokenMs > 0 || e.Usage.DurationMs > 0 || e.Usage.CacheReadTokens > 0 || e.Usage.CacheWriteTokens > 0 || e.Usage.ContextTokens > 0 {
+			tel := TurnTelemetry{
+				ModelID:          e.Usage.ModelID,
+				InputTokens:      e.Usage.InputTokens,
+				OutputTokens:     e.Usage.OutputTokens,
+				CacheReadTokens:  e.Usage.CacheReadTokens,
+				CacheWriteTokens: e.Usage.CacheWriteTokens,
+				ContextTokens:    e.Usage.ContextTokens,
+				CostUSD:          e.Usage.CostUSD,
+				FirstTokenMs:     e.Usage.FirstTokenMs,
+				DurationMs:       e.Usage.DurationMs,
+			}
+			if tel.OutputTokens > 0 {
+				genMs := tel.DurationMs - tel.FirstTokenMs
+				if genMs <= 0 {
+					genMs = tel.DurationMs
+				}
+				if genMs > 0 {
+					tel.TPS = float64(tel.OutputTokens) / (float64(genMs) / 1000.0)
+				}
+			}
+			if ext.Telemetry != nil && (tel.InputTokens > 0 || tel.OutputTokens > 0 || tel.CostUSD > 0 || tel.DurationMs > 0 || tel.ModelID != "") {
+				ext.Telemetry.Set(tel)
+			}
+			ext.usageRecorded = true
+			usage.InputTokens += e.Usage.InputTokens
+			usage.CachedTokens += e.Usage.CacheReadTokens
+			usage.OutputTokens += e.Usage.OutputTokens
+			usage.EstimatedCostUSD += e.Usage.CostUSD
+			cacheWriteTotal += e.Usage.CacheWriteTokens
+			// OMP session-stats anchor rule: only non-cancelled assistant turns after
+			// the latest compaction act as the active context occupancy anchor.
+			if !e.Cancelled {
+				if e.Usage.ContextTokens > 0 {
+					activeCtxTokens = e.Usage.ContextTokens
+				} else if e.Usage.InputTokens+e.Usage.OutputTokens > 0 {
+					activeCtxTokens = e.Usage.InputTokens + e.Usage.OutputTokens
+				}
+			}
+		}
+	}
+
+	finalizeLastAsst := func() {
+		if lastAsst != nil && lastExt != nil {
+			promoteLastFoldedNarrationLocked(lastAsst, lastExt)
+		}
+	}
 
 	for _, e := range entries {
 		switch e.Kind {
 		case "user":
+			finalizeLastAsst()
 			id := e.ID
 			if id == "" {
 				s.nextSeq++
@@ -189,18 +260,91 @@ func (s *ChatStore) LoadEntries(entries []tx.SessionEntry) {
 			s.turnOrd = append(s.turnOrd, id)
 			lastAsst = nil
 			lastExt = nil
+			lastAsstHadTools = false
 			if display != "" {
 				s.lastPrompt = display
 			}
 
 		case "assistant":
+			cleanText := runtime.StripSystemReminders(e.Content)
+			// Merge multi-subturn continuation of the same assistant turn cleanly
+			// (including post-tool cancelled continuations belonging to the same turn):
+			// fold each tool-calling sub-turn's cleanText as a chronological narration
+			// right before appending its own ToolCalls so reload matches live order
+			// [narr1, tc1, narr2, tc2] identically.
+			if lastAsst != nil && lastExt != nil && lastAsstHadTools {
+				if e.Reasoning != "" {
+					prevR := strings.TrimSpace(lastAsst.Thinking.Peek())
+					if prevR != "" {
+						lastAsst.Thinking.Set(prevR + "\n\n" + e.Reasoning)
+					} else {
+						lastAsst.Thinking.Set(e.Reasoning)
+					}
+				}
+				setTurnEntryIDLocked(lastExt, e.ID)
+				if strings.TrimSpace(e.DiffPreview) != "" {
+					lastExt.TxDiff.Set(strings.TrimSpace(e.DiffPreview))
+					if strings.TrimSpace(lastExt.TxSummary.Peek()) == "" {
+						lastExt.TxSummary.Set("已写入变更")
+					}
+				}
+				applyUsageToTurn(lastExt, e)
+				if len(e.ToolCalls) > 0 {
+					foldPreToolNarrationLocked(lastAsst, lastExt, cleanText)
+					lastAsst.Text.Set("")
+					acts := append([]agent.ActivityItem(nil), lastAsst.Activities.Peek()...)
+					for _, tc := range e.ToolCalls {
+						callID := tc.ID
+						if callID == "" {
+							callID = tc.Name
+						}
+						actLabel, actDetail := humanToolActionZH(tc.Name, tc.Arguments)
+						acts = append(acts, agent.ActivityItem{
+							ID:       callID,
+							ToolName: tc.Name,
+							Action:   actLabel,
+							Detail:   actDetail,
+							Status:   agent.StatusCompleted,
+						})
+						lastExt.ToolMeta[callID] = ToolCallMeta{
+							CallID:   callID,
+							ToolName: tc.Name,
+						}
+					}
+					lastAsst.Activities.Set(acts)
+					trace.ToolCalls += len(e.ToolCalls)
+					usage.ToolSteps += len(e.ToolCalls)
+					if e.Cancelled {
+						lastAsst.Status.Set(agent.StatusCancelled)
+						lastExt.Cancelled.Set(true)
+						lastAsstHadTools = false
+						finalizeLastAsst()
+					} else {
+						lastAsstHadTools = true
+					}
+				} else {
+					lastAsst.Text.Set(cleanText)
+					if e.Cancelled {
+						lastAsst.Status.Set(agent.StatusCancelled)
+						lastExt.Cancelled.Set(true)
+					}
+					lastAsstHadTools = false
+					finalizeLastAsst()
+				}
+				continue
+			}
+
+			finalizeLastAsst()
 			id := e.ID
 			if id == "" {
 				s.nextSeq++
 				id = fmt.Sprintf("hist-a-%d", s.nextSeq)
 			}
-			cleanText := runtime.StripSystemReminders(e.Content)
-			tm := agent.NewTurnModel(id, false, cleanText)
+			initialText := cleanText
+			if len(e.ToolCalls) > 0 {
+				initialText = ""
+			}
+			tm := agent.NewTurnModel(id, false, initialText)
 			tm.Done.Set(true)
 			if e.Cancelled {
 				tm.Status.Set(agent.StatusCancelled)
@@ -222,39 +366,11 @@ func (s *ChatStore) LoadEntries(entries []tx.SessionEntry) {
 					ext.TxSummary.Set("已写入变更")
 				}
 			}
-			if e.Usage != nil {
-				tel := TurnTelemetry{
-					ModelID:          e.Usage.ModelID,
-					InputTokens:      e.Usage.InputTokens,
-					OutputTokens:     e.Usage.OutputTokens,
-					CacheReadTokens:  e.Usage.CacheReadTokens,
-					CacheWriteTokens: e.Usage.CacheWriteTokens,
-					CostUSD:          e.Usage.CostUSD,
-					FirstTokenMs:     e.Usage.FirstTokenMs,
-					DurationMs:       e.Usage.DurationMs,
-				}
-				if tel.OutputTokens > 0 {
-					genMs := tel.DurationMs - tel.FirstTokenMs
-					if genMs <= 0 {
-						genMs = tel.DurationMs
-					}
-					if genMs > 0 {
-						tel.TPS = float64(tel.OutputTokens) / (float64(genMs) / 1000.0)
-					}
-				}
-				if ext.Telemetry != nil {
-					ext.Telemetry.Set(tel)
-				}
-				ext.usageRecorded = true
-				usage.InputTokens += e.Usage.InputTokens
-				usage.CachedTokens += e.Usage.CacheReadTokens
-				usage.OutputTokens += e.Usage.OutputTokens
-				usage.EstimatedCostUSD += e.Usage.CostUSD
-				cacheWriteTotal += e.Usage.CacheWriteTokens
-			}
+			applyUsageToTurn(ext, e)
 			trace.TotalTurns++
 			if len(e.ToolCalls) > 0 {
-				acts := make([]agent.ActivityItem, 0, len(e.ToolCalls))
+				foldPreToolNarrationLocked(tm, ext, cleanText)
+				acts := append([]agent.ActivityItem(nil), tm.Activities.Peek()...)
 				for _, tc := range e.ToolCalls {
 					callID := tc.ID
 					if callID == "" {
@@ -281,6 +397,10 @@ func (s *ChatStore) LoadEntries(entries []tx.SessionEntry) {
 			s.turnOrd = append(s.turnOrd, id)
 			lastAsst = tm
 			lastExt = ext
+			lastAsstHadTools = len(e.ToolCalls) > 0 && !e.Cancelled
+			if !lastAsstHadTools {
+				finalizeLastAsst()
+			}
 
 		case "tool":
 			if lastAsst == nil {
@@ -337,30 +457,8 @@ func (s *ChatStore) LoadEntries(entries []tx.SessionEntry) {
 						ToolName:   e.ToolName,
 						ToolOutput: e.Content,
 					}); len(arts) > 0 {
-						cur := append([]chatfence.MediaArtifact(nil), lastExt.Artifacts.Peek()...)
-						seen := make(map[string]bool, len(cur))
-						for _, a := range cur {
-							k := a.Path
-							if k == "" {
-								k = a.RelPath
-							}
-							seen[k] = true
-						}
-						changed := false
-						for _, a := range arts {
-							k := a.Path
-							if k == "" {
-								k = a.RelPath
-							}
-							if k == "" || seen[k] {
-								continue
-							}
-							seen[k] = true
-							cur = append(cur, a)
-							changed = true
-						}
-						if changed {
-							lastExt.Artifacts.Set(cur)
+						if next, changed := mergeDeduplicatedMediaArtifacts(lastExt.Artifacts.Peek(), arts); changed {
+							lastExt.Artifacts.Set(next)
 						}
 					}
 				}
@@ -384,7 +482,20 @@ func (s *ChatStore) LoadEntries(entries []tx.SessionEntry) {
 				}
 			}
 
+		case "confirmed_decision":
+			// Persisted ask_user decision anchor for compaction; already echoed via approval_decision.
+
 		case "compaction":
+			finalizeLastAsst()
+			lastAsstHadTools = false
+			// Seed active context anchor at compaction boundary from summary estimate
+			// (or persisted OutputTokens) so reloading at a compaction boundary drops
+			// cleanly to real post-compaction occupancy instead of rebounding to scrollback.
+			outToks := 0
+			if e.Usage != nil {
+				outToks = e.Usage.OutputTokens
+			}
+			activeCtxTokens = estimateCompactionTokens(e.Content, outToks)
 			div := CompactionDivider{
 				ID:                  e.ID,
 				PreservedInvariants: append([]string(nil), e.Invariants...),
@@ -397,6 +508,9 @@ func (s *ChatStore) LoadEntries(entries []tx.SessionEntry) {
 				cur := append([]CompactionDivider(nil), lastExt.Compactions.Peek()...)
 				cur = append(cur, div)
 				lastExt.Compactions.Set(cur)
+				if lastAsst != nil {
+					s.setLastCompactionTurnID(lastAsst.ID)
+				}
 			} else {
 				id := "compaction-" + e.ID
 				tm := agent.NewTurnModel(id, false, "")
@@ -407,6 +521,7 @@ func (s *ChatStore) LoadEntries(entries []tx.SessionEntry) {
 				ext.Compactions.Set([]CompactionDivider{div})
 				s.turns[id] = tm
 				s.turnOrd = append(s.turnOrd, id)
+				s.setLastCompactionTurnID(id)
 			}
 
 		case "branch":
@@ -417,11 +532,15 @@ func (s *ChatStore) LoadEntries(entries []tx.SessionEntry) {
 			branches = append(branches, BranchOption{EntryID: e.ID, Label: lbl})
 		}
 	}
+	finalizeLastAsst()
 
 	if usage.InputTokens > 0 {
 		trace.CacheHitRate = usage.CacheHitRatio()
 	}
 	s.Usage.Set(usage)
+	if s.ActiveContextTokens != nil {
+		s.ActiveContextTokens.Set(activeCtxTokens)
+	}
 	if s.CacheWriteTokens != nil {
 		s.CacheWriteTokens.Set(cacheWriteTotal)
 	}
@@ -436,8 +555,9 @@ func (s *ChatStore) LoadEntries(entries []tx.SessionEntry) {
 	s.syncTurnsLocked()
 }
 
-// SwitchSessionReload loads persisted JSONL history and subagent summaries for
-// sessionID from vaultRoot into ChatStore and switches ActiveSessionID cleanly.
+// SwitchSessionReload loads persisted JSONL history, session title metadata,
+// and subagent summaries for sessionID from vaultRoot into ChatStore and
+// switches ActiveSessionID cleanly.
 func (s *ChatStore) SwitchSessionReload(vaultRoot, sessionID string) error {
 	sid := strings.TrimSpace(sessionID)
 	if sid == "" {
@@ -449,6 +569,39 @@ func (s *ChatStore) SwitchSessionReload(vaultRoot, sessionID string) error {
 	}
 	s.SwitchSession(sid)
 	s.LoadEntries(entries)
+	// Hydrate persisted session title from session_meta so the header immediately
+	// displays the real session title on reload instead of "当前会话".
+	if title, titleSrc, docID, merr := tx.ReadSessionMeta(vaultRoot, sid); merr == nil && strings.TrimSpace(title) != "" {
+		cleanTitle := strings.TrimSpace(title)
+		if s.ActiveSessionTitle != nil {
+			s.ActiveSessionTitle.Set(cleanTitle)
+		}
+		cur := append([]SessionMeta(nil), s.Sessions.Peek()...)
+		updated := false
+		for i := range cur {
+			if cur[i].ID == sid {
+				cur[i].Title = cleanTitle
+				if titleSrc != "" {
+					cur[i].TitleSource = titleSrc
+				}
+				if docID != "" && cur[i].DocID == "" {
+					cur[i].DocID = docID
+				}
+				updated = true
+				break
+			}
+		}
+		if !updated {
+			cur = append([]SessionMeta{{
+				ID:          sid,
+				Title:       cleanTitle,
+				TitleSource: titleSrc,
+				DocID:       docID,
+				UpdatedAt:   time.Now(),
+			}}, cur...)
+		}
+		s.Sessions.Set(cur)
+	}
 	if tree, terr := tx.OpenSessionTree(vaultRoot, sid); terr == nil && s.BranchLeaves != nil {
 		s.BranchLeaves.Set(tree.ListLeaves())
 	}

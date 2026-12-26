@@ -38,7 +38,11 @@ func askUserToolInfo() *schema.ToolInfo {
 	}
 }
 
-func buildAskUserTool(handler AskUserHandler) LoopTool {
+func buildAskUserTool(handler AskUserHandler, onConfirmed ...func(question, answer string)) LoopTool {
+	var notifyConfirmed func(question, answer string)
+	if len(onConfirmed) > 0 {
+		notifyConfirmed = onConfirmed[0]
+	}
 	return LoopTool{
 		Name:       "ask_user",
 		Info:       askUserToolInfo(),
@@ -57,6 +61,10 @@ func buildAskUserTool(handler AskUserHandler) LoopTool {
 				ans, err := handler(ctx, req)
 				if err != nil {
 					return nil, err
+				}
+				ans = strings.TrimSpace(ans)
+				if notifyConfirmed != nil && ans != "" {
+					notifyConfirmed(req.Question, ans)
 				}
 				b, _ := json.Marshal(map[string]any{
 					"ok":       true,
@@ -85,6 +93,7 @@ func buildAskUserTool(handler AskUserHandler) LoopTool {
 		CommitWrite: func(_ context.Context, pw *PendingWrite) (string, error) {
 			var req AskUserRequest
 			_ = json.Unmarshal([]byte(pw.ArgsJSON), &req)
+			req.Question = strings.TrimSpace(req.Question)
 			ans := strings.TrimSpace(pw.UserAnswer)
 			if ans == "" {
 				ans = strings.TrimSpace(req.DefaultValue)
@@ -94,6 +103,9 @@ func buildAskUserTool(handler AskUserHandler) LoopTool {
 			}
 			if ans == "" {
 				ans = "confirmed"
+			}
+			if notifyConfirmed != nil && (req.Question != "" || ans != "") {
+				notifyConfirmed(req.Question, ans)
 			}
 			b, _ := json.Marshal(map[string]any{
 				"ok":       true,

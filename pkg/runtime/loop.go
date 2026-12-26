@@ -12,6 +12,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	einomodel "github.com/cloudwego/eino/components/model"
 	"github.com/cloudwego/eino/schema"
@@ -142,21 +143,40 @@ type LoopConfig struct {
 
 // LoopOutcome describes the final or suspended state of a runLoop invocation.
 type LoopOutcome struct {
-	Text               string
-	Reasoning          string
-	LastEntryID        string // SessionTree entry ID of the persisted assistant entry
-	InputTokens        int
-	CachedTokens       int
-	CacheWriteTokens   int
-	OutputTokens       int
-	FinishReason       string
-	CostUSD            float64
-	Provider           string
-	ResolvedModel      string
-	FirstTokenMs       int64
-	TotalLatencyMs     int64
-	Checkpoint         *LoopCheckpoint                // non-nil when paused awaiting user approval
-	MidTurnCompactions []*compaction.CompactionResult // compactions occurred mid-turn for guaranteed persistence
+	Text                 string
+	Reasoning            string
+	LastEntryID          string // SessionTree entry ID of the persisted assistant entry
+	InputTokens          int    // cumulative billing prompt tokens across steps
+	CachedTokens         int    // cumulative billing cached tokens across steps
+	CacheWriteTokens     int    // cumulative billing cache write tokens across steps
+	OutputTokens         int    // cumulative billing output tokens across steps
+	ActiveContextTokens  int    // active context occupancy (PromptTokens + OutputTokens of latest non-aborted API step)
+	LastStepPromptTokens int    // PromptTokens of latest non-aborted API step
+	FinishReason         string
+	CostUSD              float64
+	Provider             string
+	ResolvedModel        string
+	FirstTokenMs         int64
+	TotalLatencyMs       int64
+	Checkpoint           *LoopCheckpoint                // non-nil when paused awaiting user approval
+	MidTurnCompactions   []*compaction.CompactionResult // compactions occurred mid-turn for guaranteed persistence
+}
+
+const budgetWrapUpReminder = "<system-reminder>Step budget reached. Tools are now disabled for this turn. Deliver your best final scientific answer and any computed cards/tables right now from completed work; clearly mark any unfinished items instead of attempting further tool calls.</system-reminder>"
+
+func isBudgetExhausted(cfg LoopConfig) bool {
+	if cfg.Budget == nil {
+		return false
+	}
+	stats := cfg.Budget.Stats()
+	bcfg := cfg.Budget.Config()
+	if bcfg.MaxToolSteps > 0 && stats.ToolSteps >= bcfg.MaxToolSteps {
+		return true
+	}
+	if bcfg.MaxSessionTokens > 0 && stats.SessionTokens >= bcfg.MaxSessionTokens {
+		return true
+	}
+	return false
 }
 
 // runLoop executes the pure-Go deterministic agent loop modeled on pi-mono's
@@ -164,7 +184,7 @@ type LoopOutcome struct {
 //
 //	turn_start -> stream LLM (with empty-reply, runaway & reasoning-loop guards) ->
 //	parallel read-only tools + serial mutating tools via ONE middleware ->
-//	mid-turn SteeringQueue.Drain() -> repeat until stop / approval / budget / abort.
+//	mid-turn SteeringQueue.Drain() -> repeat until stop / approval / budget wrap-up / abort.
 func runLoop(ctx context.Context, cfg LoopConfig, initialMsgs []*schema.Message, resume *LoopCheckpoint, approved *bool, turnStart time.Time) (*LoopOutcome, error) {
 	out := &LoopOutcome{}
 	if cfg.Repeat == nil {
@@ -213,6 +233,47 @@ func runLoop(ctx context.Context, cfg LoopConfig, initialMsgs []*schema.Message,
 	lengthCompacted := false
 	lastStepHadToolError := false
 	lastStepPromptTokens := 0
+
+	runForcedWrapUp := func() (*LoopOutcome, error) {
+		if err := ctx.Err(); err != nil {
+			if errors.Is(err, context.Canceled) && out.LastEntryID == "" {
+				out.LastEntryID = persistCancelledAssistantEntry(cfg, "", "", out, turnStart)
+			}
+			return out, err
+		}
+		wrapMsgs := cloneMessages(msgs)
+		wrapMsgs = appendOrCoalesceUserMessage(wrapMsgs, schema.UserMessage(budgetWrapUpReminder), false)
+		prevOutText := out.Text
+		prevOutReasoning := out.Reasoning
+		wd.ResetForNextStream()
+		assistantMsg, _, err := invokeModelWithOpts(ctx, boundModel, wrapMsgs, cfg, out, turnStart, wd, einomodel.WithToolChoice(schema.ToolChoiceForbidden))
+		if err != nil {
+			if errors.Is(err, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {
+				partialText := strings.TrimPrefix(out.Text, prevOutText)
+				if prevOutText != "" {
+					partialText = strings.TrimLeft(partialText, "\n")
+				}
+				partialReasoning := strings.TrimPrefix(out.Reasoning, prevOutReasoning)
+				out.LastEntryID = persistCancelledAssistantEntry(cfg, partialText, partialReasoning, out, turnStart)
+			}
+			if wd != nil {
+				if tripped, reason := wd.Tripped(); tripped {
+					return out, fmt.Errorf("%w: %s", control.ErrWatchdogTimeout, reason)
+				}
+			}
+			return out, err
+		}
+		if assistantMsg == nil {
+			assistantMsg = schema.AssistantMessage("", nil)
+		}
+		// Never execute further tools after wrap-up even if a relay ignored tool_choice.
+		assistantMsg.ToolCalls = nil
+		if assistantMsg.ResponseMeta != nil && assistantMsg.ResponseMeta.FinishReason != "" {
+			out.FinishReason = assistantMsg.ResponseMeta.FinishReason
+		}
+		out.LastEntryID = persistAssistantEntry(cfg, assistantMsg, buildTurnUsageRecord(cfg, out, turnStart), false)
+		return out, nil
+	}
 
 	// If resuming from a suspended approval checkpoint, finish the pending write
 	// and any remaining tool calls from that batch before the next LLM call.
@@ -274,6 +335,9 @@ func runLoop(ctx context.Context, cfg LoopConfig, initialMsgs []*schema.Message,
 			}
 		}
 		drainSteeringIntoTurn(cfg, &msgs)
+		if isBudgetExhausted(cfg) {
+			return runForcedWrapUp()
+		}
 	}
 
 	applyForcedCompaction := func(reason string) bool {
@@ -303,7 +367,13 @@ func runLoop(ctx context.Context, cfg LoopConfig, initialMsgs []*schema.Message,
 
 	for iter := 0; iter < maxIter; iter++ {
 		if err := ctx.Err(); err != nil {
+			if errors.Is(err, context.Canceled) && out.LastEntryID == "" {
+				out.LastEntryID = persistCancelledAssistantEntry(cfg, "", "", out, turnStart)
+			}
 			return out, err
+		}
+		if iter > 0 && isBudgetExhausted(cfg) {
+			return runForcedWrapUp()
 		}
 		if iter > 0 && cfg.MidTurnCompact != nil {
 			promptForCheck := lastStepPromptTokens
@@ -345,7 +415,7 @@ func runLoop(ctx context.Context, cfg LoopConfig, initialMsgs []*schema.Message,
 		prevOutText := out.Text
 		prevOutReasoning := out.Reasoning
 		wd.ResetForNextStream()
-		assistantMsg, stepSample, err := invokeModel(ctx, boundModel, msgs, cfg, out, turnStart, wd)
+		assistantMsg, stepSample, err := invokeModelWithOpts(ctx, boundModel, msgs, cfg, out, turnStart, wd)
 		if err != nil {
 			if !overflowCompacted && modelpkg.IsContextOverflowError(err) && cfg.ForceCompact != nil {
 				overflowCompacted = true
@@ -370,9 +440,9 @@ func runLoop(ctx context.Context, cfg LoopConfig, initialMsgs []*schema.Message,
 					partialText = strings.TrimLeft(partialText, "\n")
 				}
 				partialReasoning := strings.TrimPrefix(out.Reasoning, prevOutReasoning)
-				if strings.TrimSpace(partialText) != "" || strings.TrimSpace(partialReasoning) != "" {
-					out.LastEntryID = persistCancelledAssistantEntry(cfg, partialText, partialReasoning, out, turnStart)
-				}
+				// Always persist a Cancelled tombstone even on 0-byte pre-TTFT abort
+				// so UI reload renders "已停止生成" cleanly instead of an orphaned user bubble.
+				out.LastEntryID = persistCancelledAssistantEntry(cfg, partialText, partialReasoning, out, turnStart)
 			}
 			if wd != nil {
 				if tripped, reason := wd.Tripped(); tripped {
@@ -457,7 +527,11 @@ func runLoop(ctx context.Context, cfg LoopConfig, initialMsgs []*schema.Message,
 		}
 
 		// Persist assistant message (with tool_calls & reasoning) and append to live msgs.
-		out.LastEntryID = persistAssistantEntry(cfg, assistantMsg, nil, false)
+		var stepCtxUsage *tx.TurnUsageRecord
+		if out.ActiveContextTokens > 0 {
+			stepCtxUsage = &tx.TurnUsageRecord{ContextTokens: out.ActiveContextTokens}
+		}
+		out.LastEntryID = persistAssistantEntry(cfg, assistantMsg, stepCtxUsage, false)
 		msgs = append(msgs, assistantMsg)
 
 		// Execute tool batch: read-only calls in parallel, mutating calls serially.
@@ -480,6 +554,12 @@ func runLoop(ctx context.Context, cfg LoopConfig, initialMsgs []*schema.Message,
 		// True mid-turn steering: inject any queued user steering RIGHT NOW
 		// before the next LLM step inside this exact same turn.
 		drainSteeringIntoTurn(cfg, &msgs)
+
+		// Between-step budget check: if tool/token step budget or maxIter was reached,
+		// trigger ONE forced wrap-up call with tools disabled instead of looping on errors.
+		if isBudgetExhausted(cfg) || iter == maxIter-1 {
+			return runForcedWrapUp()
+		}
 	}
 
 	return out, nil
@@ -672,39 +752,25 @@ func executeSingleTool(
 		return batchToolResult{callID: callID, toolName: toolName, content: txt}, nil, true
 	}
 
-	// Pre-execution budget guard.
-	if cfg.Budget != nil {
-		stats := cfg.Budget.Stats()
-		bcfg := cfg.Budget.Config()
-		if bcfg.MaxToolSteps > 0 && stats.ToolSteps >= bcfg.MaxToolSteps {
-			err := codedErr("BUDGET_EXCEEDED", fmt.Sprintf("tool step budget exhausted: %d/%d steps used", stats.ToolSteps, bcfg.MaxToolSteps), "finish with a concise summary")
-			publishLoopEvent(cfg, control.HarnessEvent{
-				Kind:       control.EventToolResult,
-				ToolName:   toolName,
-				CallID:     callID,
-				ToolCallID: callID,
-				IsError:    true,
-				Error:      err.Error(),
-			})
-			return batchToolResult{callID: callID, toolName: toolName, content: "[TOOL_ERROR] " + err.Error()}, nil, true
-		}
-		if bcfg.MaxSessionTokens > 0 && stats.SessionTokens >= bcfg.MaxSessionTokens {
-			err := codedErr("BUDGET_EXCEEDED", fmt.Sprintf("session token budget exhausted: %d/%d tokens used", stats.SessionTokens, bcfg.MaxSessionTokens), "finish with a concise summary")
-			publishLoopEvent(cfg, control.HarnessEvent{
-				Kind:       control.EventToolResult,
-				ToolName:   toolName,
-				CallID:     callID,
-				ToolCallID: callID,
-				IsError:    true,
-				Error:      err.Error(),
-			})
-			return batchToolResult{callID: callID, toolName: toolName, content: "[TOOL_ERROR] " + err.Error()}, nil, true
-		}
+	// Pre-execution budget guard (e.g. remaining calls inside a multi-tool batch once budget was reached):
+	// emit a calm non-error notice so the loop immediately triggers ONE forced wrap-up turn without
+	// flooding tool results with BUDGET_EXCEEDED errors.
+	if toolName != "ask_user" && isBudgetExhausted(cfg) {
+		notice := `{"ok":false,"status":"budget_reached","message":"Step budget reached; wrap up using completed results."}`
+		publishLoopEvent(cfg, control.HarnessEvent{
+			Kind:       control.EventToolResult,
+			ToolName:   toolName,
+			CallID:     callID,
+			ToolCallID: callID,
+			ToolOutput: notice,
+			IsError:    false,
+		})
+		return batchToolResult{callID: callID, toolName: toolName, content: notice}, nil, false
 	}
 
 	startTrimArgs := argsJSON
 	if len(startTrimArgs) > 4096 {
-		startTrimArgs = startTrimArgs[:4096] + "..."
+		startTrimArgs = truncateUTF8Bytes(startTrimArgs, 4096) + "..."
 	}
 	publishLoopEvent(cfg, control.HarnessEvent{
 		Kind:         control.EventToolStarted,
@@ -770,6 +836,21 @@ func executeSingleTool(
 	return batchToolResult{callID: callID, toolName: toolName, content: txt}, nil, mErr != nil
 }
 
+// truncateUTF8Bytes truncates s to at most maxBytes without splitting a multi-byte UTF-8 rune.
+func truncateUTF8Bytes(s string, maxBytes int) string {
+	if maxBytes <= 0 {
+		return ""
+	}
+	if len(s) <= maxBytes {
+		return s
+	}
+	n := maxBytes
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:n]
+}
+
 func extractEvalToolArtifacts(toolName, rawOut string) []control.ToolArtifact {
 	if !strings.EqualFold(strings.TrimSpace(toolName), "eval") || strings.TrimSpace(rawOut) == "" {
 		return nil
@@ -807,7 +888,7 @@ func extractEvalStdoutSnippet(toolName, rawOut string) string {
 	}
 	const maxErrStdout = 2048
 	if len(s) > maxErrStdout {
-		s = s[:maxErrStdout] + "\n... [stdout truncated]"
+		s = truncateUTF8Bytes(s, maxErrStdout) + "\n... [stdout truncated]"
 	}
 	return s
 }
@@ -837,17 +918,17 @@ func recordToolOutcome(cfg LoopConfig, toolName, callID, argsJSON string, start 
 	}
 	trimOut := outStr
 	if len(trimOut) > compaction.DefaultToolInlineBytes {
-		trimOut = trimOut[:compaction.DefaultToolInlineBytes] + "..."
+		trimOut = truncateUTF8Bytes(trimOut, compaction.DefaultToolInlineBytes) + "..."
 	}
 	trimArgs := argsJSON
 	if len(trimArgs) > 4096 {
-		trimArgs = trimArgs[:4096] + "..."
+		trimArgs = truncateUTF8Bytes(trimArgs, 4096) + "..."
 	}
 	trimDiff := ""
 	if len(diffPreviews) > 0 {
 		trimDiff = strings.TrimSpace(diffPreviews[0])
 		if len(trimDiff) > 4096 {
-			trimDiff = trimDiff[:4096] + "\n... [diff truncated]"
+			trimDiff = truncateUTF8Bytes(trimDiff, 4096) + "\n... [diff truncated]"
 		}
 	}
 	publishLoopEvent(cfg, control.HarnessEvent{
@@ -876,14 +957,13 @@ func recordToolOutcome(cfg LoopConfig, toolName, callID, argsJSON string, start 
 		})
 	}
 	var finalErr = err
-	if cfg.Budget != nil {
-		warn, exceeded := cfg.Budget.RecordStep(0)
+	if cfg.Budget != nil && !strings.EqualFold(strings.TrimSpace(toolName), "ask_user") {
+		warn, _ := cfg.Budget.RecordStep(0)
 		if warn {
 			publishLoopEvent(cfg, control.HarnessEvent{Kind: control.EventBudgetWarning, ToolName: toolName})
 		}
-		if exceeded && finalErr == nil {
-			finalErr = fmt.Errorf("tool step budget exceeded")
-		}
+		// Never discard a completed tool result when step budget is hit; runLoop
+		// detects isBudgetExhausted(cfg) between steps and triggers ONE clean wrap-up turn.
 	}
 	if cfg.Doom != nil {
 		tripped, hint := cfg.Doom.Record(toolName, argsJSON, errCode)
@@ -1006,7 +1086,7 @@ func appendSubTurnText(out *LoopOutcome, cfg LoopConfig, delta string, needSep *
 	publishLoopEvent(cfg, control.HarnessEvent{Kind: control.EventTextDelta, Text: delta})
 }
 
-func invokeModel(ctx context.Context, m einomodel.ToolCallingChatModel, msgs []*schema.Message, cfg LoopConfig, out *LoopOutcome, turnStart time.Time, wd *control.StreamWatchdog) (*schema.Message, CacheUsageSample, error) {
+func invokeModelWithOpts(ctx context.Context, m einomodel.ToolCallingChatModel, msgs []*schema.Message, cfg LoopConfig, out *LoopOutcome, turnStart time.Time, wd *control.StreamWatchdog, opts ...einomodel.Option) (*schema.Message, CacheUsageSample, error) {
 	var sample CacheUsageSample
 	if m == nil {
 		return nil, sample, fmt.Errorf("no model configured")
@@ -1033,9 +1113,27 @@ func invokeModel(ctx context.Context, m einomodel.ToolCallingChatModel, msgs []*
 			out.FirstTokenMs = ms
 		}
 	}
+	recordStepContext := func(stepIn, stepOut, stepCached, stepCacheWrite int) {
+		stepCtx := stepIn + stepOut
+		if stepCtx <= 0 {
+			return
+		}
+		out.ActiveContextTokens = stepCtx
+		if stepIn > 0 {
+			out.LastStepPromptTokens = stepIn
+		}
+		publishLoopEvent(cfg, control.HarnessEvent{
+			Kind:             control.EventContextUsage,
+			InputTokens:      stepIn,
+			OutputTokens:     stepOut,
+			CachedTokens:     stepCached,
+			CacheWriteTokens: stepCacheWrite,
+			ContextTokens:    stepCtx,
+		})
+	}
 
 	if cfg.EnableStreaming {
-		sr, err := m.Stream(ctx, msgs)
+		sr, err := m.Stream(ctx, msgs, opts...)
 		if err != nil {
 			return nil, sample, err
 		}
@@ -1047,7 +1145,7 @@ func invokeModel(ctx context.Context, m einomodel.ToolCallingChatModel, msgs []*
 			var lastFinish string
 			var runawayGuard control.RunawayArgsDetector
 			var reasoningGuard control.ReasoningLoopDetector
-			flushStreamUsage := func() {
+			flushStreamUsage := func(completed bool) {
 				out.InputTokens += streamIn
 				out.CachedTokens += streamCached
 				out.CacheWriteTokens += streamCacheWrite
@@ -1068,6 +1166,9 @@ func invokeModel(ctx context.Context, m einomodel.ToolCallingChatModel, msgs []*
 					CachedTokens: streamCached,
 					CacheWrite:   streamCacheWrite,
 				}
+				if completed && (streamIn > 0 || streamOut > 0) {
+					recordStepContext(streamIn, streamOut, streamCached, streamCacheWrite)
+				}
 			}
 			for {
 				chunk, rerr := sr.Recv()
@@ -1075,7 +1176,7 @@ func invokeModel(ctx context.Context, m einomodel.ToolCallingChatModel, msgs []*
 					break
 				}
 				if rerr != nil {
-					flushStreamUsage()
+					flushStreamUsage(false)
 					return nil, sample, rerr
 				}
 				if chunk == nil {
@@ -1093,13 +1194,13 @@ func invokeModel(ctx context.Context, m einomodel.ToolCallingChatModel, msgs []*
 					out.Reasoning += chunk.ReasoningContent
 					publishLoopEvent(cfg, control.HarnessEvent{Kind: control.EventThinkingDelta, Text: chunk.ReasoningContent})
 					if reasoningGuard.Feed(chunk.ReasoningContent) {
-						flushStreamUsage()
+						flushStreamUsage(false)
 						return nil, sample, control.ErrReasoningLoop
 					}
 				}
 				for _, tc := range chunk.ToolCalls {
 					if tc.Function.Arguments != "" && runawayGuard.Feed(tc.Function.Arguments) {
-						flushStreamUsage()
+						flushStreamUsage(false)
 						return nil, sample, control.ErrRunawayToolArgs
 					}
 				}
@@ -1137,7 +1238,7 @@ func invokeModel(ctx context.Context, m einomodel.ToolCallingChatModel, msgs []*
 				}
 				chunks = append(chunks, chunk)
 			}
-			flushStreamUsage()
+			flushStreamUsage(true)
 			if len(chunks) == 0 {
 				return schema.AssistantMessage("", nil), sample, nil
 			}
@@ -1166,7 +1267,7 @@ func invokeModel(ctx context.Context, m einomodel.ToolCallingChatModel, msgs []*
 		}
 	}
 
-	msg, err := m.Generate(ctx, msgs)
+	msg, err := m.Generate(ctx, msgs, opts...)
 	if err != nil {
 		return nil, sample, err
 	}
@@ -1205,6 +1306,9 @@ func invokeModel(ctx context.Context, m einomodel.ToolCallingChatModel, msgs []*
 			PromptTokens: u.PromptTokens,
 			CachedTokens: u.PromptTokenDetails.CachedTokens,
 			CacheWrite:   u.PromptTokenDetails.CacheWriteTokens,
+		}
+		if u.PromptTokens > 0 || u.CompletionTokens > 0 {
+			recordStepContext(u.PromptTokens, u.CompletionTokens, u.PromptTokenDetails.CachedTokens, u.PromptTokenDetails.CacheWriteTokens)
 		}
 		if stepCost <= 0 && (u.PromptTokens > 0 || u.CompletionTokens > 0) {
 			modelID := strings.TrimSpace(out.ResolvedModel)
@@ -1273,7 +1377,7 @@ func appendToolResult(cfg LoopConfig, msgs []*schema.Message, callID, toolName, 
 		}
 		trimDiff := strings.TrimSpace(diffPreview)
 		if len(trimDiff) > 4096 {
-			trimDiff = trimDiff[:4096] + "\n... [diff truncated]"
+			trimDiff = truncateUTF8Bytes(trimDiff, 4096) + "\n... [diff truncated]"
 		}
 		_, _ = cfg.Tree.Append(tx.SessionEntry{
 			Kind:        "tool",
@@ -1303,7 +1407,7 @@ func buildTurnUsageRecord(cfg LoopConfig, out *LoopOutcome, turnStart time.Time)
 	if modelID == "" && cfg.ModelProfile != nil {
 		modelID = strings.TrimSpace(cfg.ModelProfile.Name)
 	}
-	if out.InputTokens == 0 && out.OutputTokens == 0 && out.CachedTokens == 0 && out.CacheWriteTokens == 0 && out.CostUSD == 0 && out.FirstTokenMs == 0 && durMs == 0 && modelID == "" {
+	if out.InputTokens == 0 && out.OutputTokens == 0 && out.CachedTokens == 0 && out.CacheWriteTokens == 0 && out.ActiveContextTokens == 0 && out.CostUSD == 0 && out.FirstTokenMs == 0 && durMs == 0 && modelID == "" {
 		return nil
 	}
 	return &tx.TurnUsageRecord{
@@ -1311,6 +1415,7 @@ func buildTurnUsageRecord(cfg LoopConfig, out *LoopOutcome, turnStart time.Time)
 		OutputTokens:     out.OutputTokens,
 		CacheReadTokens:  out.CachedTokens,
 		CacheWriteTokens: out.CacheWriteTokens,
+		ContextTokens:    out.ActiveContextTokens,
 		CostUSD:          out.CostUSD,
 		FirstTokenMs:     out.FirstTokenMs,
 		DurationMs:       durMs,
@@ -1354,7 +1459,12 @@ func persistCancelledAssistantEntry(cfg LoopConfig, text, reasoning string, out 
 	}
 	msg := schema.AssistantMessage(text, nil)
 	msg.ReasoningContent = reasoning
-	return persistAssistantEntry(cfg, msg, buildTurnUsageRecord(cfg, out, turnStart), true)
+	usage := buildTurnUsageRecord(cfg, out, turnStart)
+	if usage != nil {
+		// Aborted turns must NEVER serve as active context anchors on reload.
+		usage.ContextTokens = 0
+	}
+	return persistAssistantEntry(cfg, msg, usage, true)
 }
 
 func publishLoopEvent(cfg LoopConfig, ev control.HarnessEvent) {

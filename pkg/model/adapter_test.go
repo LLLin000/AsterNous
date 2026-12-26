@@ -660,3 +660,153 @@ func TestOpenAIResponsesPromptCacheRetention(t *testing.T) {
 		t.Fatalf("unexpected prompt_cache_retention when not enabled: %v", payload2)
 	}
 }
+
+func TestAnthropicAndGeminiCoalesceConsecutiveUserTurns(t *testing.T) {
+	// Sequence mimicking parallel tool results followed by drained steering + budget wrap-up reminder
+	// (or post-tool cancel followed by new user turn): MUST NEVER emit consecutive role:"user" entries!
+	input := []*schema.Message{
+		schema.SystemMessage("sys"),
+		schema.UserMessage("Initial prompt"),
+		schema.AssistantMessage("", []schema.ToolCall{
+			{ID: "tc-1", Type: "function", Function: schema.FunctionCall{Name: "read", Arguments: `{"uri":"a"}`}},
+			{ID: "tc-2", Type: "function", Function: schema.FunctionCall{Name: "eval", Arguments: `{"code":"1+1"}`}},
+		}),
+		{Role: schema.Tool, ToolCallID: "tc-1", ToolName: "read", Content: `{"ok":true}`},
+		{Role: schema.Tool, ToolCallID: "tc-2", ToolName: "eval", Content: `{"result":2}`},
+		schema.UserMessage("[User Steering] Focus on BSA prep"),
+		schema.UserMessage("<system-reminder>Step budget reached. Tools are now disabled for this turn.</system-reminder>"),
+	}
+
+	// 1. Anthropic
+	anthMsgs, sysA, err := anthropicMessages(input)
+	if err != nil {
+		t.Fatalf("anthropicMessages failed: %v", err)
+	}
+	if sysA != "sys" {
+		t.Fatalf("expected system 'sys', got %q", sysA)
+	}
+	if len(anthMsgs) != 3 {
+		t.Fatalf("expected exactly 3 alternating Anthropic messages [user, assistant, user], got %d: %#v", len(anthMsgs), anthMsgs)
+	}
+	wantRolesA := []string{"user", "assistant", "user"}
+	for i, want := range wantRolesA {
+		m := anthMsgs[i].(map[string]any)
+		if m["role"] != want {
+			t.Fatalf("anthropic[%d].role = %v, want %s", i, m["role"], want)
+		}
+		if i > 0 {
+			prev := anthMsgs[i-1].(map[string]any)
+			if prev["role"] == "user" && m["role"] == "user" {
+				t.Fatalf("consecutive role:user at %d-%d", i-1, i)
+			}
+		}
+	}
+	lastAnthBlocks := anthMsgs[2].(map[string]any)["content"].([]any)
+	if len(lastAnthBlocks) != 4 {
+		t.Fatalf("expected 4 coalesced blocks [tool_result, tool_result, text, text] in final Anthropic user message, got %d: %#v", len(lastAnthBlocks), lastAnthBlocks)
+	}
+	if lastAnthBlocks[0].(map[string]any)["type"] != "tool_result" ||
+		lastAnthBlocks[1].(map[string]any)["type"] != "tool_result" ||
+		lastAnthBlocks[2].(map[string]any)["type"] != "text" ||
+		lastAnthBlocks[3].(map[string]any)["type"] != "text" {
+		t.Fatalf("unexpected Anthropic block order: %#v", lastAnthBlocks)
+	}
+
+	// 2. Gemini
+	gemContents, sysG, err := geminiContents(input)
+	if err != nil {
+		t.Fatalf("geminiContents failed: %v", err)
+	}
+	if sysG != "sys" {
+		t.Fatalf("expected system 'sys', got %q", sysG)
+	}
+	if len(gemContents) != 3 {
+		t.Fatalf("expected exactly 3 alternating Gemini contents [user, model, user], got %d: %#v", len(gemContents), gemContents)
+	}
+	wantRolesG := []string{"user", "model", "user"}
+	for i, want := range wantRolesG {
+		c := gemContents[i].(map[string]any)
+		if c["role"] != want {
+			t.Fatalf("gemini[%d].role = %v, want %s", i, c["role"], want)
+		}
+		if i > 0 {
+			prev := gemContents[i-1].(map[string]any)
+			if prev["role"] == "user" && c["role"] == "user" {
+				t.Fatalf("consecutive Gemini role:user at %d-%d", i-1, i)
+			}
+		}
+	}
+	lastGemParts := gemContents[2].(map[string]any)["parts"].([]any)
+	foundFuncResp := 0
+	foundWrapText := false
+	for _, rawPart := range lastGemParts {
+		pm := rawPart.(map[string]any)
+		if _, ok := pm["functionResponse"]; ok {
+			foundFuncResp++
+		}
+		if txt, ok := pm["text"].(string); ok && strings.Contains(txt, "Step budget reached") {
+			foundWrapText = true
+		}
+	}
+	if foundFuncResp != 2 || !foundWrapText {
+		t.Fatalf("expected 2 functionResponse parts + wrap-up text coalesced into single Gemini user turn, got %#v", lastGemParts)
+	}
+}
+
+func TestOpenAIResponsesToolChoiceForbiddenCachePrefix(t *testing.T) {
+	a, err := NewAdapter(Config{
+		Dialect: DialectOpenAIResponses,
+		BaseURL: "https://api.openai.com/v1",
+		APIKey:  "k",
+		Model:   "gpt-5",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bm, err := a.WithTools([]*schema.ToolInfo{{Name: "read", Desc: "read workspace"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	opts := []einomodel.Option{einomodel.WithToolChoice(schema.ToolChoiceForbidden)}
+
+	// With tool history: send tools + tool_choice:"none" to preserve Responses prompt cache prefix.
+	withHist := []*schema.Message{
+		schema.SystemMessage("sys"),
+		schema.UserMessage("hello"),
+		schema.AssistantMessage("", []schema.ToolCall{{ID: "c1", Type: "function", Function: schema.FunctionCall{Name: "read", Arguments: "{}"}}}),
+		{Role: schema.Tool, ToolCallID: "c1", ToolName: "read", Content: `{"ok":true}`},
+		schema.UserMessage("wrap up"),
+	}
+	bodyHist, _, err := bm.(*Adapter).BuildRequestBodyWithOpts(withHist, opts, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var mHist map[string]any
+	if err := json.Unmarshal(bodyHist, &mHist); err != nil {
+		t.Fatal(err)
+	}
+	if mHist["tools"] == nil || mHist["tool_choice"] != "none" {
+		t.Fatalf("expected Responses with tool history to keep tools + tool_choice:\"none\", got %s", string(bodyHist))
+	}
+
+	// Without tool history: omit tools & tool_choice completely.
+	plain := []*schema.Message{
+		schema.SystemMessage("sys"),
+		schema.UserMessage("hello"),
+	}
+	bodyPlain, _, err := bm.(*Adapter).BuildRequestBodyWithOpts(plain, opts, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var mPlain map[string]any
+	if err := json.Unmarshal(bodyPlain, &mPlain); err != nil {
+		t.Fatal(err)
+	}
+	if _, hasTools := mPlain["tools"]; hasTools {
+		t.Fatalf("expected Responses without tool history to omit tools, got %s", string(bodyPlain))
+	}
+	if _, hasTC := mPlain["tool_choice"]; hasTC {
+		t.Fatalf("expected Responses without tool history to omit tool_choice, got %s", string(bodyPlain))
+	}
+}
+

@@ -230,6 +230,12 @@ func (s *ChatStore) ApplyEvent(ev control.HarnessEvent) {
 		s.applyLedgerUpdatedLocked(ev.LedgerJSON)
 		return
 	}
+	if ev.Kind == control.EventContextUsage {
+		if ev.ContextTokens > 0 && s.ActiveContextTokens != nil {
+			s.ActiveContextTokens.Set(ev.ContextTokens)
+		}
+		return
+	}
 	if ev.Kind == control.EventContextCompacted {
 		s.applyContextCompactedLocked(ev)
 		return
@@ -300,6 +306,13 @@ func (s *ChatStore) ApplyEvent(ev control.HarnessEvent) {
 
 	case control.EventToolStarted:
 		callKey := eventCallKey(ev)
+		// Sub-turn intermediate narration folding (Alma/Tern): if prose was streamed
+		// right before a tool call, fold it into WorkFold / PreToolNarrations and
+		// clear tm.Text so the main bubble keeps only the clean final answer.
+		if preamble := strings.TrimSpace(tm.Text.Peek()); preamble != "" {
+			foldPreToolNarrationLocked(tm, ext, preamble)
+			tm.Text.Set("")
+		}
 		acts := append([]agent.ActivityItem(nil), tm.Activities.Peek()...)
 		id := callKey
 		if id == "" {
@@ -409,30 +422,8 @@ func (s *ChatStore) ApplyEvent(ev control.HarnessEvent) {
 		}
 		if !ev.IsError && ext.Artifacts != nil {
 			if newArts := extractMediaArtifactsFromEvent(ev); len(newArts) > 0 {
-				cur := append([]chatfence.MediaArtifact(nil), ext.Artifacts.Peek()...)
-				seen := make(map[string]bool, len(cur))
-				for _, a := range cur {
-					key := a.Path
-					if key == "" {
-						key = a.RelPath
-					}
-					seen[key] = true
-				}
-				changed := false
-				for _, a := range newArts {
-					key := a.Path
-					if key == "" {
-						key = a.RelPath
-					}
-					if key == "" || seen[key] {
-						continue
-					}
-					seen[key] = true
-					cur = append(cur, a)
-					changed = true
-				}
-				if changed {
-					ext.Artifacts.Set(cur)
+				if next, changed := mergeDeduplicatedMediaArtifacts(ext.Artifacts.Peek(), newArts); changed {
+					ext.Artifacts.Set(next)
 				}
 			}
 		}
@@ -581,6 +572,7 @@ func (s *ChatStore) ApplyEvent(ev control.HarnessEvent) {
 		s.clearRetryStatusLocked()
 		setTurnEntryIDLocked(ext, ev.EntryID)
 		s.setPrecedingUserEntryIDLocked(tm.ID, ev.UserEntryID)
+		promoteLastFoldedNarrationLocked(tm, ext)
 		ext.Cancelled.Set(true)
 		ext.FinishedAt = time.Now()
 		tm.Status.Set(agent.StatusCancelled)
@@ -595,6 +587,7 @@ func (s *ChatStore) ApplyEvent(ev control.HarnessEvent) {
 		s.clearRetryStatusLocked()
 		setTurnEntryIDLocked(ext, ev.EntryID)
 		s.setPrecedingUserEntryIDLocked(tm.ID, ev.UserEntryID)
+		promoteLastFoldedNarrationLocked(tm, ext)
 		ext.FinishedAt = time.Now()
 		tm.Done.Set(true)
 		tm.Status.Set(agent.StatusCompleted)
@@ -606,7 +599,14 @@ func (s *ChatStore) ApplyEvent(ev control.HarnessEvent) {
 		if len(s.PendingSteerings.Peek()) > 0 {
 			s.PendingSteerings.Set(nil)
 		}
-		if ev.InputTokens > 0 || ev.OutputTokens > 0 || ev.CostUSD > 0 || ev.FirstTokenMs > 0 || ev.DurationMs > 0 || ev.CachedTokens > 0 || ev.CacheWriteTokens > 0 {
+		if s.ActiveContextTokens != nil {
+			if ev.ContextTokens > 0 {
+				s.ActiveContextTokens.Set(ev.ContextTokens)
+			} else if ev.InputTokens+ev.OutputTokens > 0 {
+				s.ActiveContextTokens.Set(ev.InputTokens + ev.OutputTokens)
+			}
+		}
+		if ev.InputTokens > 0 || ev.OutputTokens > 0 || ev.CostUSD > 0 || ev.FirstTokenMs > 0 || ev.DurationMs > 0 || ev.CachedTokens > 0 || ev.CacheWriteTokens > 0 || ev.ContextTokens > 0 {
 			durMs := ev.DurationMs
 			if durMs <= 0 && !ext.StartedAt.IsZero() {
 				durMs = time.Since(ext.StartedAt).Milliseconds()
@@ -617,6 +617,7 @@ func (s *ChatStore) ApplyEvent(ev control.HarnessEvent) {
 				OutputTokens:     ev.OutputTokens,
 				CacheReadTokens:  ev.CachedTokens,
 				CacheWriteTokens: ev.CacheWriteTokens,
+				ContextTokens:    ev.ContextTokens,
 				CostUSD:          ev.CostUSD,
 				FirstTokenMs:     ev.FirstTokenMs,
 				DurationMs:       durMs,
@@ -1078,7 +1079,170 @@ func (s *ChatStore) setLastErrorLocked(code, msg string) {
 	s.ErrorExpanded.Set(false)
 }
 
+func truncateRunesUI(s string, maxRunes int) string {
+	r := []rune(s)
+	if maxRunes <= 0 || len(r) <= maxRunes {
+		return s
+	}
+	if maxRunes == 1 {
+		return string(r[:1])
+	}
+	return string(r[:maxRunes-1]) + "…"
+}
+
+func normalizedArtifactKeys(a chatfence.MediaArtifact) (primary string, secondary string) {
+	norm := func(p string) string {
+		t := strings.TrimSpace(p)
+		if t == "" {
+			return ""
+		}
+		t = strings.ReplaceAll(t, "\\", "/")
+		t = strings.TrimPrefix(t, "./")
+		return strings.ToLower(t)
+	}
+	p := norm(a.Path)
+	r := norm(a.RelPath)
+	if p != "" {
+		return p, r
+	}
+	return r, ""
+}
+
+// mergeDeduplicatedMediaArtifacts merges incoming media artifacts into existing
+// deduplicated by normalized Path / RelPath, with latest wins so retrying eval
+// to overwrite the same figure/CSV updates in place without duplicate cards.
+func mergeDeduplicatedMediaArtifacts(existing, incoming []chatfence.MediaArtifact) ([]chatfence.MediaArtifact, bool) {
+	if len(incoming) == 0 {
+		return existing, false
+	}
+	out := append([]chatfence.MediaArtifact(nil), existing...)
+	indexByKey := make(map[string]int, len(out)*2)
+	for i, a := range out {
+		k1, k2 := normalizedArtifactKeys(a)
+		if k1 != "" {
+			indexByKey[k1] = i
+		}
+		if k2 != "" {
+			indexByKey[k2] = i
+		}
+	}
+	changed := false
+	for _, a := range incoming {
+		k1, k2 := normalizedArtifactKeys(a)
+		if k1 == "" && k2 == "" {
+			continue
+		}
+		matchIdx := -1
+		if k1 != "" {
+			if idx, ok := indexByKey[k1]; ok {
+				matchIdx = idx
+			}
+		}
+		if matchIdx < 0 && k2 != "" {
+			if idx, ok := indexByKey[k2]; ok {
+				matchIdx = idx
+			}
+		}
+		if matchIdx >= 0 {
+			if out[matchIdx] != a {
+				out[matchIdx] = a
+				changed = true
+			}
+			if k1 != "" {
+				indexByKey[k1] = matchIdx
+			}
+			if k2 != "" {
+				indexByKey[k2] = matchIdx
+			}
+			continue
+		}
+		idx := len(out)
+		out = append(out, a)
+		if k1 != "" {
+			indexByKey[k1] = idx
+		}
+		if k2 != "" {
+			indexByKey[k2] = idx
+		}
+		changed = true
+	}
+	return out, changed
+}
+
+func foldPreToolNarrationLocked(tm *agent.TurnModel, ext *TurnExt, preamble string) {
+	if tm == nil {
+		return
+	}
+	preamble = strings.TrimSpace(preamble)
+	if preamble == "" {
+		return
+	}
+	if ext != nil && ext.PreToolNarrations != nil {
+		curN := append([]string(nil), ext.PreToolNarrations.Peek()...)
+		curN = append(curN, preamble)
+		ext.PreToolNarrations.Set(curN)
+	}
+	acts := append([]agent.ActivityItem(nil), tm.Activities.Peek()...)
+	acts = append(acts, agent.ActivityItem{
+		ID:       fmt.Sprintf("narr-%d", len(acts)+1),
+		ToolName: "narration",
+		Action:   "过程说明",
+		Detail:   truncateRunesUI(strings.ReplaceAll(preamble, "\n", " "), 64),
+		Output:   preamble,
+		Status:   agent.StatusCompleted,
+	})
+	tm.Activities.Set(acts)
+}
+
+// promoteLastFoldedNarrationLocked restores the last folded pre-tool narration
+// back into tm.Text whenever a tool-calling turn finishes (or cancels) with
+// empty visible final text, so replies, quiet turn actions, and Markdown export
+// are never silently hidden inside a collapsed WorkFold.
+func promoteLastFoldedNarrationLocked(tm *agent.TurnModel, ext *TurnExt) {
+	if tm == nil || strings.TrimSpace(tm.Text.Peek()) != "" {
+		return
+	}
+	promoted := ""
+	if ext != nil && ext.PreToolNarrations != nil {
+		curN := append([]string(nil), ext.PreToolNarrations.Peek()...)
+		for i := len(curN) - 1; i >= 0; i-- {
+			if cand := strings.TrimSpace(curN[i]); cand != "" {
+				promoted = cand
+				curN = append(curN[:i], curN[i+1:]...)
+				ext.PreToolNarrations.Set(curN)
+				break
+			}
+		}
+	}
+	acts := append([]agent.ActivityItem(nil), tm.Activities.Peek()...)
+	removedAct := false
+	for i := len(acts) - 1; i >= 0; i-- {
+		if acts[i].ToolName != "narration" {
+			continue
+		}
+		if promoted == "" {
+			if cand := strings.TrimSpace(acts[i].Output); cand != "" {
+				promoted = cand
+			} else if cand := strings.TrimSpace(acts[i].Detail); cand != "" {
+				promoted = cand
+			}
+		}
+		acts = append(acts[:i], acts[i+1:]...)
+		removedAct = true
+		break
+	}
+	if removedAct {
+		tm.Activities.Set(acts)
+	}
+	if promoted != "" {
+		tm.Text.Set(promoted)
+	}
+}
+
 func (s *ChatStore) applyContextCompactedLocked(ev control.HarnessEvent) {
+	if s.ActiveContextTokens != nil {
+		s.ActiveContextTokens.Set(estimateCompactionTokens(ev.Text, ev.OutputTokens))
+	}
 	s.nextSeq++
 	div := CompactionDivider{
 		ID:                  fmt.Sprintf("compact-%d", s.nextSeq),
@@ -1112,6 +1276,7 @@ func (s *ChatStore) applyContextCompactedLocked(ev control.HarnessEvent) {
 	cur := append([]CompactionDivider(nil), ext.Compactions.Peek()...)
 	cur = append(cur, div)
 	ext.Compactions.Set(cur)
+	s.setLastCompactionTurnID(tm.ID)
 }
 
 // applySceneUpdatedLocked projects EventSceneUpdated onto the target turn.

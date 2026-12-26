@@ -26,75 +26,181 @@ type TextEdit struct {
 	All     bool   `json:"all,omitempty"`
 }
 
-func firstStringPtr(ptrs ...*string) *string {
-	for _, p := range ptrs {
-		if p != nil {
-			return p
+func decodeStrictStringField(m map[string]json.RawMessage, loc string, keys ...string) (string, bool, error) {
+	for _, k := range keys {
+		raw, ok := m[k]
+		if !ok {
+			continue
 		}
+		trimmed := strings.TrimSpace(string(raw))
+		if trimmed == "null" {
+			return "", false, codedErr(
+				"INVALID_ARGS",
+				fmt.Sprintf("field %q in %s must be a string, not null", k, loc),
+				"check exact parameter names and retry",
+			)
+		}
+		var s string
+		if err := json.Unmarshal(raw, &s); err != nil {
+			return "", false, codedErr(
+				"INVALID_ARGS",
+				fmt.Sprintf("field %q in %s must be a string: %v", k, loc, err),
+				"check exact parameter names and retry",
+			)
+		}
+		return s, true, nil
 	}
-	return nil
+	return "", false, nil
 }
 
-func firstBoolPtr(ptrs ...*bool) bool {
-	for _, p := range ptrs {
-		if p != nil {
-			return *p
+func decodeStrictBoolField(m map[string]json.RawMessage, loc string, keys ...string) (bool, bool, error) {
+	for _, k := range keys {
+		raw, ok := m[k]
+		if !ok {
+			continue
 		}
+		trimmed := strings.TrimSpace(string(raw))
+		if trimmed == "null" {
+			continue
+		}
+		var b bool
+		if err := json.Unmarshal(raw, &b); err != nil {
+			return false, false, codedErr(
+				"INVALID_ARGS",
+				fmt.Sprintf("field %q in %s must be a boolean: %v", k, loc, err),
+				"check exact parameter names and retry",
+			)
+		}
+		return b, true, nil
 	}
-	return false
+	return false, false, nil
 }
 
-// UnmarshalJSON accepts canonical TextEdit fields (old_text, new_text, all) as well as
-// tolerant LLM aliases (oldText/search/find/before, newText/replace/replacement/after,
-// replace_all/replaceAll) and explicit append shorthand ({append: "..."}).
+var allowedTextEditKeys = map[string]bool{
+	"old_text":    true,
+	"oldText":     true,
+	"search":      true,
+	"find":        true,
+	"before":      true,
+	"new_text":    true,
+	"newText":     true,
+	"replace":     true,
+	"replacement": true,
+	"after":       true,
+	"append":      true,
+	"all":         true,
+	"replace_all": true,
+	"replaceAll":  true,
+	"delete":      true,
+}
+
+func unmarshalTextEdit(data []byte, loc string) (TextEdit, error) {
+	var m map[string]json.RawMessage
+	if err := json.Unmarshal(data, &m); err != nil {
+		return TextEdit{}, codedErr("INVALID_ARGS", fmt.Sprintf("malformed JSON object in %s: %v", loc, err), "check exact parameter names and retry")
+	}
+	if m == nil {
+		return TextEdit{}, codedErr("INVALID_ARGS", fmt.Sprintf("%s must be a JSON object", loc), "check exact parameter names and retry")
+	}
+	// Reject ANY unknown key deterministically (sorted order) — never silently swallow typos like new_string or content!
+	unknown := make([]string, 0)
+	for k := range m {
+		if !allowedTextEditKeys[k] {
+			unknown = append(unknown, k)
+		}
+	}
+	if len(unknown) > 0 {
+		sort.Strings(unknown)
+		return TextEdit{}, codedErr(
+			"INVALID_ARGS",
+			fmt.Sprintf("unknown field %q in %s; expected: old_text (required), new_text (required; pass \"\" explicitly to delete), all (optional)", unknown[0], loc),
+			"check exact parameter names and retry",
+		)
+	}
+
+	oldVal, hasOld, err := decodeStrictStringField(m, loc, "old_text", "oldText", "search", "find", "before")
+	if err != nil {
+		return TextEdit{}, err
+	}
+	newVal, hasNew, err := decodeStrictStringField(m, loc, "new_text", "newText", "replace", "replacement", "after")
+	if err != nil {
+		return TextEdit{}, err
+	}
+	appendVal, hasAppend, err := decodeStrictStringField(m, loc, "append")
+	if err != nil {
+		return TextEdit{}, err
+	}
+	allVal, _, err := decodeStrictBoolField(m, loc, "all", "replace_all", "replaceAll")
+	if err != nil {
+		return TextEdit{}, err
+	}
+	delVal, _, err := decodeStrictBoolField(m, loc, "delete")
+	if err != nil {
+		return TextEdit{}, err
+	}
+
+	if !hasOld && !hasNew && !hasAppend {
+		return TextEdit{}, codedErr(
+			"INVALID_ARGS",
+			fmt.Sprintf("%s must include old_text and new_text (or append)", loc),
+			`expected: old_text (required), new_text (required; pass "" explicitly to delete), all (optional)`,
+		)
+	}
+	if hasAppend {
+		if hasOld && oldVal != "" {
+			return TextEdit{}, codedErr("INVALID_ARGS", fmt.Sprintf("%s cannot combine non-empty old_text with append", loc), `use either {old_text, new_text} or {append}`)
+		}
+		if hasNew && newVal != "" {
+			return TextEdit{}, codedErr("INVALID_ARGS", fmt.Sprintf("%s cannot combine non-empty new_text with append", loc), `use either {old_text, new_text} or {append}`)
+		}
+		return TextEdit{
+			OldText: "",
+			NewText: appendVal,
+			All:     false,
+		}, nil
+	}
+	// Never silently default omitted new_text to "" (prevents silent deletion!).
+	if !hasNew && !delVal {
+		return TextEdit{}, codedErr(
+			"INVALID_ARGS",
+			fmt.Sprintf(`missing required field "new_text" in %s (never omit new_text; pass "new_text": "" explicitly to delete)`, loc),
+			"check exact parameter names and retry",
+		)
+	}
+	if delVal {
+		if !hasOld || oldVal == "" {
+			return TextEdit{}, codedErr("INVALID_ARGS", fmt.Sprintf("delete:true in %s requires non-empty old_text", loc), "specify old_text to delete")
+		}
+		if hasNew && newVal != "" {
+			return TextEdit{}, codedErr("INVALID_ARGS", fmt.Sprintf("%s cannot combine delete:true with non-empty new_text", loc), `pass "new_text": "" or omit new_text when delete:true`)
+		}
+		newVal = ""
+	}
+	if oldVal == newVal {
+		return TextEdit{}, codedErr(
+			"NO_OP_EDIT",
+			fmt.Sprintf("no-op edit in %s: old_text and new_text are identical", loc),
+			"provide a different new_text or remove the redundant edit",
+		)
+	}
+	return TextEdit{
+		OldText: oldVal,
+		NewText: newVal,
+		All:     allVal,
+	}, nil
+}
+
+// UnmarshalJSON decodes a single TextEdit strictly via map[string]json.RawMessage:
+// accepts canonical fields (old_text, new_text, all) and unambiguous aliases
+// (oldText/search/find/before, newText/replace/replacement/after, replace_all/replaceAll,
+// append, delete), rejects unknown keys immediately, and rejects omitted new_text
+// so missing replacement text never silently deletes content.
 func (e *TextEdit) UnmarshalJSON(data []byte) error {
-	var raw struct {
-		OldText     *string `json:"old_text"`
-		OldTextCam  *string `json:"oldText"`
-		Search      *string `json:"search"`
-		Find        *string `json:"find"`
-		Before      *string `json:"before"`
-		NewText     *string `json:"new_text"`
-		NewTextCam  *string `json:"newText"`
-		Replace     *string `json:"replace"`
-		Replacement *string `json:"replacement"`
-		After       *string `json:"after"`
-		Append      *string `json:"append"`
-		All         *bool   `json:"all"`
-		ReplaceAll  *bool   `json:"replace_all"`
-		ReplaceAllC *bool   `json:"replaceAll"`
-	}
-	if err := json.Unmarshal(data, &raw); err != nil {
+	ed, err := unmarshalTextEdit(data, "edit")
+	if err != nil {
 		return err
 	}
-	oldPtr := firstStringPtr(raw.OldText, raw.OldTextCam, raw.Search, raw.Find, raw.Before)
-	newPtr := firstStringPtr(raw.NewText, raw.NewTextCam, raw.Replace, raw.Replacement, raw.After)
-	if oldPtr == nil && newPtr == nil && raw.Append == nil {
-		return fmt.Errorf("edit item must include old_text/new_text (or alias) or append")
-	}
-	if raw.Append != nil {
-		if oldPtr != nil && *oldPtr != "" {
-			return fmt.Errorf("edit item cannot combine non-empty old_text with append")
-		}
-		if newPtr != nil && *newPtr != "" {
-			return fmt.Errorf("edit item cannot combine non-empty new_text with append")
-		}
-		*e = TextEdit{
-			OldText: "",
-			NewText: *raw.Append,
-			All:     false,
-		}
-		return nil
-	}
-	var out TextEdit
-	if oldPtr != nil {
-		out.OldText = *oldPtr
-	}
-	if newPtr != nil {
-		out.NewText = *newPtr
-	}
-	out.All = firstBoolPtr(raw.All, raw.ReplaceAll, raw.ReplaceAllC)
-	*e = out
+	*e = ed
 	return nil
 }
 
@@ -236,11 +342,16 @@ func ApplyOMPEdits(src string, edits []TextEdit) (string, error) {
 		oldText := strings.ReplaceAll(StripHashlinePrefixes(ed.OldText), "\r\n", "\n")
 		newText := strings.ReplaceAll(StripHashlinePrefixes(ed.NewText), "\r\n", "\n")
 
+		if oldText == newText {
+			return "", codedErr(
+				"NO_OP_EDIT",
+				fmt.Sprintf("edit[%d] is a no-op: old_text and new_text are identical", idx),
+				"provide a different new_text or remove the redundant edit",
+			)
+		}
+
 		// Append mode when OldText is empty.
 		if oldText == "" {
-			if newText == "" {
-				continue
-			}
 			switch {
 			case working == "":
 				working = newText
@@ -562,10 +673,7 @@ func notFoundEditErr(editIdx int, doc, oldText string) error {
 		}
 	}
 	if bestLine > 0 && bestScore >= 0.25 {
-		snippet := bestText
-		if len(snippet) > 80 {
-			snippet = snippet[:80] + "..."
-		}
+		snippet := truncateRunes(bestText, 80)
 		return codedErr(
 			"EDIT_NOT_FOUND",
 			fmt.Sprintf("edit[%d] old_text not found (closest match near line %d#%s: %q)", editIdx, bestLine, LineHash(bestText), snippet),
@@ -1314,50 +1422,207 @@ type ompEditArgs struct {
 	hasEditsKey    bool
 }
 
-// UnmarshalJSON accepts canonical top-level OMP edit fields as well as tolerant
-// aliases (oldText/search/find/before, newText/replace/replacement/after,
-// replace_all/replaceAll) and explicit top-level append shorthand.
+var ompTriggerKeys = map[string]bool{
+	"edits":       true,
+	"patch":       true,
+	"append":      true,
+	"old_text":    true,
+	"oldText":     true,
+	"search":      true,
+	"find":        true,
+	"before":      true,
+	"new_text":    true,
+	"newText":     true,
+	"replace":     true,
+	"replacement": true,
+	"after":       true,
+	"all":         true,
+	"replace_all": true,
+	"replaceAll":  true,
+	"delete":      true,
+}
+
+var allowedOMPTopKeys = map[string]bool{
+	"uri":             true,
+	"edits":           true,
+	"patch":           true,
+	"append":          true,
+	"old_text":        true,
+	"oldText":         true,
+	"search":          true,
+	"find":            true,
+	"before":          true,
+	"new_text":        true,
+	"newText":         true,
+	"replace":         true,
+	"replacement":     true,
+	"after":           true,
+	"all":             true,
+	"replace_all":     true,
+	"replaceAll":      true,
+	"delete":          true,
+	"expected_hash":   true,
+	"idempotency_key": true,
+}
+
+// UnmarshalJSON decodes top-level OMP edit arguments via map[string]json.RawMessage:
+// passes non-OMP legacy payloads through untouched (hasOMP=false), while strictly
+// rejecting unknown keys, omitted new_text (zero silent deletion), and no-op edits
+// on any OMP edit request.
 func (a *ompEditArgs) UnmarshalJSON(data []byte) error {
-	var raw struct {
-		URI            string     `json:"uri"`
-		Edits          []TextEdit `json:"edits"`
-		OldText        *string    `json:"old_text"`
-		OldTextCam     *string    `json:"oldText"`
-		Search         *string    `json:"search"`
-		Find           *string    `json:"find"`
-		Before         *string    `json:"before"`
-		NewText        *string    `json:"new_text"`
-		NewTextCam     *string    `json:"newText"`
-		Replace        *string    `json:"replace"`
-		Replacement    *string    `json:"replacement"`
-		After          *string    `json:"after"`
-		Append         *string    `json:"append"`
-		All            *bool      `json:"all"`
-		ReplaceAll     *bool      `json:"replace_all"`
-		ReplaceAllC    *bool      `json:"replaceAll"`
-		Patch          string     `json:"patch"`
-		ExpectedHash   string     `json:"expected_hash"`
-		IdempotencyKey string     `json:"idempotency_key"`
-	}
-	if err := json.Unmarshal(data, &raw); err != nil {
+	var m map[string]json.RawMessage
+	if err := json.Unmarshal(data, &m); err != nil {
 		return err
 	}
-	oldPtr := firstStringPtr(raw.OldText, raw.OldTextCam, raw.Search, raw.Find, raw.Before)
-	newPtr := firstStringPtr(raw.NewText, raw.NewTextCam, raw.Replace, raw.Replacement, raw.After)
-	if raw.Append != nil && oldPtr != nil && *oldPtr != "" && newPtr == nil {
-		return fmt.Errorf("cannot combine non-empty old_text with append without new_text")
+	if m == nil {
+		*a = ompEditArgs{}
+		return nil
+	}
+
+	hasOMPKey := false
+	for k := range m {
+		if ompTriggerKeys[k] {
+			hasOMPKey = true
+			break
+		}
+	}
+	if !hasOMPKey {
+		// Non-OMP legacy payload (e.g. action/kind/module_id/ops): let caller fall through cleanly.
+		var base ompEditArgs
+		if v, ok, _ := decodeStrictStringField(m, "edit", "uri"); ok {
+			base.URI = v
+		}
+		if v, ok, _ := decodeStrictStringField(m, "edit", "expected_hash"); ok {
+			base.ExpectedHash = v
+		}
+		if v, ok, _ := decodeStrictStringField(m, "edit", "idempotency_key"); ok {
+			base.IdempotencyKey = v
+		}
+		*a = base
+		return nil
+	}
+
+	unknown := make([]string, 0)
+	for k := range m {
+		if !allowedOMPTopKeys[k] {
+			unknown = append(unknown, k)
+		}
+	}
+	if len(unknown) > 0 {
+		sort.Strings(unknown)
+		return codedErr(
+			"INVALID_ARGS",
+			fmt.Sprintf("unknown field %q in edit; expected: old_text (required), new_text (required; pass \"\" explicitly to delete), all (optional)", unknown[0]),
+			"check exact parameter names and retry",
+		)
+	}
+
+	uriVal, _, err := decodeStrictStringField(m, "edit", "uri")
+	if err != nil {
+		return err
+	}
+	expectedHash, _, err := decodeStrictStringField(m, "edit", "expected_hash")
+	if err != nil {
+		return err
+	}
+	idemKey, _, err := decodeStrictStringField(m, "edit", "idempotency_key")
+	if err != nil {
+		return err
+	}
+	patchVal, _, err := decodeStrictStringField(m, "edit", "patch")
+	if err != nil {
+		return err
+	}
+	oldVal, hasOld, err := decodeStrictStringField(m, "edit", "old_text", "oldText", "search", "find", "before")
+	if err != nil {
+		return err
+	}
+	newVal, hasNew, err := decodeStrictStringField(m, "edit", "new_text", "newText", "replace", "replacement", "after")
+	if err != nil {
+		return err
+	}
+	appendVal, hasAppend, err := decodeStrictStringField(m, "edit", "append")
+	if err != nil {
+		return err
+	}
+	allVal, _, err := decodeStrictBoolField(m, "edit", "all", "replace_all", "replaceAll")
+	if err != nil {
+		return err
+	}
+	delVal, _, err := decodeStrictBoolField(m, "edit", "delete")
+	if err != nil {
+		return err
+	}
+
+	var edits []TextEdit
+	hasEditsKey := false
+	if rawEdits, ok := m["edits"]; ok {
+		trimmed := strings.TrimSpace(string(rawEdits))
+		if trimmed != "null" {
+			hasEditsKey = true
+			var elems []json.RawMessage
+			if err := json.Unmarshal(rawEdits, &elems); err != nil {
+				return codedErr("INVALID_ARGS", fmt.Sprintf("field \"edits\" must be an array: %v", err), "provide edits as an array of {old_text, new_text, all?} objects")
+			}
+			edits = make([]TextEdit, 0, len(elems))
+			for i, elem := range elems {
+				ed, eerr := unmarshalTextEdit(elem, fmt.Sprintf("edits[%d]", i))
+				if eerr != nil {
+					return eerr
+				}
+				edits = append(edits, ed)
+			}
+		}
+	}
+
+	if hasAppend && hasOld && oldVal != "" && !hasNew {
+		return codedErr("INVALID_ARGS", "cannot combine non-empty old_text with append without new_text", `use either {old_text, new_text} or {append}`)
+	}
+	if hasOld && !hasNew && !hasAppend && !delVal {
+		return codedErr(
+			"INVALID_ARGS",
+			`missing required field "new_text" in edit (never omit new_text; pass "new_text": "" explicitly to delete)`,
+			"check exact parameter names and retry",
+		)
+	}
+	if delVal {
+		if !hasOld || oldVal == "" {
+			return codedErr("INVALID_ARGS", "delete:true in edit requires non-empty old_text", "specify old_text to delete")
+		}
+		if hasNew && newVal != "" {
+			return codedErr("INVALID_ARGS", "edit cannot combine delete:true with non-empty new_text", `pass "new_text": "" or omit new_text when delete:true`)
+		}
+		newVal = ""
+		hasNew = true
+	}
+	if hasOld && hasNew && !hasAppend && oldVal == newVal {
+		return codedErr("NO_OP_EDIT", "no-op edit: old_text and new_text are identical", "provide a different new_text")
+	}
+
+	var oldPtr, newPtr, appendPtr *string
+	if hasOld {
+		v := oldVal
+		oldPtr = &v
+	}
+	if hasNew {
+		v := newVal
+		newPtr = &v
+	}
+	if hasAppend {
+		v := appendVal
+		appendPtr = &v
 	}
 	*a = ompEditArgs{
-		URI:            raw.URI,
-		Edits:          raw.Edits,
+		URI:            uriVal,
+		Edits:          edits,
 		OldText:        oldPtr,
 		NewText:        newPtr,
-		Append:         raw.Append,
-		All:            firstBoolPtr(raw.All, raw.ReplaceAll, raw.ReplaceAllC),
-		Patch:          raw.Patch,
-		ExpectedHash:   raw.ExpectedHash,
-		IdempotencyKey: raw.IdempotencyKey,
-		hasEditsKey:    raw.Edits != nil,
+		Append:         appendPtr,
+		All:            allVal,
+		Patch:          patchVal,
+		ExpectedHash:   expectedHash,
+		IdempotencyKey: idemKey,
+		hasEditsKey:    hasEditsKey,
 	}
 	return nil
 }

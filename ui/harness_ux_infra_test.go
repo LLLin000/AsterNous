@@ -308,8 +308,8 @@ func TestHarnessInfra_2_SessionPolishReloadFidelityAndSlash(t *testing.T) {
 	store.LoadEntries(mainEntries)
 
 	turns := store.Turns.Peek()
-	if len(turns) != 3 {
-		t.Fatalf("expected 3 turns (user + assistant + cancelled assistant), got %d", len(turns))
+	if len(turns) != 2 {
+		t.Fatalf("expected 2 turns (user + merged post-tool cancelled assistant), got %d", len(turns))
 	}
 	if strings.Contains(turns[0].Text.Peek(), "<system-reminder>") || strings.Contains(turns[0].Text.Peek(), "<referenced_objects>") {
 		t.Fatalf("expected reminders stripped from user turn, got %q", turns[0].Text.Peek())
@@ -333,8 +333,8 @@ func TestHarnessInfra_2_SessionPolishReloadFidelityAndSlash(t *testing.T) {
 	if u := store.Usage.Peek(); u.InputTokens != 1200 || u.CachedTokens != 600 || u.OutputTokens != 300 || u.EstimatedCostUSD != 0.0125 {
 		t.Fatalf("expected session usage restored, got %+v", u)
 	}
-	if turns[2].Status.Peek() != agent.StatusCancelled || !store.TurnExtOf(turns[2].ID).Cancelled.Peek() {
-		t.Fatalf("expected cancelled partial reply restored with StatusCancelled")
+	if turns[1].Status.Peek() != agent.StatusCancelled || !ext1.Cancelled.Peek() {
+		t.Fatalf("expected merged post-tool cancelled partial reply restored with StatusCancelled")
 	}
 
 	// SwitchSessionReload reloads persisted subagents AND resets Usage on switching to sid2 (zero bleed!).

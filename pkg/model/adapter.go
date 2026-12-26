@@ -329,6 +329,24 @@ func (a *Adapter) BuildRequestBody(input []*schema.Message, stream bool) ([]byte
 	return a.requestWithConfig(a.effectiveConfig(), input, nil, stream)
 }
 
+// BuildRequestBodyWithOpts renders the exact deterministic wire JSON request body
+// and endpoint URL with explicit einomodel options (such as WithToolChoice).
+func (a *Adapter) BuildRequestBodyWithOpts(input []*schema.Message, opts []einomodel.Option, stream bool) ([]byte, string, error) {
+	return a.requestWithConfig(a.effectiveConfig(), input, opts, stream)
+}
+
+func inputHasToolHistory(input []*schema.Message) bool {
+	for _, m := range input {
+		if m == nil {
+			continue
+		}
+		if m.Role == schema.Tool || len(m.ToolCalls) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
 func (a *Adapter) request(input []*schema.Message, opts []einomodel.Option, stream bool) ([]byte, string, error) {
 	return a.requestWithConfig(a.effectiveConfig(), input, opts, stream)
 }
@@ -348,6 +366,9 @@ func (a *Adapter) requestWithConfig(config Config, input []*schema.Message, opts
 	if common.Tools != nil {
 		tools = common.Tools
 	}
+	disableTools := common.ToolChoice != nil && *common.ToolChoice == schema.ToolChoiceForbidden
+	hasToolHist := disableTools && inputHasToolHistory(input)
+
 	var value any
 	var endpoint string
 	switch config.Dialect {
@@ -363,7 +384,9 @@ func (a *Adapter) requestWithConfig(config Config, input []*schema.Message, opts
 		if config.Temperature != 0 {
 			p["temperature"] = config.Temperature
 		}
-		if len(tools) > 0 {
+		// Portable wrap-up: omit tools & tool_choice completely when ToolChoiceForbidden
+		// so endpoints with supportsNoneToolChoice=false never reject with HTTP 400.
+		if !disableTools && len(tools) > 0 {
 			defs, err := openAITools(tools)
 			if err != nil {
 				return nil, "", err
@@ -405,12 +428,18 @@ func (a *Adapter) requestWithConfig(config Config, input []*schema.Message, opts
 		if config.Temperature != 0 {
 			p["temperature"] = config.Temperature
 		}
-		if len(tools) > 0 {
+		// OpenAI Responses supports tool_choice:"none" alongside tools; keep tools
+		// when tool history is present to preserve the Responses prompt cache prefix,
+		// and omit tools completely when no tool history exists.
+		if (!disableTools || hasToolHist) && len(tools) > 0 {
 			defs, err := openAIResponsesTools(tools)
 			if err != nil {
 				return nil, "", err
 			}
 			p["tools"] = defs
+			if disableTools {
+				p["tool_choice"] = "none"
+			}
 		}
 		if key := strings.TrimSpace(config.PromptCacheKey); key != "" {
 			p["prompt_cache_key"] = key
@@ -454,12 +483,18 @@ func (a *Adapter) requestWithConfig(config Config, input []*schema.Message, opts
 			}
 		}
 		var defs []any
-		if len(tools) > 0 {
+		// Anthropic requires `tools` whenever `tool_use`/`tool_result` appear in `messages`;
+		// in that case enforce disabling via `tool_choice: {"type":"none"}` (also preserves cache).
+		// When no tool history exists, omit `tools` completely.
+		if (!disableTools || hasToolHist) && len(tools) > 0 {
 			defs, err = anthropicTools(tools)
 			if err != nil {
 				return nil, "", err
 			}
 			p["tools"] = defs
+			if disableTools {
+				p["tool_choice"] = map[string]any{"type": "none"}
+			}
 		}
 		if config.Temperature != 0 {
 			p["temperature"] = config.Temperature
@@ -503,12 +538,17 @@ func (a *Adapter) requestWithConfig(config Config, input []*schema.Message, opts
 		if system != "" {
 			p["systemInstruction"] = map[string]any{"parts": []any{map[string]any{"text": system}}}
 		}
-		if len(tools) > 0 {
+		if (!disableTools || hasToolHist) && len(tools) > 0 {
 			defs, err := geminiTools(tools)
 			if err != nil {
 				return nil, "", err
 			}
 			p["tools"] = defs
+			if disableTools {
+				p["toolConfig"] = map[string]any{
+					"functionCallingConfig": map[string]any{"mode": "NONE"},
+				}
+			}
 		}
 		action := "generateContent"
 		if stream {
@@ -946,6 +986,16 @@ func anthropicMessages(input []*schema.Message) ([]any, string, error) {
 				}
 			}
 		}
+		if role == "user" && len(out) > 0 {
+			if prev, ok := out[len(out)-1].(map[string]any); ok && prev["role"] == "user" {
+				if prevBlocks, ok := prev["content"].([]any); ok {
+					if len(blocks) > 0 {
+						prev["content"] = append(prevBlocks, blocks...)
+					}
+					continue
+				}
+			}
+		}
 		if len(blocks) == 0 {
 			blocks = append(blocks, map[string]any{"type": "text", "text": ""})
 		}
@@ -1020,6 +1070,16 @@ func geminiContents(input []*schema.Message) ([]any, string, error) {
 					} else if p.Image.Base64Data != nil {
 						parts = append(parts, map[string]any{"inlineData": map[string]any{"mimeType": p.Image.MIMEType, "data": *p.Image.Base64Data}})
 					}
+				}
+			}
+		}
+		if role == "user" && len(out) > 0 {
+			if prev, ok := out[len(out)-1].(map[string]any); ok && prev["role"] == "user" {
+				if prevParts, ok := prev["parts"].([]any); ok {
+					if len(parts) > 0 {
+						prev["parts"] = append(prevParts, parts...)
+					}
+					continue
 				}
 			}
 		}

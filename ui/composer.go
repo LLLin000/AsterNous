@@ -1231,6 +1231,9 @@ func renderTopEdgeContextMeter(tok tokens.Tokens, store *ChatStore) {
 	fracMemo := ui.NewMemo(func() float32 {
 		_ = store.SelectedModel.Get()
 		_ = store.Usage.Get()
+		if store.ActiveContextTokens != nil {
+			_ = store.ActiveContextTokens.Get()
+		}
 		_ = store.Settings.Get()
 		_ = store.Turns.Get()
 		return store.ContextFraction()
@@ -1411,21 +1414,15 @@ func renderContextRingPopover(tok tokens.Tokens, store *ChatStore, cb ChatCallba
 	ui.Show(store.ContextPopoverOpen, func() {
 		ui.Dynamic(func() {
 			u := store.Usage.Get()
+			if store.ActiveContextTokens != nil {
+				_ = store.ActiveContextTokens.Get()
+			}
 			cw := store.ContextWindow()
 			used := store.EstimateSessionTokens()
 			frac := store.ContextFraction()
 			pct := int(frac * 100)
-			thresh := store.AutoCompactThresholdTokens()
-			threshPct := float32(80)
-			if cw > 0 && thresh > 0 {
-				threshPct = float32(thresh) / float32(cw) * 100
-				if threshPct < 5 {
-					threshPct = 5
-				}
-				if threshPct > 98 {
-					threshPct = 98
-				}
-			}
+			threshPct := store.EffectiveCompactThresholdPct()
+			thresh := int(float64(cw) * float64(threshPct) / 100.0)
 			cacheWrite := 0
 			if store.CacheWriteTokens != nil {
 				cacheWrite = store.CacheWriteTokens.Get()
@@ -1468,7 +1465,8 @@ func renderContextRingPopover(tok tokens.Tokens, store *ChatStore, cb ChatCallba
 						)
 					})
 
-					// Progress bar with vertical tick at real auto-compact threshold.
+					// Progress bar with vertical tick at Alma's effective auto-compact threshold:
+					// min(userThresholdPct, floor((window - outputReserve) / window * 100)).
 					ui.Box().Style(
 						s.Position(s.Relative),
 						s.Width(s.Fill),
@@ -1482,7 +1480,7 @@ func renderContextRingPopover(tok tokens.Tokens, store *ChatStore, cb ChatCallba
 							s.Width(s.Percent(frac*100)),
 							s.Background(barCol),
 						)
-						// Real auto-compact threshold vertical tick mark.
+						// Effective auto-compact threshold vertical tick mark.
 						ui.Box().Style(
 							s.Position(s.Absolute),
 							s.Top(0),
@@ -1493,12 +1491,12 @@ func renderContextRingPopover(tok tokens.Tokens, store *ChatStore, cb ChatCallba
 						)
 					})
 
-					contextPopoverStatRow(tok, "已用 / 总容量", fmt.Sprintf("%s / %s", formatTokenCount(used), formatTokenCount(cw)))
+					contextPopoverStatRow(tok, "当前上下文", fmt.Sprintf("%s / %s", formatTokenCount(used), formatTokenCount(cw)))
 					if thresh > 0 {
 						contextPopoverStatRow(tok, "自动精简阈值", fmt.Sprintf("%s（%.0f%%）", formatTokenCount(thresh), threshPct))
 					}
 					contextPopoverStatRow(tok, "缓存命中率", fmt.Sprintf("%.1f%%", u.CacheHitRatio()*100))
-					contextPopoverStatRow(tok, "输入 / 输出", fmt.Sprintf("%s / %s", formatTokenCount(u.InputTokens), formatTokenCount(u.OutputTokens)))
+					contextPopoverStatRow(tok, "累计输入 / 输出", fmt.Sprintf("%s / %s", formatTokenCount(u.InputTokens), formatTokenCount(u.OutputTokens)))
 					if cacheWrite > 0 {
 						contextPopoverStatRow(tok, "缓存写入", formatTokenCount(cacheWrite))
 					}
@@ -1553,6 +1551,9 @@ func renderAlmaContextRingChip(tok tokens.Tokens, store *ChatStore, minHAttr s.A
 	fracMemo := ui.NewMemo(func() float32 {
 		_ = store.SelectedModel.Get()
 		_ = store.Usage.Get()
+		if store.ActiveContextTokens != nil {
+			_ = store.ActiveContextTokens.Get()
+		}
 		_ = store.Settings.Get()
 		_ = store.Turns.Get()
 		return store.ContextFraction()

@@ -27,6 +27,7 @@ const (
 	EventSubagentProgress   EventKind = "SubagentProgress"
 	EventRetry              EventKind = "Retry"
 	EventSteeringDrained    EventKind = "SteeringDrained"
+	EventContextUsage       EventKind = "ContextUsage"
 )
 
 // IsControlEvent reports whether ev is a lifecycle/control event that must
@@ -57,10 +58,11 @@ type HarnessEvent struct {
 	DurationMs          int64    `json:"duration_ms,omitempty"`           // ToolResult / TurnCompleted: execution wall time in milliseconds
 	FirstTokenMs        int64    `json:"first_token_ms,omitempty"`        // TurnCompleted: time to first token in milliseconds
 	CostUSD             float64  `json:"cost_usd,omitempty"`              // TurnCompleted: estimated turn cost in USD
-	InputTokens         int      `json:"input_tokens,omitempty"`          // TurnCompleted / SubagentProgress
-	OutputTokens        int      `json:"output_tokens,omitempty"`         // TurnCompleted / SubagentProgress
+	InputTokens         int      `json:"input_tokens,omitempty"`          // TurnCompleted / SubagentProgress (cumulative billing input)
+	OutputTokens        int      `json:"output_tokens,omitempty"`         // TurnCompleted / SubagentProgress (cumulative billing output)
 	CachedTokens        int      `json:"cached_tokens,omitempty"`         // TurnCompleted: prompt cache read tokens
 	CacheWriteTokens    int      `json:"cache_write_tokens,omitempty"`    // TurnCompleted: prompt cache write tokens
+	ContextTokens       int      `json:"context_tokens,omitempty"`        // ContextUsage / TurnCompleted: active context occupancy of latest non-aborted API step
 	RetryAttempt        int      `json:"retry_attempt,omitempty"`         // EventRetry: 1-based retry attempt number
 	RetryMax            int      `json:"retry_max,omitempty"`             // EventRetry: maximum retry attempts
 	RetryWaitMs         int64    `json:"retry_wait_ms,omitempty"`         // EventRetry: backoff duration before next attempt in ms

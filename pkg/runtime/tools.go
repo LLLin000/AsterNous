@@ -398,7 +398,7 @@ func (t *ReadTool) InvokableRun(ctx context.Context, argsJSON string, _ ...tool.
 
 	if strings.HasPrefix(req.URI, "asterml://") {
 		normURI := strings.TrimSuffix(strings.TrimSpace(req.URI), "/")
-		if normURI == "asterml://current" || strings.HasSuffix(normURI, ".asterml") {
+		if normURI == "asterml://current" || strings.HasSuffix(normURI, ".asterml") || strings.HasSuffix(normURI, ".md") {
 			req.URI = "asterml://current/raw"
 			normURI = req.URI
 		}
@@ -538,7 +538,11 @@ func isEditableTextVaultURI(uri string) bool {
 	if !strings.HasPrefix(uri, "vault://") {
 		return false
 	}
-	clean := strings.ToLower(strings.SplitN(uri, "?", 2)[0])
+	clean := uri
+	if idx := strings.IndexAny(clean, "?#"); idx >= 0 {
+		clean = clean[:idx]
+	}
+	clean = strings.ToLower(clean)
 	switch filepath.Ext(clean) {
 	case ".asterml", ".md", ".markdown", ".txt", ".yaml", ".yml", ".json", ".csv", ".tsv":
 		return true

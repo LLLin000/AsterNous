@@ -264,10 +264,10 @@ func buildDefaultActionRegistry() *ActionRegistry {
 		{
 			Action:      "calendar.create_event",
 			Domain:      "calendar",
-			Description: "Schedule a new experiment or lab calendar event on a date",
+			Description: "Schedule a new experiment or lab calendar event on a date; when experiment_ref is given, appends a paired <step> into that existing .md/.asterml doc (0 stray files)",
 			WriteTier:   WriteTierApproval,
 			TargetHint:  "calendar://events or calendar://date/<YYYY-MM-DD>",
-			ParamsHint:  "date, title, start_time, folder, domain, kind, experiment_ref, notes",
+			ParamsHint:  "date, title, start_time, duration, mode (hands_on|wait), folder, domain, kind, experiment_ref, notes",
 		},
 		{
 			Action:      "calendar.reschedule",
@@ -451,10 +451,10 @@ func buildDefaultActionRegistry() *ActionRegistry {
 		{
 			Action:      "vault.create",
 			Domain:      "vault",
-			Description: "Create a new .asterml experiment document or note in the vault",
+			Description: "Create a new .md (default) or .asterml experiment document/note in the vault",
 			WriteTier:   WriteTierApproval,
 			TargetHint:  "vault://<relpath>",
-			ParamsHint:  "title, template, content, date",
+			ParamsHint:  "title, template, content, date, start_time, duration",
 		},
 		{
 			Action:      "vault.mkdir",
@@ -508,7 +508,7 @@ func buildDefaultActionRegistry() *ActionRegistry {
 		{
 			Action:      "vault.save_template",
 			Domain:      "vault",
-			Description: "Save the current or target .asterml document as a reusable vault template",
+			Description: "Save the current or target .md/.asterml document as a reusable vault template",
 			WriteTier:   WriteTierApproval,
 			TargetHint:  "vault://<relpath>",
 			ParamsHint:  "template_name, category",
@@ -519,7 +519,7 @@ func buildDefaultActionRegistry() *ActionRegistry {
 			Description: "Import an external local data/attachment file (CSV, TSV, XLSX, JSON, PDF, TXT, MD, PNG, etc.) into the vault's assets/ folder with SHA-256 deduplication and optional link to an experiment document",
 			WriteTier:   WriteTierAuto,
 			TargetHint:  "vault://assets",
-			ParamsHint:  "path (local file path), name? (target filename), link_to? (experiment .asterml rel_path to append markdown link)",
+			ParamsHint:  "path (local file path), name? (target filename), link_to? (experiment .md/.asterml rel_path to append markdown link)",
 		},
 		{
 			Action:      "vault.backup_zip",
@@ -704,13 +704,12 @@ func (r *ActionRegistry) HelpJSON(domain string) (string, error) {
 				Actions: names,
 			})
 		}
-		b, err := json.Marshal(map[string]any{
+		return marshalHelpJSON(map[string]any{
 			"uri":           "help://actions",
 			"total_actions": len(r.ordered),
 			"hint":          `call read("help://actions/<domain>") for target_hint, params_hint, and write_tier`,
 			"domains":       summaries,
 		})
-		return string(b), err
 	}
 
 	specs := r.ByDomain(d)
@@ -721,13 +720,12 @@ func (r *ActionRegistry) HelpJSON(domain string) (string, error) {
 			fmt.Sprintf("available domains: %s (call read(\"help://actions\") for overview)", strings.Join(r.Domains(), ", ")),
 		)
 	}
-	b, err := json.Marshal(map[string]any{
+	return marshalHelpJSON(map[string]any{
 		"uri":     "help://actions/" + d,
 		"domain":  d,
 		"count":   len(specs),
 		"actions": specs,
 	})
-	return string(b), err
 }
 
 func (r *ActionRegistry) unknownActionError(rawAction string) error {

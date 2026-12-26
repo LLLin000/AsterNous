@@ -412,12 +412,7 @@ func renderComposer(tok tokens.Tokens, store *ChatStore, cb ChatCallbacks, mobil
 					s.Width(s.Fill),
 					s.Align(s.Center),
 					s.Justify(s.SpaceBetween),
-					s.Dynamic(func() s.Attr {
-						if isMobile() && store.Streaming.Get() {
-							return s.Gap(float32(tok.Spacing4))
-						}
-						return s.Gap(float32(tok.Spacing8))
-					}),
+					s.Gap(float32(tok.Spacing4)),
 				).Children(func() {
 					ui.Row().Style(
 						s.Align(s.Center),
@@ -660,18 +655,16 @@ func renderComposerApprovalDock(
 		store.ClearApproval(sp.InterruptID)
 	}
 
-	ui.Row().Style(
+	ui.Column().Style(
 		s.Width(s.Fill),
-		s.Wrap(true),
-		s.Align(s.Center),
-		s.Justify(s.SpaceBetween),
 		s.Gap(float32(tok.Spacing8)),
 		s.Padding(float32(tok.Spacing8), float32(tok.Spacing12)),
 	).Children(func() {
+		// Row 1: calm warning/status line + optional target pill (full width, never collides with buttons).
 		ui.Row().Style(
+			s.Width(s.Fill),
 			s.Align(s.Center),
 			s.Gap(float32(tok.Spacing8)),
-			s.Grow(1),
 			s.MinWidth(0),
 		).Children(func() {
 			if sp.ModeLab {
@@ -682,6 +675,7 @@ func renderComposerApprovalDock(
 					s.TextColor(tok.InfoText),
 					s.SingleLine(true),
 					s.Ellipsis("…"),
+					s.Shrink(1),
 					s.MinWidth(0),
 				)
 			} else if forced {
@@ -715,23 +709,26 @@ func renderComposerApprovalDock(
 					s.BorderColor(tok.Line1),
 					s.Shrink(1),
 					s.MinWidth(0),
+					s.Overflow(s.Clip),
 				).Children(func() {
 					ui.Text(targetLabel).Style(
 						s.FontSize(float32(tok.TextMeta)),
 						s.TextColor(tok.TextMuted),
 						s.SingleLine(true),
 						s.Ellipsis("…"),
+						s.MinWidth(0),
 					)
 				})
 			}
 		})
 
+		// Row 2: action buttons right-aligned with clean Spacing8 gap, zero overlap at 280px-340px width.
 		ui.Row().Style(
+			s.Width(s.Fill),
 			s.Align(s.Center),
 			s.Justify(s.End),
 			s.Wrap(true),
 			s.Gap(float32(tok.Spacing8)),
-			s.NoShrink(true),
 		).Children(func() {
 			components.ButtonWith("拒绝并纠偏", components.ButtonOptions{
 				Variant: components.ButtonGhost,
@@ -1154,6 +1151,15 @@ func renderComposerErrorBanner(tok tokens.Tokens, store *ChatStore, cb ChatCallb
 			if errObj == nil {
 				return
 			}
+			badge, headline, details := humanizeRuntimeError(errObj.Code, errObj.Headline)
+			if errObj.Details != "" && details == "" {
+				_, _, d2 := humanizeRuntimeError(errObj.Code, errObj.Details)
+				if d2 != "" {
+					details = d2
+				} else if !containsEngineeringJargon(errObj.Details) {
+					details = errObj.Details
+				}
+			}
 			ui.Column().Style(
 				s.Width(s.Fill),
 				s.Padding(float32(tok.Spacing8), float32(tok.Spacing12)),
@@ -1171,10 +1177,10 @@ func renderComposerErrorBanner(tok tokens.Tokens, store *ChatStore, cb ChatCallb
 					s.Wrap(true),
 				).Children(func() {
 					ui.Row().Style(s.Align(s.Center), s.Gap(float32(tok.Spacing8)), s.Grow(1), s.MinWidth(0)).Children(func() {
-						if errObj.Code != "" {
-							renderRinglessBadge(tok, errObj.Code, "danger")
+						if badge != "" {
+							renderRinglessBadge(tok, badge, "danger")
 						}
-						ui.Text(errObj.Headline).Style(
+						ui.Text(headline).Style(
 							s.FontSize(float32(tok.TextMeta)),
 							s.FontWeight(s.Medium),
 							s.TextColor(tok.DangerText),
@@ -1183,7 +1189,7 @@ func renderComposerErrorBanner(tok tokens.Tokens, store *ChatStore, cb ChatCallb
 						)
 					})
 					ui.Row().Style(s.Align(s.Center), s.Gap(float32(tok.Spacing4)), s.NoShrink(true)).Children(func() {
-						if errObj.Details != "" {
+						if details != "" {
 							components.ButtonWith(func() string {
 								if store.ErrorExpanded.Get() {
 									return "收起"
@@ -1216,8 +1222,8 @@ func renderComposerErrorBanner(tok tokens.Tokens, store *ChatStore, cb ChatCallb
 					})
 				})
 
-				ui.Show(func() bool { return errObj.Details != "" && store.ErrorExpanded.Get() }, func() {
-					ui.Text(errObj.Details).Selectable().Style(
+				ui.Show(func() bool { return details != "" && store.ErrorExpanded.Get() }, func() {
+					ui.Text(details).Selectable().Style(
 						s.FontSize(float32(tok.TextMeta)),
 						s.TextColor(tok.DangerText),
 					)
@@ -1565,7 +1571,7 @@ func renderAlmaContextRingChip(tok tokens.Tokens, store *ChatStore, minHAttr s.A
 		if mobileStreaming.Get() {
 			return false
 		}
-		return pctMemo.Get() >= 85 || store.Usage.Get().BudgetWarning
+		return fracMemo.Get() >= SuggestCompactContextRatio
 	})
 
 	ui.Row().Style(s.Align(s.Center), s.Gap(float32(tok.Spacing4)), s.NoShrink(true)).Children(func() {
@@ -1606,7 +1612,7 @@ func renderAlmaContextRingChip(tok tokens.Tokens, store *ChatStore, minHAttr s.A
 					if mobileStreaming.Get() {
 						return s.Of(s.Padding(0, float32(tok.Spacing4)), s.MinWidth(float32(tok.Spacing32)))
 					}
-					return s.Padding(0, float32(tok.Spacing8))
+					return s.Padding(0, float32(tok.Spacing4))
 				}),
 				s.Radius(float32(tok.ControlRadius)),
 				s.Background(s.Transparent),
@@ -1783,12 +1789,7 @@ func renderCombinedEffortModelChip(tok tokens.Tokens, store *ChatStore, minHAttr
 					s.Justify(s.Center),
 					minHAttr,
 					s.Gap(float32(tok.Spacing4)),
-					s.Dynamic(func() s.Attr {
-						if mobileStreaming.Get() {
-							return s.Padding(0, float32(tok.Spacing4))
-						}
-						return s.Padding(0, float32(tok.Spacing8))
-					}),
+					s.Padding(0, float32(tok.Spacing4)),
 					s.Background(s.Transparent),
 					s.BorderWidth(0),
 					s.Hover(s.Background(tok.ElementHover)),

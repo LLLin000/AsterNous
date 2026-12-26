@@ -408,9 +408,9 @@ func RenderHelpCardsIndex() (string, error) {
 	}
 	return marshalHelpJSON(map[string]any{
 		"uri":             "help://cards",
-		"hint":            `call read("help://cards/<kind>") for exact minimal YAML template, key fields, and card actions`,
+		"hint":            `read("help://cards/<kind>") for YAML template & actions`,
 		"chat_only_cards": chatOnlyCardKinds,
-		"asterml_syntax":  `Pure # / ## / ### Markdown + registered asterdoc modules (plate, calculator, timer, checklist, data_table, group_table, param_table, readout, figure, step, workflow, material, sample, assay, experiment, reference) with id: and schema: 1. NEVER write chat-only cards (e.g. protocol_brief) into .asterml files.`,
+		"asterml_syntax":  `Notebooks (.md default; .asterml identical): # / ## / ### are outline only (no heading-kb). Steps use <step day="0" at="09:00" duration="30m" mode="hands_on|wait">...</step> (attrs optional; inherit day); frontmatter date/start_time/duration (e.g. 14d). Registered asterdoc modules (plate, calculator, timer, checklist, data_table, group_table, param_table, readout, figure, step, workflow, material, sample, assay, experiment, reference) need id:+schema: 1. Never write chat-only cards (e.g. protocol_brief) into .md/.asterml.`,
 		"asterlab_cards":  asterlabCards,
 		"native_fences":   nativeFences,
 	})
@@ -436,7 +436,7 @@ func RenderHelpCardDetail(kind string) (string, error) {
 	}
 	if sp.Scope == "chat_only" {
 		payload["asterml_warning"] = fmt.Sprintf(
-			"Chat-only visual card: render ```asterlab kind: %s in chat replies ONLY. NEVER write %s@1 into .asterml files; .asterml uses pure # / ## / ### Markdown + registered asterdoc modules with id: and schema: 1.",
+			"Chat-only visual card: render ```asterlab kind: %s in chat replies ONLY. NEVER write %s@1 into .md/.asterml files; notebooks use pure # / ## / ### Markdown outline + paired <step ...>...</step> + registered asterdoc modules with id: and schema: 1.",
 			sp.Kind, sp.Kind,
 		)
 	}
@@ -470,31 +470,29 @@ func RenderHelpURIs() (string, error) {
 		"nouns": map[string]string{
 			"vivarium": "cages / cage",
 			"pantry":   "items / item, boxes / box",
-			"calendar": "events / event",
+			"calendar": "events / event (calendar.create_event with experiment_ref appends <step> to that .md/.asterml doc)",
 			"gallery":  "photos / photo (import vault image via act gallery.import -> gallery://photos)",
 			"krt":      "rows / row (also krt://, krt://all, krt://table)",
 			"timer":    "timers / timer",
 			"run":      "runs / run, steps / step",
-			"vault":    "files / file, assets / asset (import CSV/data/files via act vault.import_asset -> vault://assets)",
+			"vault":    "files / file (.md default, .asterml identical), assets / asset (import data via act vault.import_asset)",
 			"cfg":      "settings / setting, keys / key",
 		},
 	})
 }
 
 // RenderHelpEdit returns an ultra-concise cheat-sheet for OMP-aligned `edit`
-// (replace mode + hashline patch mode) so models edit .asterml notebooks in 2 calls.
+// (replace mode + hashline patch mode) so models edit .md/.asterml notebooks in 2 calls.
 func RenderHelpEdit() (string, error) {
 	guide := strings.Join([]string{
-		"# edit() Quick Guide (OMP Replace + Hashline)",
-		`1. Read first: read("asterml://current/raw") -> returns "[file#TAG]" and "N#HH| line".`,
-		`2. Replace mode (preferred): edit({uri:"asterml://current", edits:[{old_text:"    value: 3", new_text:"    value: 4"}]})`,
-		`3. Single-edit shorthand: edit({old_text:"...", new_text:"..."}) — set old_text:"" to append to end of document.`,
-		`4. Batch replace + append in ONE call: edits:[{old_text:"...", new_text:"..."}, {old_text:"", new_text:"\n# New Step\n..."}]`,
-		`5. Replace all occurrences: add all:true on an edit item (default requires unique match).`,
-		`6. Hashline patch mode (original 1-indexed lines, no hunk shift):`,
-		`   edit({uri:"asterml://current", patch:"[#TAG]\nPUT 14#a3:\n+    value: 4\nPUT >$:\n+# Day 2\nCUT 20.=22"})`,
-		`   Ops: PUT N: (replace line), PUT N.=M: (replace range), PUT <N: (before N), PUT >N: (after N), PUT >$: (tail), CUT N.=M (delete).`,
-		`7. Safety: every edit validates fenced asterlab YAML + SciGraph diagnostics and routes through ApprovalGate + WAL.`,
+		"# edit() Guide (.md default + .asterml | Replace + Hashline)",
+		`1. Read: read("asterml://current/raw") or read("vault://<path>.md") -> "[file#TAG]" + "N#HH| line".`,
+		`2. Replace: edit({uri:"asterml://current", edits:[{old_text:"value: 3", new_text:"value: 4"}]}) (also vault://<path>.md/.asterml).`,
+		`3. Shorthand/append: edit({old_text:"...", new_text:"..."}) (old_text:"" appends; all:true replaces all).`,
+		`4. Hashline patch: edit({uri:"asterml://current", patch:"[#TAG]\nPUT 14#a3:\n+value: 4\nPUT >$:\n+# Day 2\nCUT 20.=22"})`,
+		`   Ops: PUT N:, PUT N.=M:, PUT <N:, PUT >N:, PUT >$:, CUT N.=M.`,
+		`5. Structure: #/##/### are outline only (no heading-kb). Steps use <step day="0" at="09:00" duration="30m" mode="hands_on|wait">...</step> (attrs optional; inherit day); frontmatter date/start_time/duration (e.g. 14d). Use act("calendar.create_event",...,{experiment_ref:"<path>"}) to append <step> in-place (0 stray files).`,
+		`6. Safety: validates asterlab YAML + SciGraph diagnostics through ApprovalGate + WAL.`,
 	}, "\n")
 	return marshalHelpJSON(map[string]any{
 		"uri":   "help://edit",

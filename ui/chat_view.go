@@ -104,6 +104,25 @@ func RenderChat(store *ChatStore, cb ChatCallbacks) ui.Element {
 			}
 			return renderCalmMarkdownTable(tok, d, i)
 		},
+		Math: func(tex string) {
+			formatted := formatLaTeXExprToUnicode(tex)
+			if strings.TrimSpace(formatted) == "" {
+				return
+			}
+			ui.Box().Style(
+				s.Width(s.Fill),
+				s.MinWidth(0),
+				s.Padding(float32(tok.Spacing8), float32(tok.Spacing12)),
+				s.Radius(float32(tok.ControlRadius)),
+				s.Background(tok.Fill1),
+			).Children(func() {
+				ui.Text(formatted).Selectable().Style(
+					s.FontSize(float32(tok.TextBody)),
+					s.FontFeatures("tnum"),
+					s.TextColor(tok.Text),
+				)
+			})
+		},
 		Reveal:         &markdown.Reveal{Unit: markdown.ByWord},
 		ShareSelection: true,
 	}, chatfence.Config{
@@ -193,10 +212,12 @@ func RenderChat(store *ChatStore, cb ChatCallbacks) ui.Element {
 							}
 							ui.Column().Style(
 								s.Width(s.Fill),
+								s.MinWidth(0),
 								s.Align(s.Center),
 							).Children(func() {
 								ui.Column().Style(
 									s.Width(s.Fill),
+									s.MinWidth(0),
 									s.MaxWidth(760),
 									s.Gap(float32(tok.Spacing4)),
 								).Children(func() {
@@ -452,9 +473,13 @@ func renderAssistantTurnZH(tok tokens.Tokens, turn *agent.TurnModel, ext *TurnEx
 			hasText := ui.NewMemo(func() bool {
 				return turn.Text.Get() != "" || !turn.Done.Get()
 			})
+			formattedText := ui.NewMemo(func() string {
+				return formatChatInlineLaTeX(turn.Text.Get())
+			})
 			var md *markdown.ViewElement
 			ui.Show(hasText, func() {
-				md = markdown.Stream(turn.Text, turn.Done, mdOpts)
+				md = markdown.Stream(formattedText, turn.Done, mdOpts)
+				md.Style(s.Width(s.Fill), s.MinWidth(0))
 				ui.OnCleanup(func() { md = nil })
 			})
 
@@ -541,7 +566,9 @@ func renderAssistantTurnZH(tok tokens.Tokens, turn *agent.TurnModel, ext *TurnEx
 					s.Radius(float32(tok.ControlRadius)),
 					s.Padding(float32(tok.Spacing8), float32(tok.Spacing12)),
 				).Children(func() {
-					ui.Text(turn.Error).Style(
+					ui.Text(func() string {
+						return humanizeTurnErrorText("", turn.Error.Get())
+					}).Style(
 						s.FontSize(float32(tok.TextMeta)),
 						s.TextColor(tok.DangerText),
 						s.Grow(1),
@@ -1727,6 +1754,8 @@ func renderCalmMarkdownTable(tok tokens.Tokens, d *parser.Document, idx int) boo
 
 	// Compute calm wrap-first, scroll-second column widths on the 4px grid.
 	colWidths := make([]float32, cols)
+	colMinWidths := make([]float32, cols)
+	var sumW, sumMin float32
 	for c := 0; c < cols; c++ {
 		maxUnits := 0
 		for _, r := range rows {
@@ -1742,16 +1771,36 @@ func renderCalmMarkdownTable(tok tokens.Tokens, d *parser.Document, idx int) boo
 				maxUnits = units
 			}
 		}
-		// Base width: ~7px per ASCII unit + 24px cell padding, clamped to [72, 184]px on 4px grid.
-		w := float32(maxUnits*7 + 24)
-		if w < 72 {
-			w = 72
+		// Natural width: ~7px per ASCII unit + 20px cell padding, clamped to [64, 176]px on 4px grid.
+		w := float32(maxUnits*7 + 20)
+		if w < 64 {
+			w = 64
 		}
-		if w > 184 {
-			w = 184
+		if w > 176 {
+			w = 176
 		}
 		w = float32(int((w+3)/4) * 4)
 		colWidths[c] = w
+
+		// Wrap-first minimum width before activating horizontal scroll, clamped to [56, 108]px.
+		mw := w
+		if mw > 108 {
+			mw = 108
+		}
+		if mw < 56 {
+			mw = 56
+		}
+		if mw > w {
+			mw = w
+		}
+		colMinWidths[c] = mw
+		sumW += w
+		sumMin += mw
+	}
+	if cols > 1 {
+		rules := float32(cols - 1)
+		sumW += rules
+		sumMin += rules
 	}
 
 	var tsvLines []string
@@ -1762,11 +1811,13 @@ func renderCalmMarkdownTable(tok tokens.Tokens, d *parser.Document, idx int) boo
 
 	ui.Column().Style(
 		s.Width(s.Fill),
+		s.MinWidth(0),
 		s.Gap(float32(tok.Spacing4)),
 		s.Padding(float32(tok.Spacing4), 0),
 	).Children(func() {
 		ui.Row().Style(
 			s.Width(s.Fill),
+			s.MinWidth(0),
 			s.Align(s.Center),
 			s.Justify(s.End),
 		).Children(func() {
@@ -1777,23 +1828,28 @@ func renderCalmMarkdownTable(tok tokens.Tokens, d *parser.Document, idx int) boo
 		ui.Box().Style(
 			s.Position(s.Relative),
 			s.Width(s.Fill),
+			s.MinWidth(0),
+			s.Radius(float32(tok.ControlRadius)),
+			s.BorderWidth(1),
+			s.BorderColor(tok.Line1),
+			s.Background(tok.Surface),
 			s.Overflow(s.Clip),
 		).Children(func() {
 			scrollEl := ui.Row().
 				TrackScroll(scrollState).
 				Style(
 					s.Width(s.Fill),
+					s.MinWidth(0),
+					s.AlignSelf(s.Stretch),
 					s.Overflow(s.ScrollX),
 					s.Align(s.Start),
 				)
 			scrollEl.Children(func() {
 				ui.Column().Role(ui.RoleTable).Style(
-					s.NoShrink(true),
-					s.Radius(float32(tok.ControlRadius)),
-					s.BorderWidth(1),
-					s.BorderColor(tok.Line1),
-					s.Overflow(s.Clip),
-					s.Background(tok.Surface),
+					s.Grow(1),
+					s.Basis(sumW),
+					s.Shrink(1),
+					s.MinWidth(sumMin),
 				).Children(func() {
 					for rIdx, r := range rows {
 						if rIdx > 0 {
@@ -1810,12 +1866,13 @@ func renderCalmMarkdownTable(tok tokens.Tokens, d *parser.Document, idx int) boo
 							rowBg = tok.Fill1.Alpha(0.35)
 						}
 						ui.Row().Role(ui.RoleRow).Style(
+							s.Width(s.Fill),
 							s.Align(s.Stretch),
 							s.Background(rowBg),
 						).Children(func() {
 							for cIdx, cellText := range r.cells {
 								if cIdx > 0 {
-									ui.Box().Style(s.Width(1), s.Background(tok.Line1))
+									ui.Box().Style(s.Width(1), s.NoShrink(true), s.Background(tok.Line1))
 								}
 								role := ui.RoleCell
 								if r.header {
@@ -1831,8 +1888,10 @@ func renderCalmMarkdownTable(tok tokens.Tokens, d *parser.Document, idx int) boo
 									}
 								}
 								ui.Box().Role(role).Style(
-									s.Width(colWidths[cIdx]),
-									s.NoShrink(true),
+									s.Grow(colWidths[cIdx]),
+									s.Basis(colWidths[cIdx]),
+									s.Shrink(colWidths[cIdx]),
+									s.MinWidth(colMinWidths[cIdx]),
 									s.Padding(float32(tok.Spacing8), float32(tok.Spacing8)),
 								).Children(func() {
 									txtCol := tok.Text
@@ -1874,6 +1933,10 @@ func renderCalmMarkdownTable(tok tokens.Tokens, d *parser.Document, idx int) boo
 						s.Width(markdownTableFadeScrimWidth),
 					).
 					Draw(func(p *ui.Painter, b ui.Rect) {
+						showLeft, _ := markdownTableFadeVisibility(scrollState.X(), scrollState.MaxX())
+						if !showLeft {
+							return
+						}
 						paintMarkdownTableEdgeFade(p, b, tok.Surface, true)
 					})
 			})
@@ -1895,6 +1958,10 @@ func renderCalmMarkdownTable(tok tokens.Tokens, d *parser.Document, idx int) boo
 						s.Width(markdownTableFadeScrimWidth),
 					).
 					Draw(func(p *ui.Painter, b ui.Rect) {
+						_, showRight := markdownTableFadeVisibility(scrollState.X(), scrollState.MaxX())
+						if !showRight {
+							return
+						}
 						paintMarkdownTableEdgeFade(p, b, tok.Surface, false)
 					})
 			})
@@ -2051,7 +2118,8 @@ func renderTimelineRowZH(tok tokens.Tokens, act agent.ActivityItem, meta ToolCal
 			}
 		})
 		if act.Error != "" {
-			ui.Text(act.Error).Selectable().Style(
+			errTxt := humanizeToolErrorZH(act.Error)
+			ui.Text(errTxt).Selectable().Style(
 				s.FontSize(float32(tok.TextMeta)),
 				s.TextColor(tok.DangerText),
 			)

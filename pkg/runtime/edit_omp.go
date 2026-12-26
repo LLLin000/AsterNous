@@ -1649,6 +1649,11 @@ type ompTarget struct {
 	currentHash  string
 }
 
+func isScientificNotebookFile(name string) bool {
+	low := strings.ToLower(strings.TrimSpace(name))
+	return strings.HasSuffix(low, ".asterml") || strings.HasSuffix(low, ".md")
+}
+
 func resolveOMPTarget(et *EditTool, vaultRoot, rawURI string) (ompTarget, error) {
 	uri := strings.TrimSpace(rawURI)
 	if uri == "" {
@@ -1666,6 +1671,12 @@ func resolveOMPTarget(et *EditTool, vaultRoot, rawURI string) (ompTarget, error)
 	var vaultFilePath string
 	if strings.HasPrefix(uri, "vault://") {
 		rel := strings.TrimPrefix(uri, "vault://")
+		if strings.HasPrefix(rel, "file/") {
+			rel = strings.TrimPrefix(rel, "file/")
+		}
+		if idx := strings.IndexAny(rel, "?#"); idx >= 0 {
+			rel = rel[:idx]
+		}
 		rel = strings.TrimPrefix(rel, "/")
 		if rel == "" {
 			return ompTarget{}, codedErr("INVALID_ARGS", "vault:// URI must include a relative file path", `use vault://<relpath> or asterml://current`)
@@ -1719,7 +1730,7 @@ func resolveOMPTarget(et *EditTool, vaultRoot, rawURI string) (ompTarget, error)
 				return ompTarget{}, err
 			}
 		} else {
-			return ompTarget{}, codedErr("EDIT_UNAVAILABLE", "no active document attached", "open a session with an active .asterml document")
+			return ompTarget{}, codedErr("EDIT_UNAVAILABLE", "no active document attached", "open a session with an active .md or .asterml document")
 		}
 
 		src, curHash, docPath, err := readActiveDocSource(et)
@@ -1728,12 +1739,12 @@ func resolveOMPTarget(et *EditTool, vaultRoot, rawURI string) (ompTarget, error)
 		}
 		name := filepath.Base(docPath)
 		if name == "" || name == "." {
-			name = "protocol.asterml"
+			name = "protocol.md"
 		}
 		return ompTarget{
 			uri:         uri,
 			isActiveDoc: true,
-			isAsterML:   strings.HasSuffix(strings.ToLower(name), ".asterml") || strings.HasPrefix(uri, "asterml://"),
+			isAsterML:   isScientificNotebookFile(name) || strings.HasPrefix(uri, "asterml://"),
 			path:        docPath,
 			displayName: name,
 			currentSrc:  src,
@@ -1752,7 +1763,7 @@ func resolveOMPTarget(et *EditTool, vaultRoot, rawURI string) (ompTarget, error)
 	return ompTarget{
 		uri:         uri,
 		isActiveDoc: false,
-		isAsterML:   strings.HasSuffix(strings.ToLower(vaultFilePath), ".asterml"),
+		isAsterML:   isScientificNotebookFile(vaultFilePath),
 		path:        vaultFilePath,
 		displayName: filepath.Base(vaultFilePath),
 		currentSrc:  src,

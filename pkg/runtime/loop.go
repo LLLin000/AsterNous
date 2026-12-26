@@ -586,6 +586,8 @@ func runLoop(ctx context.Context, cfg LoopConfig, initialMsgs []*schema.Message,
 		batchResults, paused, hadErr := executeToolBatch(ctx, cfg, toolByName, assistantMsg.ToolCalls, msgs)
 		wd.ExitTool()
 		invalidArgsTripped := false
+		breakerTool := ""
+		breakerHint := ""
 		for i := range batchResults {
 			br := &batchResults[i]
 			if br.isInvalidArgs || isInvalidArgsContent(br.content) {
@@ -600,8 +602,10 @@ func runLoop(ctx context.Context, cfg LoopConfig, initialMsgs []*schema.Message,
 						br.content += "\nexample: " + ex
 					}
 				}
-				if invalidArgsStreak >= 3 {
+				if invalidArgsStreak >= 3 || strings.Contains(br.content, "repeated_validation_error") {
 					invalidArgsTripped = true
+					breakerTool = br.toolName
+					breakerHint = strings.TrimPrefix(strings.TrimSpace(br.content), "[TOOL_ERROR] ")
 				}
 			} else if !strings.HasPrefix(br.content, "[TOOL_ERROR]") {
 				invalidArgsTool = ""
@@ -622,8 +626,21 @@ func runLoop(ctx context.Context, cfg LoopConfig, initialMsgs []*schema.Message,
 		// Repeated [INVALID_ARGS] circuit breaker: after 3 consecutive schema/arg
 		// failures on the same tool in one turn, force a clean wrap-up immediately
 		// instead of looping 10x and burning hundreds of thousands of tokens.
+		// If forced wrap-up succeeds with an honest assistant reply, finish cleanly
+		// WITHOUT flashing a scary red EventDoomLoopTriggered banner on the UI!
 		if invalidArgsTripped {
-			return runForcedWrapUpWithReminder(invalidArgsWrapUpReminder)
+			wrapOut, wrapErr := runForcedWrapUpWithReminder(invalidArgsWrapUpReminder)
+			if wrapErr != nil || wrapOut == nil || strings.TrimSpace(wrapOut.Text) == "" {
+				if breakerHint == "" {
+					breakerHint = "repeated_validation_error"
+				}
+				publishLoopEvent(cfg, control.HarnessEvent{
+					Kind:     control.EventDoomLoopTriggered,
+					ToolName: breakerTool,
+					Error:    breakerHint,
+				})
+			}
+			return wrapOut, wrapErr
 		}
 
 		// True mid-turn steering: inject any queued user steering RIGHT NOW
@@ -1068,14 +1085,17 @@ func recordToolOutcome(cfg LoopConfig, toolName, callID, argsJSON string, start 
 	if cfg.Doom != nil {
 		tripped, hint := cfg.Doom.Record(toolName, argsJSON, errCode)
 		if tripped {
-			publishLoopEvent(cfg, control.HarnessEvent{Kind: control.EventDoomLoopTriggered, ToolName: toolName, Error: hint})
+			if !isInvalidArgsErr(err) {
+				publishLoopEvent(cfg, control.HarnessEvent{Kind: control.EventDoomLoopTriggered, ToolName: toolName, Error: hint})
+			}
 			finalErr = fmt.Errorf("doom loop circuit breaker: %s", hint)
 		}
 	}
 	if cfg.ValGuard != nil && finalErr == err {
 		tripped, hint := cfg.ValGuard.Record(toolName, errCode)
 		if tripped {
-			publishLoopEvent(cfg, control.HarnessEvent{Kind: control.EventDoomLoopTriggered, ToolName: toolName, Error: hint})
+			// Handled cleanly by runLoop's 3-strike forced wrap-up circuit breaker;
+			// EventDoomLoopTriggered is only published if forced wrap-up fails/empties.
 			finalErr = fmt.Errorf("%s", hint)
 		}
 	}

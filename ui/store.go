@@ -192,6 +192,7 @@ type TurnExt struct {
 	TxDiff            *ui.Signal[string]
 	Telemetry         *ui.Signal[TurnTelemetry]
 	usageRecorded     bool
+	softDoomError     bool
 }
 
 // UIError powers the docked non-focus-stealing error banner above the composer.
@@ -730,6 +731,20 @@ func (s *ChatStore) ContextFraction() float32 {
 	return f
 }
 
+// SuggestCompactContextRatio is the minimum active context occupancy ratio
+// required before showing the composer's "建议压缩" prompt (never triggered
+// by per-turn tool-step budget warnings at 3%-4% context).
+const SuggestCompactContextRatio float32 = 0.72
+
+// ShouldSuggestCompact reports whether active context occupancy is genuinely
+// high enough (>= 72%) to suggest manual compaction.
+func (s *ChatStore) ShouldSuggestCompact() bool {
+	if s == nil {
+		return false
+	}
+	return s.ContextFraction() >= SuggestCompactContextRatio
+}
+
 func outputReserveForWindow(cw int) int {
 	switch {
 	case cw <= 0:
@@ -874,20 +889,12 @@ func (s *ChatStore) SetLastError(code, msg string) {
 		s.LastError.Set(nil)
 		return
 	}
-	headline := trimmed
-	details := ""
-	if idx := strings.IndexByte(trimmed, '\n'); idx >= 0 {
-		headline = strings.TrimSpace(trimmed[:idx])
-		details = trimmed
-	} else if len([]rune(trimmed)) > 80 {
-		headline = string([]rune(trimmed)[:79]) + "…"
-		details = trimmed
-	}
+	badge, headline, details := humanizeRuntimeError(code, trimmed)
 	s.mu.Lock()
 	retry := s.lastPrompt
 	s.mu.Unlock()
 	s.LastError.Set(&UIError{
-		Code:        strings.TrimSpace(code),
+		Code:        badge,
 		Headline:    headline,
 		Details:     details,
 		RetryPrompt: retry,

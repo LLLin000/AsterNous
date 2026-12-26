@@ -1513,7 +1513,7 @@ func (c *LiveController) finishTurn(asst *agent.TurnModel, sess *asternous.Sessi
 	case err != nil:
 		if asst != nil {
 			if strings.TrimSpace(asst.Error.Peek()) == "" {
-				asst.Error.Set(err.Error())
+				asst.Error.Set(humanizeTurnErrorText("ERROR", err.Error()))
 			}
 			if asst.Status.Peek() != agent.StatusFailed {
 				asst.Status.Set(agent.StatusFailed)

@@ -48,6 +48,10 @@ func (s *ChatStore) BeginUserTurn(prompt, assistantTurnID string) *agent.TurnMod
 		s.historySavedDraft = ""
 	}
 	s.LastError.Set(nil)
+	if u := s.Usage.Peek(); u.BudgetWarning {
+		u.BudgetWarning = false
+		s.Usage.Set(u)
+	}
 	s.nextSeq++
 	uid := fmt.Sprintf("user-%d", s.nextSeq)
 	userTurn := agent.NewTurnModel(uid, true, displayPrompt)
@@ -343,8 +347,10 @@ func (s *ChatStore) ApplyEvent(ev control.HarnessEvent) {
 		callKey := eventCallKey(ev)
 		acts := append([]agent.ActivityItem(nil), tm.Activities.Peek()...)
 		updated := false
+		metaTargetExt := ext
+		metaTargetLen := len(acts)
 
-		// Exact ToolCallID / CallID matching first (prevents parallel read collision!).
+		// Exact ToolCallID / CallID matching on current turn first (prevents parallel read collision!).
 		if callKey != "" {
 			for i := len(acts) - 1; i >= 0; i-- {
 				if acts[i].ID == callKey {
@@ -353,13 +359,73 @@ func (s *ChatStore) ApplyEvent(ev control.HarnessEvent) {
 					break
 				}
 			}
+			if updated {
+				tm.Activities.Set(acts)
+			}
+		}
+		// Cross-turn CallID matching: when an approval-paused tool resumes under
+		// a brand-new turnID (e.g. ForceApproval vivarium.attrition), update the
+		// original ActivityItem on the paused turn so its trace dot flips from
+		// hollow gray running/waiting to green checkmark ✓ instead of staying stuck!
+		if !updated && callKey != "" {
+			for ti := len(s.turnOrd) - 1; ti >= 0; ti-- {
+				prevID := s.turnOrd[ti]
+				if prevID == tm.ID {
+					continue
+				}
+				prevTurn := s.turns[prevID]
+				if prevTurn == nil || prevTurn.Mine {
+					continue
+				}
+				prevActs := append([]agent.ActivityItem(nil), prevTurn.Activities.Peek()...)
+				for j := len(prevActs) - 1; j >= 0; j-- {
+					if prevActs[j].ID == callKey {
+						s.updateActivityFromEvent(&prevActs[j], ev)
+						prevTurn.Activities.Set(prevActs)
+						metaTargetExt = s.ensureTurnExtLocked(prevTurn.ID)
+						metaTargetLen = len(prevActs)
+						updated = true
+						break
+					}
+				}
+				if updated {
+					break
+				}
+			}
 		}
 		// Fallback to ToolName matching only when no CallID was provided.
 		if !updated && callKey == "" {
 			for i := len(acts) - 1; i >= 0; i-- {
-				if acts[i].ToolName == ev.ToolName && acts[i].Status == agent.StatusRunning {
+				if acts[i].ToolName == ev.ToolName && (acts[i].Status == agent.StatusRunning || acts[i].Status == agent.StatusWaiting) {
 					s.updateActivityFromEvent(&acts[i], ev)
+					tm.Activities.Set(acts)
 					updated = true
+					break
+				}
+			}
+		}
+		if !updated && callKey == "" {
+			for ti := len(s.turnOrd) - 1; ti >= 0; ti-- {
+				prevID := s.turnOrd[ti]
+				if prevID == tm.ID {
+					continue
+				}
+				prevTurn := s.turns[prevID]
+				if prevTurn == nil || prevTurn.Mine {
+					continue
+				}
+				prevActs := append([]agent.ActivityItem(nil), prevTurn.Activities.Peek()...)
+				for j := len(prevActs) - 1; j >= 0; j-- {
+					if prevActs[j].ToolName == ev.ToolName && (prevActs[j].Status == agent.StatusRunning || prevActs[j].Status == agent.StatusWaiting) {
+						s.updateActivityFromEvent(&prevActs[j], ev)
+						prevTurn.Activities.Set(prevActs)
+						metaTargetExt = s.ensureTurnExtLocked(prevTurn.ID)
+						metaTargetLen = len(prevActs)
+						updated = true
+						break
+					}
+				}
+				if updated {
 					break
 				}
 			}
@@ -385,14 +451,15 @@ func (s *ChatStore) ApplyEvent(ev control.HarnessEvent) {
 				Error:      ev.Error,
 			}
 			acts = append(acts, item)
+			tm.Activities.Set(acts)
+			metaTargetLen = len(acts)
 		}
-		tm.Activities.Set(acts)
 
 		metaKey := callKey
 		if metaKey == "" {
-			metaKey = fmt.Sprintf("%s-%d", ev.ToolName, len(acts))
+			metaKey = fmt.Sprintf("%s-%d", ev.ToolName, metaTargetLen)
 		}
-		ext.ToolMeta[metaKey] = ToolCallMeta{
+		meta := ToolCallMeta{
 			CallID:        callKey,
 			ToolName:      ev.ToolName,
 			DurationMs:    ev.DurationMs,
@@ -403,6 +470,10 @@ func (s *ChatStore) ApplyEvent(ev control.HarnessEvent) {
 			TxAffectedIDs: append([]string(nil), ev.TxAffectedIDs...),
 			IsError:       ev.IsError,
 			Error:         ev.Error,
+		}
+		metaTargetExt.ToolMeta[metaKey] = meta
+		if metaTargetExt != ext {
+			ext.ToolMeta[metaKey] = meta
 		}
 		if ev.TxCommitted {
 			n := len(ev.TxAffectedIDs)
@@ -543,6 +614,22 @@ func (s *ChatStore) ApplyEvent(ev control.HarnessEvent) {
 			DiffPreview: ev.DiffPreview,
 			ModeLab:     modeLab,
 		})
+		// Mark any running activity awaiting this approval as StatusWaiting so
+		// it visually reflects pending confirmation until EventToolResult arrives.
+		if curActs := tm.Activities.Peek(); len(curActs) > 0 {
+			updatedAct := false
+			nextActs := append([]agent.ActivityItem(nil), curActs...)
+			for i := len(nextActs) - 1; i >= 0; i-- {
+				if nextActs[i].Status == agent.StatusRunning && (ev.ToolName == "" || nextActs[i].ToolName == ev.ToolName) {
+					nextActs[i].Status = agent.StatusWaiting
+					updatedAct = true
+					break
+				}
+			}
+			if updatedAct {
+				tm.Activities.Set(nextActs)
+			}
+		}
 		tm.Status.Set(agent.StatusWaiting)
 		tm.Done.Set(true)
 		s.Streaming.Set(false)
@@ -554,7 +641,9 @@ func (s *ChatStore) ApplyEvent(ev control.HarnessEvent) {
 		s.Usage.Set(u)
 
 	case control.EventDoomLoopTriggered:
-		tm.Error.Set(ev.Error)
+		_, headline, _ := humanizeRuntimeError("DOOM_LOOP", ev.Error)
+		tm.Error.Set(headline)
+		ext.softDoomError = true
 		s.setLastErrorLocked("DOOM_LOOP", ev.Error)
 
 	case control.EventError:
@@ -566,7 +655,9 @@ func (s *ChatStore) ApplyEvent(ev control.HarnessEvent) {
 		if msg == "" {
 			msg = "请求发生未知错误"
 		}
-		tm.Error.Set(msg)
+		_, headline, _ := humanizeRuntimeError("ERROR", msg)
+		tm.Error.Set(headline)
+		ext.softDoomError = false
 		tm.Status.Set(agent.StatusFailed)
 		tm.Done.Set(true)
 		s.Streaming.Set(false)
@@ -597,6 +688,31 @@ func (s *ChatStore) ApplyEvent(ev control.HarnessEvent) {
 		setTurnEntryIDLocked(ext, ev.EntryID)
 		s.setPrecedingUserEntryIDLocked(tm.ID, ev.UserEntryID)
 		promoteLastFoldedNarrationLocked(tm, ext)
+		// Settle any lingering running/waiting activity dot on this completed turn.
+		if curActs := tm.Activities.Peek(); len(curActs) > 0 {
+			settled := false
+			nextActs := append([]agent.ActivityItem(nil), curActs...)
+			for i := range nextActs {
+				if nextActs[i].Status == agent.StatusRunning || nextActs[i].Status == agent.StatusWaiting {
+					nextActs[i].Status = agent.StatusCompleted
+					settled = true
+				}
+			}
+			if settled {
+				tm.Activities.Set(nextActs)
+			}
+		}
+		// If a turn completed cleanly with an honest assistant reply after a
+		// transient doom-loop / validation breaker wrap-up, clear the red banner.
+		if strings.TrimSpace(tm.Text.Peek()) != "" {
+			if ext.softDoomError {
+				tm.Error.Set("")
+				ext.softDoomError = false
+			}
+			if le := s.LastError.Peek(); le != nil && (le.Code == "DOOM_LOOP" || le.Code == "已暂停重复尝试") {
+				s.LastError.Set(nil)
+			}
+		}
 		ext.FinishedAt = time.Now()
 		tm.Done.Set(true)
 		tm.Status.Set(agent.StatusCompleted)
@@ -1073,23 +1189,195 @@ func (s *ChatStore) setLastErrorLocked(code, msg string) {
 	if trimmed == "" {
 		return
 	}
-	headline := trimmed
-	details := ""
-	if idx := strings.IndexByte(trimmed, '\n'); idx >= 0 {
-		headline = strings.TrimSpace(trimmed[:idx])
-		details = trimmed
-	} else if len([]rune(trimmed)) > 80 {
-		headline = string([]rune(trimmed)[:79]) + "…"
-		details = trimmed
-	}
+	badge, headline, details := humanizeRuntimeError(code, trimmed)
 	s.LastError.Set(&UIError{
-		Code:        code,
+		Code:        badge,
 		Headline:    headline,
 		Details:     details,
 		RetryPrompt: s.lastPrompt,
 		Timestamp:   time.Now(),
 	})
 	s.ErrorExpanded.Set(false)
+}
+
+func containsCJK(s string) bool {
+	for _, r := range s {
+		if r >= 0x4E00 && r <= 0x9FFF {
+			return true
+		}
+	}
+	return false
+}
+
+func containsEngineeringJargon(msg string) bool {
+	low := strings.ToLower(strings.TrimSpace(msg))
+	if low == "" {
+		return false
+	}
+	for _, tok := range []string{
+		"doom_loop",
+		"doom loop",
+		"repeated_validation_error",
+		"failed argument validation",
+		"stop guessing parameters",
+		"invalid_args",
+		"invalid_asterml",
+		"unknown_tool",
+		"stale_hash",
+		"mode_lab_write_shield",
+		"locked_recorded_data",
+		"pinned_wells_locked",
+		"unsaved_draft",
+		"runaway_tool_args",
+		"reasoning_loop",
+		"session_grant_forbidden",
+		"interrupt_mismatch",
+		"no_pending_approval",
+		"invalid_filter",
+		"workspace_unavailable",
+		"tool_error",
+		"circuit breaker",
+		"re-check the exact tool schema",
+		"| hint:",
+	} {
+		if strings.Contains(low, tok) {
+			return true
+		}
+	}
+	return false
+}
+
+// humanErrorBadgeLabelZH translates internal error codes into calm, researcher-facing
+// Chinese pill labels (zero raw DOOM_LOOP / HTTP_500 / INVALID_ARGS tokens).
+func humanErrorBadgeLabelZH(code string) string {
+	trimmed := strings.TrimSpace(code)
+	if trimmed == "" {
+		return "执行异常"
+	}
+	if containsCJK(trimmed) {
+		return trimmed
+	}
+	switch strings.ToUpper(trimmed) {
+	case "DOOM_LOOP", "REPEATED_VALIDATION_ERROR":
+		return "已暂停重复尝试"
+	case "INVALID_ARGS", "VALIDATION":
+		return "参数需调整"
+	case "AUTH", "HTTP_401", "HTTP_403":
+		return "认证异常"
+	case "HTTP_429", "RATE_LIMIT":
+		return "请求限流"
+	case "HTTP_500", "HTTP_502", "HTTP_503", "HTTP_504":
+		return "服务异常"
+	case "SESSION":
+		return "会话提示"
+	case "COMPACT":
+		return "精简失败"
+	case "HANDOFF":
+		return "交接失败"
+	case "CLEAR":
+		return "清空失败"
+	case "RENAME", "DELETE":
+		return "操作失败"
+	case "ERROR", "ERR":
+		return "执行异常"
+	default:
+		return "执行异常"
+	}
+}
+
+// humanizeRuntimeError converts raw runtime/tool/circuit-breaker error codes and
+// messages into calm, concise Chinese researcher language without leaking internal
+// codes (DOOM_LOOP, repeated_validation_error, INVALID_ARGS, English stack hints).
+func humanizeRuntimeError(code, msg string) (badgeLabel, headline, details string) {
+	trimmed := strings.TrimSpace(msg)
+	upperCode := strings.ToUpper(strings.TrimSpace(code))
+	low := strings.ToLower(trimmed)
+
+	switch {
+	case upperCode == "DOOM_LOOP" ||
+		strings.Contains(low, "repeated_validation_error") ||
+		strings.Contains(low, "failed argument validation") ||
+		strings.Contains(low, "stop guessing parameters") ||
+		strings.Contains(low, "doom loop") ||
+		strings.Contains(low, "doom_loop"):
+		return "已暂停重复尝试", "工具参数连续未匹配，已停止自动重试；请补充说明或重试", ""
+
+	case strings.Contains(low, "runaway_tool_args") ||
+		strings.Contains(low, "reasoning_loop") ||
+		strings.Contains(low, "repetitive loop"):
+		return "已暂停重复尝试", "检测到重复生成循环，已自动中止；请简化指令或重试", ""
+
+	case upperCode == "INVALID_ARGS" || strings.Contains(low, "invalid_args"):
+		return "参数需调整", "部分工具参数格式未匹配，请补充具体条件后重试", ""
+
+	case strings.Contains(low, "mode_lab_write_shield"):
+		return "只读保护", "当前处于实验执行模式，方案文档已锁定只读", ""
+
+	case strings.Contains(low, "locked_recorded_data"):
+		return "记录已锁定", "已记录的实验数据受完整性保护，无法直接覆盖", ""
+
+	case strings.Contains(low, "pinned_wells_locked"):
+		return "孔位已锁定", "已锁定的孔位分组不可被自动覆盖，请先确认后再修改", ""
+
+	case strings.Contains(low, "unsaved_draft"):
+		return "未保存草稿", "当前文档有未保存修改，请先保存后再继续操作", ""
+
+	case strings.Contains(low, "stale_hash") || strings.Contains(low, "invalid_asterml"):
+		return "文档已更新", "文档内容已发生变化或格式待校正，已取消本次写入；请重试", ""
+
+	case strings.Contains(low, "unknown_tool") || strings.Contains(low, "unknown tool"):
+		return "操作受限", "当前操作暂不支持，请换一种表达或直接指定目标", ""
+
+	case strings.Contains(low, "watchdog") || strings.Contains(low, "deadline exceeded"):
+		return "响应超时", "模型响应超时，请稍后重试或切换模型", ""
+	}
+
+	badgeLabel = humanErrorBadgeLabelZH(code)
+	if trimmed == "" {
+		return badgeLabel, "请求执行未完成，请稍后重试", ""
+	}
+
+	clean := trimmed
+	if idx := strings.Index(strings.ToLower(clean), "| hint:"); idx >= 0 {
+		clean = strings.TrimSpace(clean[:idx])
+	}
+	if strings.HasPrefix(clean, "[") {
+		if end := strings.IndexByte(clean, ']'); end > 1 && end < 40 {
+			tag := clean[1:end]
+			if !containsCJK(tag) {
+				clean = strings.TrimSpace(clean[end+1:])
+			}
+		}
+	}
+	if clean == "" || containsEngineeringJargon(clean) {
+		return badgeLabel, "操作执行未完成，请补充说明或重试", ""
+	}
+
+	headline = clean
+	if idx := strings.IndexByte(clean, '\n'); idx >= 0 {
+		headline = strings.TrimSpace(clean[:idx])
+		details = clean
+	} else if len([]rune(clean)) > 80 {
+		headline = string([]rune(clean)[:79]) + "…"
+		details = clean
+	}
+	return badgeLabel, headline, details
+}
+
+func humanizeTurnErrorText(code, msg string) string {
+	if strings.TrimSpace(msg) == "" {
+		return ""
+	}
+	_, headline, _ := humanizeRuntimeError(code, msg)
+	return headline
+}
+
+func humanizeToolErrorZH(msg string) string {
+	if strings.TrimSpace(msg) == "" {
+		return ""
+	}
+	_, headline, _ := humanizeRuntimeError("", msg)
+	return headline
 }
 
 func truncateRunesUI(s string, maxRunes int) string {
@@ -1255,6 +1543,10 @@ func promoteLastFoldedNarrationLocked(tm *agent.TurnModel, ext *TurnExt) {
 func (s *ChatStore) applyContextCompactedLocked(ev control.HarnessEvent) {
 	if s.ActiveContextTokens != nil {
 		s.ActiveContextTokens.Set(estimateCompactionTokens(ev.Text, ev.OutputTokens))
+	}
+	if u := s.Usage.Peek(); u.BudgetWarning {
+		u.BudgetWarning = false
+		s.Usage.Set(u)
 	}
 	s.nextSeq++
 	div := CompactionDivider{

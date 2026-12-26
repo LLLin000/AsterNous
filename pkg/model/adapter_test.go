@@ -769,7 +769,9 @@ func TestOpenAIResponsesToolChoiceForbiddenCachePrefix(t *testing.T) {
 	}
 	opts := []einomodel.Option{einomodel.WithToolChoice(schema.ToolChoiceForbidden)}
 
-	// With tool history: send tools + tool_choice:"none" to preserve Responses prompt cache prefix.
+	// With tool history: omit both tools & tool_choice (never emit tool_choice:"none")
+	// so Responses-compatible relays supporting only tool_choice:"auto" (e.g. muse-ember-1.1)
+	// never reject forced wrap-up with HTTP 400.
 	withHist := []*schema.Message{
 		schema.SystemMessage("sys"),
 		schema.UserMessage("hello"),
@@ -785,8 +787,11 @@ func TestOpenAIResponsesToolChoiceForbiddenCachePrefix(t *testing.T) {
 	if err := json.Unmarshal(bodyHist, &mHist); err != nil {
 		t.Fatal(err)
 	}
-	if mHist["tools"] == nil || mHist["tool_choice"] != "none" {
-		t.Fatalf("expected Responses with tool history to keep tools + tool_choice:\"none\", got %s", string(bodyHist))
+	if _, hasTools := mHist["tools"]; hasTools {
+		t.Fatalf("expected Responses with tool history to omit tools under ToolChoiceForbidden, got %s", string(bodyHist))
+	}
+	if _, hasTC := mHist["tool_choice"]; hasTC {
+		t.Fatalf("expected Responses with tool history to omit tool_choice under ToolChoiceForbidden, got %s", string(bodyHist))
 	}
 
 	// Without tool history: omit tools & tool_choice completely.

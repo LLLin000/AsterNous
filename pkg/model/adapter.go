@@ -428,18 +428,15 @@ func (a *Adapter) requestWithConfig(config Config, input []*schema.Message, opts
 		if config.Temperature != 0 {
 			p["temperature"] = config.Temperature
 		}
-		// OpenAI Responses supports tool_choice:"none" alongside tools; keep tools
-		// when tool history is present to preserve the Responses prompt cache prefix,
-		// and omit tools completely when no tool history exists.
-		if (!disableTools || hasToolHist) && len(tools) > 0 {
+		// Portable wrap-up (OMP tool-choice.ts rule): omit both tools and tool_choice
+		// under ToolChoiceForbidden so Responses-compatible endpoints that only accept
+		// tool_choice:"auto" (e.g. OpenCode Go / muse-ember-1.1) never reject with HTTP 400.
+		if !disableTools && len(tools) > 0 {
 			defs, err := openAIResponsesTools(tools)
 			if err != nil {
 				return nil, "", err
 			}
 			p["tools"] = defs
-			if disableTools {
-				p["tool_choice"] = "none"
-			}
 		}
 		if key := strings.TrimSpace(config.PromptCacheKey); key != "" {
 			p["prompt_cache_key"] = key

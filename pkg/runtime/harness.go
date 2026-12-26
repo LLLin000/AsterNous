@@ -243,6 +243,9 @@ func (h *ScientificHarness) ResumeTurn(ctx context.Context, turnID string, cp *L
 
 func NewScientificHarness(ctx context.Context, cfg HarnessConfig) (*ScientificHarness, error) {
 	_ = ctx
+	if cfg.Router == nil && strings.TrimSpace(cfg.VaultRoot) != "" {
+		cfg.Router = source.NewRouter(source.RouterConfig{VaultRoot: cfg.VaultRoot})
+	}
 	reg := cfg.Skills
 	if reg == nil {
 		var err error

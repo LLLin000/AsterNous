@@ -450,6 +450,37 @@ func (t *ReadTool) InvokableRun(ctx context.Context, argsJSON string, _ ...tool.
 		return out, t.Telemetry.record("read", argsJSON, start, nil)
 	}
 
+	if t.Router == nil {
+		if strings.HasPrefix(req.URI, "vault://") && t.Workspace != nil {
+			wsURI := req.URI
+			if !strings.HasPrefix(wsURI, "vault://file/") &&
+				wsURI != "vault://index" && !strings.HasPrefix(wsURI, "vault://index?") &&
+				wsURI != "vault://files" && !strings.HasPrefix(wsURI, "vault://files?") {
+				wsURI = "vault://file/" + strings.TrimLeft(strings.TrimPrefix(wsURI, "vault://"), "/")
+			}
+			out, err := t.Workspace.ReadWorkspace(wsURI, req.Query, req.Offset, req.Limit)
+			if err != nil && wsURI != req.URI {
+				if altOut, altErr := t.Workspace.ReadWorkspace(req.URI, req.Query, req.Offset, req.Limit); altErr == nil {
+					out, err = altOut, nil
+				}
+			}
+			if err != nil {
+				return "", t.Telemetry.record("read", argsJSON, start, err)
+			}
+			out = enrichVaultFileJSONWithHashlines(req.URI, out)
+			if t.SpillMaxByte > 0 && len(out) > t.SpillMaxByte {
+				reduced, _, rerr := compaction.ReduceToolResult("read", out, t.SpillMaxByte, func(body string) (string, error) {
+					return req.URI, nil
+				})
+				if rerr == nil {
+					out = reduced
+				}
+			}
+			return out, t.Telemetry.record("read", argsJSON, start, nil)
+		}
+		return "", t.Telemetry.record("read", argsJSON, start, codedErr("UNAVAILABLE", fmt.Sprintf("source router is not attached for %q", req.URI), "configure HarnessConfig.Router or VaultRoot to enable source and vault reads"))
+	}
+
 	readOpts := source.ReadOptions{
 		Section: req.Section,
 		Offset:  req.Offset,

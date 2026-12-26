@@ -247,6 +247,12 @@ func runLoop(ctx context.Context, cfg LoopConfig, initialMsgs []*schema.Message,
 		prevOutReasoning := out.Reasoning
 		wd.ResetForNextStream()
 		assistantMsg, _, err := invokeModelWithOpts(ctx, boundModel, wrapMsgs, cfg, out, turnStart, wd, einomodel.WithToolChoice(schema.ToolChoiceForbidden))
+		if err != nil && isToolChoiceRejectionError(err) {
+			out.Text = prevOutText
+			out.Reasoning = prevOutReasoning
+			wd.ResetForNextStream()
+			assistantMsg, _, err = invokeModelWithOpts(ctx, boundModel, wrapMsgs, cfg, out, turnStart, wd)
+		}
 		if err != nil {
 			if errors.Is(err, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {
 				partialText := strings.TrimPrefix(out.Text, prevOutText)
@@ -572,6 +578,30 @@ func isLengthFinishReason(reason string) bool {
 	default:
 		return false
 	}
+}
+
+// isToolChoiceRejectionError reports whether err is an HTTP 400 rejection
+// mentioning tool_choice or tools so forced wrap-up can retry once with default
+// tool_choice:"auto" and discard any returned tool calls.
+func isToolChoiceRejectionError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var body string
+	var apiErr *modelpkg.APIError
+	if errors.As(err, &apiErr) {
+		if apiErr.StatusCode != 400 {
+			return false
+		}
+		body = strings.ToLower(apiErr.Body)
+	} else {
+		msg := strings.ToLower(err.Error())
+		if !strings.Contains(msg, "400") {
+			return false
+		}
+		body = msg
+	}
+	return strings.Contains(body, "tool_choice") || strings.Contains(body, "tools")
 }
 
 func isAboveCompactThreshold(cfg LoopConfig, msgs []*schema.Message, lastPromptTokens int) bool {

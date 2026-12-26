@@ -374,6 +374,9 @@ func (r *Router) getBytes(ctx context.Context, rawURL, accept string) ([]byte, s
 // Read resolves uri into a SourceRecord. opts is optional; when given, a
 // single ReadOptions pages the result or supplies a search query.
 func (r *Router) Read(ctx context.Context, rawURI string, opts ...ReadOptions) (*SourceRecord, error) {
+	if r == nil {
+		return nil, errors.New("[UNAVAILABLE] source router is not initialized")
+	}
 	var o ReadOptions
 	if len(opts) > 0 {
 		o = opts[0]
@@ -490,6 +493,9 @@ func (r *Router) handleSearch(ctx context.Context, kind, rawURI string, o ReadOp
 // resolveVaultPath maps a vault-relative path to an absolute path strictly
 // inside VaultRoot, rejecting traversal and escaping symlinks.
 func (r *Router) resolveVaultPath(rel string) (string, error) {
+	if r == nil {
+		return "", errors.New("vault: source router is not initialized")
+	}
 	root := r.Config.VaultRoot
 	if root == "" {
 		return "", errors.New("vault: VaultRoot is not configured")

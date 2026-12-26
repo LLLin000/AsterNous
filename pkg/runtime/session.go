@@ -170,6 +170,9 @@ func OpenSession(ctx context.Context, cfg SessionConfig) (*Session, error) {
 	if cfg.SessionID == "" {
 		cfg.SessionID = "default"
 	}
+	if cfg.Router == nil && strings.TrimSpace(cfg.VaultRoot) != "" {
+		cfg.Router = source.NewRouter(source.RouterConfig{VaultRoot: cfg.VaultRoot})
+	}
 	// Single canonical resolver for compaction & budget defaults.
 	_, _, compactMsgs := resolveModelProfileBudgets(HarnessConfig{
 		ModelProfile:             cfg.ModelProfile,

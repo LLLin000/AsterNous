@@ -322,8 +322,8 @@ func TestAdapter_ToolChoiceForbiddenWirePortabilityAcrossAll4Dialects(t *testing
 		t.Fatalf("OpenAI Chat must omit tool_choice when ToolChoiceForbidden, got %s", string(bodyOAI))
 	}
 
-	// 2. OpenAI Responses: with tool history keeps tools + tool_choice="none" (preserves prompt cache prefix);
-	// without tool history omits tools & tool_choice completely.
+	// 2. OpenAI Responses: omits tools & tool_choice completely under ToolChoiceForbidden
+	// (portable across relays like OpenCode Go / muse-ember-1.1 that reject tool_choice:"none").
 	aResp, _ := model.NewAdapter(model.Config{Dialect: model.DialectOpenAIResponses, BaseURL: "https://api.openai.com/v1", APIKey: "k", Model: "gpt-5"})
 	bmResp, _ := aResp.WithTools(tools)
 	bodyResp, _, err := bmResp.(*model.Adapter).BuildRequestBodyWithOpts(toolHistMsgs, opts, true)
@@ -332,8 +332,11 @@ func TestAdapter_ToolChoiceForbiddenWirePortabilityAcrossAll4Dialects(t *testing
 	}
 	var mResp map[string]any
 	_ = json.Unmarshal(bodyResp, &mResp)
-	if mResp["tools"] == nil || mResp["tool_choice"] != "none" {
-		t.Fatalf("OpenAI Responses with tool history must send tools + tool_choice:\"none\", got %s", string(bodyResp))
+	if _, hasTools := mResp["tools"]; hasTools {
+		t.Fatalf("OpenAI Responses must omit tools when ToolChoiceForbidden, got %s", string(bodyResp))
+	}
+	if _, hasTC := mResp["tool_choice"]; hasTC {
+		t.Fatalf("OpenAI Responses must omit tool_choice when ToolChoiceForbidden, got %s", string(bodyResp))
 	}
 	bodyRespPlain, _, err := bmResp.(*model.Adapter).BuildRequestBodyWithOpts(plainMsgs, opts, true)
 	if err != nil {
@@ -343,6 +346,9 @@ func TestAdapter_ToolChoiceForbiddenWirePortabilityAcrossAll4Dialects(t *testing
 	_ = json.Unmarshal(bodyRespPlain, &mRespPlain)
 	if _, hasTools := mRespPlain["tools"]; hasTools {
 		t.Fatalf("OpenAI Responses without tool history must omit tools, got %s", string(bodyRespPlain))
+	}
+	if _, hasTC := mRespPlain["tool_choice"]; hasTC {
+		t.Fatalf("OpenAI Responses without tool history must omit tool_choice, got %s", string(bodyRespPlain))
 	}
 
 	// 3. Anthropic: with tool history keeps tools + tool_choice={"type":"none"}; without tool history omits tools.

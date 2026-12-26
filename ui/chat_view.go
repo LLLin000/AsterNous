@@ -1773,84 +1773,167 @@ func renderCalmMarkdownTable(tok tokens.Tokens, d *parser.Document, idx int) boo
 			renderInlineCopyBtn(tok, "复制表格", func() string { return tsvPayload })
 		})
 
-		scrollEl := ui.Column().Style(
+		scrollState := ui.NewScrollState()
+		ui.Box().Style(
+			s.Position(s.Relative),
 			s.Width(s.Fill),
-			s.Overflow(s.ScrollX),
-			s.Align(s.Start),
-		)
-		motion.EdgeFadeX(scrollEl, true, true)
-		scrollEl.Children(func() {
-			ui.Column().Role(ui.RoleTable).Style(
-				s.NoShrink(true),
-				s.Radius(float32(tok.ControlRadius)),
-				s.BorderWidth(1),
-				s.BorderColor(tok.Line1),
-				s.Overflow(s.Clip),
-				s.Background(tok.Surface),
-			).Children(func() {
-				for rIdx, r := range rows {
-					if rIdx > 0 {
-						ruleCol := tok.Line1
-						if rows[rIdx-1].header {
-							ruleCol = tok.Line2
+			s.Overflow(s.Clip),
+		).Children(func() {
+			scrollEl := ui.Row().
+				TrackScroll(scrollState).
+				Style(
+					s.Width(s.Fill),
+					s.Overflow(s.ScrollX),
+					s.Align(s.Start),
+				)
+			scrollEl.Children(func() {
+				ui.Column().Role(ui.RoleTable).Style(
+					s.NoShrink(true),
+					s.Radius(float32(tok.ControlRadius)),
+					s.BorderWidth(1),
+					s.BorderColor(tok.Line1),
+					s.Overflow(s.Clip),
+					s.Background(tok.Surface),
+				).Children(func() {
+					for rIdx, r := range rows {
+						if rIdx > 0 {
+							ruleCol := tok.Line1
+							if rows[rIdx-1].header {
+								ruleCol = tok.Line2
+							}
+							ui.Box().Style(s.Width(s.Fill), s.Height(1), s.Background(ruleCol))
 						}
-						ui.Box().Style(s.Width(s.Fill), s.Height(1), s.Background(ruleCol))
-					}
-					rowBg := s.Transparent
-					if r.header {
-						rowBg = tok.Fill1
-					} else if rIdx%2 == 0 {
-						rowBg = tok.Fill1.Alpha(0.35)
-					}
-					ui.Row().Role(ui.RoleRow).Style(
-						s.Align(s.Stretch),
-						s.Background(rowBg),
-					).Children(func() {
-						for cIdx, cellText := range r.cells {
-							if cIdx > 0 {
-								ui.Box().Style(s.Width(1), s.Background(tok.Line1))
-							}
-							role := ui.RoleCell
-							if r.header {
-								role = ui.RoleColumnHeader
-							}
-							align := s.Start
-							if cIdx < len(b.Align) {
-								switch b.Align[cIdx] {
-								case parser.AlignCenter:
-									align = s.Center
-								case parser.AlignRight:
-									align = s.End
+						rowBg := s.Transparent
+						if r.header {
+							rowBg = tok.Fill1
+						} else if rIdx%2 == 0 {
+							rowBg = tok.Fill1.Alpha(0.35)
+						}
+						ui.Row().Role(ui.RoleRow).Style(
+							s.Align(s.Stretch),
+							s.Background(rowBg),
+						).Children(func() {
+							for cIdx, cellText := range r.cells {
+								if cIdx > 0 {
+									ui.Box().Style(s.Width(1), s.Background(tok.Line1))
 								}
-							}
-							ui.Box().Role(role).Style(
-								s.Width(colWidths[cIdx]),
-								s.NoShrink(true),
-								s.Padding(float32(tok.Spacing8), float32(tok.Spacing8)),
-							).Children(func() {
-								txtCol := tok.Text
-								weight := s.Regular
-								fontSz := float32(tok.TextData)
+								role := ui.RoleCell
 								if r.header {
-									txtCol = tok.TextMuted
-									weight = s.Semibold
-									fontSz = float32(tok.TextMeta)
+									role = ui.RoleColumnHeader
 								}
-								ui.Text(cellText).Selectable().Style(
-									s.FontSize(fontSz),
-									s.FontWeight(weight),
-									s.FontFeatures("tnum"),
-									s.TextColor(txtCol),
-									s.TextAlign(align),
-								)
-							})
-						}
+								align := s.Start
+								if cIdx < len(b.Align) {
+									switch b.Align[cIdx] {
+									case parser.AlignCenter:
+										align = s.Center
+									case parser.AlignRight:
+										align = s.End
+									}
+								}
+								ui.Box().Role(role).Style(
+									s.Width(colWidths[cIdx]),
+									s.NoShrink(true),
+									s.Padding(float32(tok.Spacing8), float32(tok.Spacing8)),
+								).Children(func() {
+									txtCol := tok.Text
+									weight := s.Regular
+									fontSz := float32(tok.TextData)
+									if r.header {
+										txtCol = tok.TextMuted
+										weight = s.Semibold
+										fontSz = float32(tok.TextMeta)
+									}
+									ui.Text(cellText).Selectable().Style(
+										s.FontSize(fontSz),
+										s.FontWeight(weight),
+										s.FontFeatures("tnum"),
+										s.TextColor(txtCol),
+										s.TextAlign(align),
+									)
+								})
+							}
+						})
+					}
+				})
+			})
+
+			// Subtle left-edge fade cue ONLY when scrolled right (MaxX > 1 && X > 1)
+			// so Column 1 at scrollX == 0 is never washed out.
+			ui.Show(func() bool {
+				showLeft, _ := markdownTableFadeVisibility(scrollState.X(), scrollState.MaxX())
+				return showLeft
+			}, func() {
+				ui.Box().
+					IgnoreInput(true).
+					AccessHidden(true).
+					Style(
+						s.Position(s.Absolute),
+						s.Top(0),
+						s.Bottom(0),
+						s.Left(0),
+						s.Width(markdownTableFadeScrimWidth),
+					).
+					Draw(func(p *ui.Painter, b ui.Rect) {
+						paintMarkdownTableEdgeFade(p, b, tok.Surface, true)
 					})
-				}
+			})
+
+			// Subtle right-edge fade cue ONLY when content overflows horizontally and
+			// has remaining off-screen columns (MaxX > 1 && X < MaxX - 1).
+			ui.Show(func() bool {
+				_, showRight := markdownTableFadeVisibility(scrollState.X(), scrollState.MaxX())
+				return showRight
+			}, func() {
+				ui.Box().
+					IgnoreInput(true).
+					AccessHidden(true).
+					Style(
+						s.Position(s.Absolute),
+						s.Top(0),
+						s.Bottom(0),
+						s.Right(0),
+						s.Width(markdownTableFadeScrimWidth),
+					).
+					Draw(func(p *ui.Painter, b ui.Rect) {
+						paintMarkdownTableEdgeFade(p, b, tok.Surface, false)
+					})
 			})
 		})
 	})
 	return true
+}
+
+const markdownTableFadeScrimWidth float32 = 20
+
+// markdownTableFadeVisibility gates horizontal table edge scrims strictly on
+// real scroll state (matching AsterCore/vizui/chatfence/table_scroll.go):
+// left fade ONLY when scrolled right (X > 1), right fade ONLY when overflowing
+// with remaining columns to the right (MaxX > 1 && X < MaxX - 1).
+func markdownTableFadeVisibility(scrollX, maxX float32) (showLeft, showRight bool) {
+	showLeft = maxX > 1 && scrollX > 1
+	showRight = maxX > 1 && scrollX < maxX-1
+	return showLeft, showRight
+}
+
+func paintMarkdownTableEdgeFade(p *ui.Painter, b ui.Rect, base s.Color, fromLeft bool) {
+	if b.W <= 0 || b.H <= 0 {
+		return
+	}
+	const steps = 10
+	stepW := b.W / float32(steps)
+	for i := 0; i < steps; i++ {
+		t := float32(i+1) / float32(steps)
+		if fromLeft {
+			t = float32(steps-i) / float32(steps)
+		}
+		alpha := t * t * 0.90
+		x := b.X + float32(i)*stepW
+		w := stepW + 0.5
+		if i == steps-1 {
+			w = b.X + b.W - x
+		}
+		p.Fill(ui.Rect{X: x, Y: b.Y, W: w, H: b.H}, base.Alpha(alpha), 0)
+	}
 }
 
 func renderGroupedReadRowZH(tok tokens.Tokens, reads []agent.ActivityItem, debugOn bool) {

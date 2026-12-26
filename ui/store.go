@@ -275,6 +275,7 @@ type ChatStore struct {
 	approvalMetaMu     sync.Mutex
 	approvalArmedAt    map[string]time.Time
 	approvalForced     map[string]bool
+	resolvedApprovals  map[string]bool
 	lastPrompt         string
 	activeModelProv    string
 	draftRefs          map[string]ReferenceCandidate
@@ -391,6 +392,7 @@ func NewChatStore() *ChatStore {
 		draftCards:            make(map[string]*DraftWidgetCardState),
 		approvalArmedAt:       make(map[string]time.Time),
 		approvalForced:        make(map[string]bool),
+		resolvedApprovals:     make(map[string]bool),
 		draftRefs:             make(map[string]ReferenceCandidate),
 		historyIdx:            -1,
 		sessionDrafts:         make(map[string]string),
@@ -940,6 +942,47 @@ func (s *ChatStore) clearApprovalMeta(interruptID string) {
 	s.approvalMetaMu.Unlock()
 }
 
+// MarkApprovalResolved records interruptID as permanently resolved in this
+// session so late EventApprovalRequired / HydratePending calls never resurrect
+// a stale approval or ForceApproval banner.
+func (s *ChatStore) MarkApprovalResolved(interruptID string) {
+	id := strings.TrimSpace(interruptID)
+	if s == nil || id == "" {
+		return
+	}
+	s.approvalMetaMu.Lock()
+	if s.resolvedApprovals == nil {
+		s.resolvedApprovals = make(map[string]bool)
+	}
+	s.resolvedApprovals[id] = true
+	delete(s.approvalArmedAt, id)
+	delete(s.approvalForced, id)
+	s.approvalMetaMu.Unlock()
+}
+
+// IsApprovalResolved reports whether interruptID was already decided in this session.
+func (s *ChatStore) IsApprovalResolved(interruptID string) bool {
+	id := strings.TrimSpace(interruptID)
+	if s == nil || id == "" {
+		return false
+	}
+	s.approvalMetaMu.Lock()
+	resolved := s.resolvedApprovals[id]
+	s.approvalMetaMu.Unlock()
+	return resolved
+}
+
+func (s *ChatStore) resetApprovalMeta() {
+	if s == nil {
+		return
+	}
+	s.approvalMetaMu.Lock()
+	s.approvalArmedAt = make(map[string]time.Time)
+	s.approvalForced = make(map[string]bool)
+	s.resolvedApprovals = make(map[string]bool)
+	s.approvalMetaMu.Unlock()
+}
+
 // SetApprovalForced records whether interruptID requires explicit per-action
 // confirmation (hiding "本会话允许" and refusing session grants).
 func (s *ChatStore) SetApprovalForced(interruptID string, forced bool) {
@@ -1024,6 +1067,9 @@ func (s *ChatStore) HydratePendingForTurn(turnID string, req *asternous.Approval
 	if req == nil || req.InterruptID == "" {
 		return
 	}
+	if s.IsApprovalResolved(req.InterruptID) {
+		return
+	}
 	s.armApprovalIfUnset(req.InterruptID)
 	if req.ForceApproval {
 		s.SetApprovalForced(req.InterruptID, true)
@@ -1083,25 +1129,47 @@ func (s *ChatStore) HydratePendingForTurn(turnID string, req *asternous.Approval
 	needAttention = true
 }
 
-// ClearApproval removes the pending approval card on a turn after user decision.
-func (s *ChatStore) ClearApproval(interruptID string) {
-	s.clearApprovalMeta(interruptID)
-	s.mu.Lock()
+func (s *ChatStore) clearApprovalLocked(interruptID string) bool {
+	want := strings.TrimSpace(interruptID)
+	if want != "" {
+		s.MarkApprovalResolved(want)
+	}
+	cleared := false
 	for _, id := range s.turnOrd {
 		tm := s.turns[id]
 		if tm == nil {
 			continue
 		}
-		if ap := tm.Approval.Peek(); ap != nil && ap.InterruptID == interruptID {
+		if ap := tm.Approval.Peek(); ap != nil && (want == "" || ap.InterruptID == want) {
+			if ap.InterruptID != "" {
+				s.MarkApprovalResolved(ap.InterruptID)
+			}
 			tm.Approval.Set(nil)
-			tm.Status.Set(agent.StatusCompleted)
+			if tm.Status.Peek() == agent.StatusWaiting {
+				tm.Status.Set(agent.StatusCompleted)
+			}
+			cleared = true
 		}
 	}
+	return cleared
+}
+
+// ClearApproval removes the pending approval card on a turn after user decision
+// (or all pending approvals when interruptID is empty) and marks it resolved.
+func (s *ChatStore) ClearApproval(interruptID string) {
+	s.mu.Lock()
+	s.clearApprovalLocked(interruptID)
 	fn := s.onAttentionChange
 	s.mu.Unlock()
 	if fn != nil {
 		fn()
 	}
+}
+
+// ClearAllApprovals unconditionally clears any lingering pending approval banner
+// across all turns (called on EventTurnCompleted and clean finishTurn).
+func (s *ChatStore) ClearAllApprovals() {
+	s.ClearApproval("")
 }
 
 // AddAttachment stages a file, image, or collapsed paste attachment in the Composer.

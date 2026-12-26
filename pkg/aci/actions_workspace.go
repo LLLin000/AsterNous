@@ -116,6 +116,14 @@ func (s *Service) ObserveWorkspace(_ context.Context, req ObserveWorkspaceReq) R
 			readinessComplete = true
 		}
 	}
+	if readinessReason == "待添加实验步骤" && len(headingSteps) > 0 {
+		readinessReason = ""
+		readinessSummary = strings.TrimSuffix(readinessSummary, " · 待添加实验步骤")
+		readinessSummary = strings.TrimSuffix(readinessSummary, "待添加实验步骤")
+		if docTitle != "" {
+			readinessComplete = true
+		}
+	}
 	resMap := map[string]any{
 		"title":            docTitle,
 		"mode_lab":         s.modeLab(),

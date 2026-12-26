@@ -1531,6 +1531,7 @@ func (c *LiveController) finishTurn(asst *agent.TurnModel, sess *asternous.Sessi
 		c.store.Streaming.Set(false)
 		c.store.notifyAttention()
 	case asst != nil:
+		c.store.ClearAllApprovals()
 		if !asst.Done.Peek() {
 			asst.Done.Set(true)
 		}
@@ -1543,6 +1544,9 @@ func (c *LiveController) finishTurn(asst *agent.TurnModel, sess *asternous.Sessi
 			c.maybeAutoTitle(sess, userPrompt, res.Text)
 		}
 	default:
+		if sess == nil || sess.PendingApproval() == nil {
+			c.store.ClearAllApprovals()
+		}
 		c.store.Streaming.Set(false)
 		c.store.notifyAttention()
 	}

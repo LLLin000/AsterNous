@@ -148,6 +148,7 @@ func TestParseWorkspaceURI_BackwardCompatibleAliases(t *testing.T) {
 		{"calendar://upcoming?days=14", "events", SelectorCollection, "upcoming", "window", "upcoming"},
 		{"calendar://date/2026-12-25", "events", SelectorCollection, "date", "date", "2026-12-25"},
 		{"krt://all", "rows", SelectorCollection, "all", "", ""},
+		{"krt://table", "rows", SelectorCollection, "table", "", ""},
 		{"gallery://all", "photos", SelectorCollection, "all", "", ""},
 		{"timer://active", "timers", SelectorCollection, "active", "state", "active"},
 		{"timer://bench", "timers", SelectorCollection, "bench", "scope", "bench"},

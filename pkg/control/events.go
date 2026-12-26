@@ -15,6 +15,7 @@ const (
 	EventToolStarted       EventKind = "ToolStarted"
 	EventToolResult        EventKind = "ToolResult"
 	EventApprovalRequired  EventKind = "ApprovalRequired"
+	EventApprovalResolved  EventKind = "ApprovalResolved"
 	EventContextCompacted  EventKind = "ContextCompacted"
 	EventBudgetWarning     EventKind = "BudgetWarning"
 	EventDoomLoopTriggered EventKind = "DoomLoopTriggered"
@@ -83,9 +84,10 @@ type HarnessEvent struct {
 	Spilled             bool     `json:"spilled,omitempty"`               // ToolResult payload overflowed to disk
 	CompactedCount      int      `json:"compacted_count,omitempty"`       // ContextCompacted: number of messages compacted
 	PreservedInvariants []string `json:"preserved_invariants,omitempty"`  // ContextCompacted: anchored L1 invariants preserved
-	InterruptID         string   // ApprovalRequired: checkpoint/interrupt to resume
-	URI                 string   `json:"uri,omitempty"`            // ApprovalRequired: target resource URI (e.g. asterml://current, ask_user://prompt)
+	InterruptID         string   // ApprovalRequired / ApprovalResolved: checkpoint/interrupt to resume
+	URI                 string   `json:"uri,omitempty"`            // ApprovalRequired / ApprovalResolved: target resource URI (e.g. asterml://current, ask_user://prompt)
 	ForceApproval       bool     `json:"force_approval,omitempty"` // ApprovalRequired: irreversible/destructive op forbidding session grant
+	Approved            bool     `json:"approved,omitempty"`       // ApprovalResolved: whether the pending interrupt was approved or declined
 	DiffPreview         string   // ApprovalRequired / ToolResult: diff preview
 	Error               string   // EventError / actionable tool error text
 	Timestamp           string   // RFC3339Nano; filled by Publish when empty

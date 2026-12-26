@@ -258,6 +258,11 @@ func (s *ChatStore) ApplyEvent(ev control.HarnessEvent) {
 		}
 		return
 	}
+	if ev.Kind == control.EventApprovalResolved {
+		s.clearApprovalLocked(ev.InterruptID)
+		needAttention = true
+		return
+	}
 	// Delegated subagents share the parent EventBus for tracing/observability;
 	// only project EventSubagentProgress into the parent UI so child turn/tool
 	// events never spawn ghost assistant turns or flip parent Streaming=false.
@@ -515,6 +520,9 @@ func (s *ChatStore) ApplyEvent(ev control.HarnessEvent) {
 		needAttention = true
 
 	case control.EventApprovalRequired:
+		if ev.InterruptID != "" && s.IsApprovalResolved(ev.InterruptID) {
+			return
+		}
 		s.armApprovalIfUnset(ev.InterruptID)
 		if ev.ForceApproval {
 			s.SetApprovalForced(ev.InterruptID, true)
@@ -585,6 +593,7 @@ func (s *ChatStore) ApplyEvent(ev control.HarnessEvent) {
 
 	case control.EventTurnCompleted:
 		s.clearRetryStatusLocked()
+		s.clearApprovalLocked("")
 		setTurnEntryIDLocked(ext, ev.EntryID)
 		s.setPrecedingUserEntryIDLocked(tm.ID, ev.UserEntryID)
 		promoteLastFoldedNarrationLocked(tm, ext)
@@ -953,6 +962,8 @@ func humanActVerbZH(action string) string {
 		return "级联顺延日程"
 	case "calendar.toggle_done":
 		return "更新日程状态"
+	case "gallery.import":
+		return "导入图片至图库"
 	case "gallery.update":
 		return "更新图库标注"
 	case "gallery.batch_update":

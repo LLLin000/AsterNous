@@ -162,7 +162,40 @@ type LoopOutcome struct {
 	MidTurnCompactions   []*compaction.CompactionResult // compactions occurred mid-turn for guaranteed persistence
 }
 
-const budgetWrapUpReminder = "<system-reminder>Step budget reached. Tools are now disabled for this turn. Deliver your best final scientific answer and any computed cards/tables right now from completed work; clearly mark any unfinished items instead of attempting further tool calls.</system-reminder>"
+const (
+	budgetWrapUpReminder      = "<system-reminder>Step budget reached. Tools are now disabled for this turn. Deliver your best final scientific answer and any computed cards/tables right now from completed work; clearly mark any unfinished items instead of attempting further tool calls.</system-reminder>"
+	invalidArgsWrapUpReminder = "<system-reminder>Repeated [INVALID_ARGS] schema errors triggered the circuit breaker. Tools are now disabled for this turn. Stop retrying malformed tool calls, summarize what succeeded and what still needs adjustment, and deliver your concise final response now.</system-reminder>"
+)
+
+func isInvalidArgsErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	return strings.Contains(err.Error(), "[INVALID_ARGS]")
+}
+
+func isInvalidArgsContent(content string) bool {
+	return strings.Contains(content, "[INVALID_ARGS]") || strings.Contains(content, "repeated_validation_error")
+}
+
+func verbatimToolExample(toolName string) string {
+	switch strings.ToLower(strings.TrimSpace(toolName)) {
+	case "edit":
+		return `{"uri":"asterml://current","edits":[{"old_text":"exact line","new_text":"replacement line"}]}`
+	case "act":
+		return `{"action":"pantry.upsert","target":"pantry://items","params":{"name":"PBS","vendor":"Thermo"}}`
+	case "read":
+		return `{"uri":"asterml://current/raw"}`
+	case "eval":
+		return `{"runtime":"python","code":"print(1 + 1)"}`
+	case "ask_user":
+		return `{"question":"Choose option","options":["Option A","Option B"]}`
+	case "delegate":
+		return `{"task":"Summarize protocol steps"}`
+	default:
+		return ""
+	}
+}
 
 func isBudgetExhausted(cfg LoopConfig) bool {
 	if cfg.Budget == nil {
@@ -233,8 +266,13 @@ func runLoop(ctx context.Context, cfg LoopConfig, initialMsgs []*schema.Message,
 	lengthCompacted := false
 	lastStepHadToolError := false
 	lastStepPromptTokens := 0
+	invalidArgsTool := ""
+	invalidArgsStreak := 0
 
-	runForcedWrapUp := func() (*LoopOutcome, error) {
+	runForcedWrapUpWithReminder := func(reminder string) (*LoopOutcome, error) {
+		if strings.TrimSpace(reminder) == "" {
+			reminder = budgetWrapUpReminder
+		}
 		if err := ctx.Err(); err != nil {
 			if errors.Is(err, context.Canceled) && out.LastEntryID == "" {
 				out.LastEntryID = persistCancelledAssistantEntry(cfg, "", "", out, turnStart)
@@ -242,7 +280,7 @@ func runLoop(ctx context.Context, cfg LoopConfig, initialMsgs []*schema.Message,
 			return out, err
 		}
 		wrapMsgs := cloneMessages(msgs)
-		wrapMsgs = appendOrCoalesceUserMessage(wrapMsgs, schema.UserMessage(budgetWrapUpReminder), false)
+		wrapMsgs = appendOrCoalesceUserMessage(wrapMsgs, schema.UserMessage(reminder), false)
 		prevOutText := out.Text
 		prevOutReasoning := out.Reasoning
 		wd.ResetForNextStream()
@@ -279,6 +317,9 @@ func runLoop(ctx context.Context, cfg LoopConfig, initialMsgs []*schema.Message,
 		}
 		out.LastEntryID = persistAssistantEntry(cfg, assistantMsg, buildTurnUsageRecord(cfg, out, turnStart), false)
 		return out, nil
+	}
+	runForcedWrapUp := func() (*LoopOutcome, error) {
+		return runForcedWrapUpWithReminder(budgetWrapUpReminder)
 	}
 
 	// If resuming from a suspended approval checkpoint, finish the pending write
@@ -544,7 +585,28 @@ func runLoop(ctx context.Context, cfg LoopConfig, initialMsgs []*schema.Message,
 		wd.EnterTool()
 		batchResults, paused, hadErr := executeToolBatch(ctx, cfg, toolByName, assistantMsg.ToolCalls, msgs)
 		wd.ExitTool()
-		for _, br := range batchResults {
+		invalidArgsTripped := false
+		for i := range batchResults {
+			br := &batchResults[i]
+			if br.isInvalidArgs || isInvalidArgsContent(br.content) {
+				if invalidArgsTool == br.toolName {
+					invalidArgsStreak++
+				} else {
+					invalidArgsTool = br.toolName
+					invalidArgsStreak = 1
+				}
+				if invalidArgsStreak == 2 {
+					if ex := verbatimToolExample(br.toolName); ex != "" && !strings.Contains(br.content, "example: "+ex) {
+						br.content += "\nexample: " + ex
+					}
+				}
+				if invalidArgsStreak >= 3 {
+					invalidArgsTripped = true
+				}
+			} else if !strings.HasPrefix(br.content, "[TOOL_ERROR]") {
+				invalidArgsTool = ""
+				invalidArgsStreak = 0
+			}
 			msgs = appendToolResult(cfg, msgs, br.callID, br.toolName, br.content, br.diffPreview)
 		}
 		if hadErr {
@@ -555,6 +617,13 @@ func runLoop(ctx context.Context, cfg LoopConfig, initialMsgs []*schema.Message,
 			paused.CheckpointID = "cp-" + cfg.TurnID
 			out.Checkpoint = paused
 			return out, nil
+		}
+
+		// Repeated [INVALID_ARGS] circuit breaker: after 3 consecutive schema/arg
+		// failures on the same tool in one turn, force a clean wrap-up immediately
+		// instead of looping 10x and burning hundreds of thousands of tokens.
+		if invalidArgsTripped {
+			return runForcedWrapUpWithReminder(invalidArgsWrapUpReminder)
 		}
 
 		// True mid-turn steering: inject any queued user steering RIGHT NOW
@@ -644,10 +713,11 @@ func filterValidToolCalls(calls []schema.ToolCall) []schema.ToolCall {
 }
 
 type batchToolResult struct {
-	callID      string
-	toolName    string
-	content     string
-	diffPreview string
+	callID        string
+	toolName      string
+	content       string
+	diffPreview   string
+	isInvalidArgs bool
 }
 
 func executeToolBatch(
@@ -815,7 +885,7 @@ func executeSingleTool(
 		pw, err := tl.PrepareWrite(ctx, callID, argsJSON)
 		if err != nil {
 			txt, _ := recordToolOutcome(cfg, toolName, callID, argsJSON, start, "", false, err)
-			return batchToolResult{callID: callID, toolName: toolName, content: txt}, nil, true
+			return batchToolResult{callID: callID, toolName: toolName, content: txt, isInvalidArgs: isInvalidArgsErr(err)}, nil, true
 		}
 		if pw != nil && pw.BlockedOutput != "" {
 			txt, mErr := recordToolOutcome(cfg, toolName, callID, argsJSON, start, pw.BlockedOutput, false, nil)
@@ -854,7 +924,7 @@ func executeSingleTool(
 				diffPreview = pw.DiffPreview
 			}
 			txt, mErr := recordToolOutcome(cfg, toolName, callID, argsJSON, start, outStr, cErr == nil && tl.MutatesDoc, cErr, diffPreview)
-			return batchToolResult{callID: callID, toolName: toolName, content: txt, diffPreview: diffPreview}, nil, mErr != nil
+			return batchToolResult{callID: callID, toolName: toolName, content: txt, diffPreview: diffPreview, isInvalidArgs: isInvalidArgsErr(cErr)}, nil, mErr != nil
 		}
 	}
 
@@ -863,7 +933,7 @@ func executeSingleTool(
 		outStr = attachPostEditDiagnostics(outStr, cfg.DiagnosePostEdit)
 	}
 	txt, mErr := recordToolOutcome(cfg, toolName, callID, argsJSON, start, outStr, err == nil && tl.MutatesDoc, err)
-	return batchToolResult{callID: callID, toolName: toolName, content: txt}, nil, mErr != nil
+	return batchToolResult{callID: callID, toolName: toolName, content: txt, isInvalidArgs: isInvalidArgsErr(err)}, nil, mErr != nil
 }
 
 // truncateUTF8Bytes truncates s to at most maxBytes without splitting a multi-byte UTF-8 rune.

@@ -46,6 +46,7 @@ func (s *ChatStore) resetSessionEphemeraLocked() {
 	}
 	s.draftRefs = make(map[string]ReferenceCandidate)
 	s.recordedUsageTurns = make(map[string]bool)
+	s.resetApprovalMeta()
 	s.syncDraftRefsLocked()
 }
 
@@ -115,6 +116,18 @@ func (s *ChatStore) SwitchSession(id string) {
 		s.ClearDraftRefs()
 		s.ExitSubagentDrillDown()
 	}
+}
+
+func parseApprovalDecisionInterruptID(content string) string {
+	idx := strings.Index(content, "interrupt=")
+	if idx < 0 {
+		return ""
+	}
+	rest := content[idx+len("interrupt="):]
+	if sp := strings.IndexAny(rest, " \t\r\n"); sp >= 0 {
+		return strings.TrimSpace(rest[:sp])
+	}
+	return strings.TrimSpace(rest)
 }
 
 // parseApprovalDecisionAskUser parses a persisted approval_decision entry emitted
@@ -465,7 +478,13 @@ func (s *ChatStore) LoadEntries(entries []tx.SessionEntry) {
 			}
 
 		case "approval_decision":
+			if intID := parseApprovalDecisionInterruptID(e.Content); intID != "" {
+				s.MarkApprovalResolved(intID)
+			}
 			if echo, ok := parseApprovalDecisionAskUser(e); ok {
+				if echo.InterruptID != "" {
+					s.MarkApprovalResolved(echo.InterruptID)
+				}
 				targetExt := lastExt
 				if targetExt == nil {
 					for i := len(s.turnOrd) - 1; i >= 0; i-- {

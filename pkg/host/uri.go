@@ -438,11 +438,15 @@ func applyLegacyAlias(out *ParsedURI, head string, tail []string) bool {
 		}
 
 	case "krt":
-		if head == "" || head == "all" {
+		if head == "" || head == "all" || head == "table" {
 			out.Selector = SelectorCollection
 			out.Collection = "rows"
 			out.ResourceType = "row"
-			out.LegacyAlias = "all"
+			if head == "table" {
+				out.LegacyAlias = "table"
+			} else {
+				out.LegacyAlias = "all"
+			}
 			return true
 		}
 

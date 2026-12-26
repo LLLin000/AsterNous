@@ -51,15 +51,15 @@ func buildDefaultActionRegistry() *ActionRegistry {
 			Description: "Create a new animal cage / cohort record",
 			WriteTier:   WriteTierApproval,
 			TargetHint:  "vivarium://cages",
-			ParamsHint:  "cage_code, species, strain, genotype, male_count, female_count, facility_grade, room, rack_pos, dob, iacuc_no, iacuc_expires_on",
+			ParamsHint:  "cage_code, species, strain, genotype, group, male_count, female_count, facility_grade, room, rack_pos, dob, iacuc_no, iacuc_expires_on",
 		},
 		{
 			Action:      "vivarium.update",
 			Domain:      "vivarium",
-			Description: "Update cage metadata, status, room/rack, or health notes",
+			Description: "Update cage metadata, status, group, room/rack, or health notes",
 			WriteTier:   WriteTierApproval,
 			TargetHint:  "vivarium://cage/<id>",
-			ParamsHint:  "status, room, rack_pos, genotype, iacuc_no, iacuc_expires_on, health_notes, animal_ids",
+			ParamsHint:  "status, group, room, rack_pos, genotype, iacuc_no, iacuc_expires_on, health_notes, animal_ids",
 		},
 		{
 			Action:        "vivarium.delete",
@@ -76,7 +76,7 @@ func buildDefaultActionRegistry() *ActionRegistry {
 			Description: "Split animals from an existing cage into a new cage",
 			WriteTier:   WriteTierApproval,
 			TargetHint:  "vivarium://cage/<id> or vivarium://cage/<id>/animals/<slice>",
-			ParamsHint:  "new_cage_code, male_count, female_count, animal_ids, room, rack_pos",
+			ParamsHint:  "new_cage_code, group, male_count, female_count, animal_ids, room, rack_pos",
 		},
 		{
 			Action:      "vivarium.plan_batch",
@@ -151,7 +151,7 @@ func buildDefaultActionRegistry() *ActionRegistry {
 			Description: "Create or update a reagent/biosample item and its metadata",
 			WriteTier:   WriteTierApproval,
 			TargetHint:  "pantry://items or pantry://item/<id>",
-			ParamsHint:  "name, location, catalog_no, lot_no, purchased_on, opened_on, expires_on, remaining_qty, qty_unit, low_stock_threshold, concentration, box_id, box_slot, notes",
+			ParamsHint:  "name, vendor, location, catalog_no, lot_no, purchased_on, opened_on, expires_on, remaining_qty, qty_unit, low_stock_threshold, concentration, box_id, box_slot, notes",
 		},
 		{
 			Action:      "pantry.batch_upsert",
@@ -159,7 +159,7 @@ func buildDefaultActionRegistry() *ActionRegistry {
 			Description: "Batch create or update multiple reagent/biosample items",
 			WriteTier:   WriteTierApproval,
 			TargetHint:  "pantry://items",
-			ParamsHint:  "items ([{id, name, location, catalog_no, lot_no, remaining_qty, qty_unit, ...}])",
+			ParamsHint:  "items ([{id, name, vendor, location, catalog_no, lot_no, remaining_qty, qty_unit, ...}])",
 		},
 		{
 			Action:        "pantry.delete",
@@ -294,7 +294,15 @@ func buildDefaultActionRegistry() *ActionRegistry {
 			ParamsHint:  "done",
 		},
 
-		// --- gallery (4 actions) ---
+		// --- gallery (5 actions) ---
+		{
+			Action:      "gallery.import",
+			Domain:      "gallery",
+			Description: "Import an existing image file from the vault into the lab gallery with optional metadata",
+			WriteTier:   WriteTierAuto,
+			TargetHint:  "gallery://photos",
+			ParamsHint:  "path (or rel_path inside vault), caption?, tags?, experiment_id?, group?, timepoint?",
+		},
 		{
 			Action:      "gallery.update",
 			Domain:      "gallery",

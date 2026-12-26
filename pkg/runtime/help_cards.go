@@ -22,6 +22,7 @@ func marshalHelpJSON(v any) (string, error) {
 // AsterCore/vizui/chatfence/{chatfence.go,visuals.go,global_cards.go}.
 type CardHelpSpec struct {
 	Kind           string   `json:"kind"`
+	Scope          string   `json:"scope,omitempty"`
 	Aliases        []string `json:"aliases,omitempty"`
 	Fence          string   `json:"fence"`
 	Purpose        string   `json:"purpose"`
@@ -31,9 +32,15 @@ type CardHelpSpec struct {
 	Template       string   `json:"template"`
 }
 
+var chatOnlyCardKinds = []string{
+	"protocol_brief", "vivarium", "krt_table", "antibody",
+	"calendar_agenda", "mass_volume", "ratio_dilution", "timer_plan",
+}
+
 var builtinCardSpecs = []CardHelpSpec{
 	{
 		Kind:           "plate_layout",
+		Scope:          "chat_card",
 		Aliases:        []string{"plate", "plate_map"},
 		Fence:          "asterlab",
 		Purpose:        "Miniature 6/12/24/48/96-well plate grid with KPI strip and optional PBS edge moat.",
@@ -55,9 +62,10 @@ var builtinCardSpecs = []CardHelpSpec{
 	},
 	{
 		Kind:           "ratio_dilution",
+		Scope:          "chat_only",
 		Aliases:        []string{"mastermix", "ratio_prep", "solution_prep"},
 		Fence:          "asterlab",
-		Purpose:        "Liquid stock:diluent 1:N ratio bar and scimath-computed working volume KPIs (for liquid stocks; use mass_volume for w/v solids).",
+		Purpose:        "Chat-only liquid stock:diluent 1:N ratio bar and scimath-computed working volume KPIs (for liquid stocks; use mass_volume for w/v solids).",
 		RequiredFields: []string{"kind", "ratio_denom (>=1)", "volume_per_target_ul (or volume_per_well_ul)", "target_count (or wells)"},
 		OptionalFields: []string{"title", "overage_pct (default 10)", "stock_name", "diluent_name"},
 		CardActions:    []string{"插入笔记"},
@@ -74,9 +82,10 @@ var builtinCardSpecs = []CardHelpSpec{
 	},
 	{
 		Kind:           "mass_volume",
+		Scope:          "chat_only",
 		Aliases:        []string{"solid_prep", "wv_prep", "weigh_prep"},
 		Fence:          "asterlab",
-		Purpose:        "Solid mass-volume (w/v % or mg/mL) weighing & solvent prep card (never uses liquid 1:N ratio).",
+		Purpose:        "Chat-only solid mass-volume (w/v % or mg/mL) weighing & solvent prep card (never uses liquid 1:N ratio).",
 		RequiredFields: []string{"kind", "solute (e.g. BSA)", "final_volume", "volume_unit (mL|µL|L)", "target_pct (w/v %) or target_conc + target_unit"},
 		OptionalFields: []string{"title", "mass_needed", "mass_unit (g|mg|µg)", "solvent (e.g. TBST)", "overage_pct", "storage", "notes"},
 		CardActions:    []string{"插入笔记"},
@@ -98,6 +107,7 @@ var builtinCardSpecs = []CardHelpSpec{
 	},
 	{
 		Kind:           "serial_dilution",
+		Scope:          "chat_card",
 		Fence:          "asterlab",
 		Purpose:        "Multi-step serial dilution gradient ladder with scimath transfer & total diluent KPIs.",
 		RequiredFields: []string{"kind", "top_conc (>0)", "dilution_factor (>1)", "steps (2..12)"},
@@ -117,6 +127,7 @@ var builtinCardSpecs = []CardHelpSpec{
 	},
 	{
 		Kind:           "schedule_calendar",
+		Scope:          "chat_card",
 		Aliases:        []string{"timeline", "schedule"},
 		Fence:          "asterlab",
 		Purpose:        "Multi-day protocol timeline with horizontal StepRail (D0..Dn) and clickable chronological rows.",
@@ -145,9 +156,10 @@ var builtinCardSpecs = []CardHelpSpec{
 	},
 	{
 		Kind:           "calendar_agenda",
+		Scope:          "chat_only",
 		Aliases:        []string{"calendar"},
 		Fence:          "asterlab",
-		Purpose:        "Circadian 08:00–22:00 day-grouped agenda with proportional time bars and automatic same-day overlap highlighting.",
+		Purpose:        "Chat-only circadian 08:00–22:00 day-grouped agenda with proportional time bars and automatic same-day overlap highlighting.",
 		RequiredFields: []string{"kind", "events (or days: [{date, events}]) with date + title + start_time/start_hour + end_time/end_hour"},
 		OptionalFields: []string{"title", "window_start_hour (default 8)", "window_end_hour (default 22)", "source_uri (default calendar://upcoming)", "events[].weekday", "events[].domain (experiment|vivarium|reagent|equipment|meeting)", "events[].overlap (bool, also auto-detected)", "events[].overlap_note (or conflict_note|note)", "events[].uri"},
 		CardActions:    []string{"打开日历 -> ui.open(source_uri|calendar://upcoming)", "click row -> ui.open(event.uri|source_uri)"},
@@ -173,9 +185,10 @@ var builtinCardSpecs = []CardHelpSpec{
 	},
 	{
 		Kind:           "antibody",
+		Scope:          "chat_only",
 		Aliases:        []string{"datasheet", "reagent_card"},
 		Fence:          "asterlab",
-		Purpose:        "Editorial antibody/reagent datasheet card with brand/cat#/RRID pills, 2x2 spec grid, application dilution chips, and bench notes.",
+		Purpose:        "Chat-only editorial antibody/reagent datasheet card with brand/cat#/RRID pills, 2x2 spec grid, application dilution chips, and bench notes.",
 		RequiredFields: []string{"kind", "at least one of: brand, catalog_no, rrid, applications, notes"},
 		OptionalFields: []string{"title (or name)", "brand (or vendor|manufacturer)", "catalog_no (or catalog|cat_no|sku)", "rrid", "clone (or clonality)", "storage (or storage_temp)", "host", "reactivity (or species_reactivity)", "mw (or predicted_mw)", "size (or spec)", "concentration (or conc)", "lot (or batch)", "applications (map {IF: 1:200} or list [{app, dilution}])", "antigen_retrieval", "blocking", "caution", "notes (or bench_notes|tips)", "source_url (or product_url|url)", "source_uri"},
 		CardActions:    []string{"收入储藏室 -> ui.prefill_new(pantry://items, {from_reagent, name, catalog_no, vendor})", "原始说明书 -> ui.open(source_url)"},
@@ -200,12 +213,13 @@ var builtinCardSpecs = []CardHelpSpec{
 	},
 	{
 		Kind:           "protocol_brief",
+		Scope:          "chat_only",
 		Aliases:        []string{"design_note"},
 		Fence:          "asterlab",
-		Purpose:        "Structured experimental design brief with objective callout, tag pills, and sectioned bullet points.",
+		Purpose:        "Chat-only structured experimental design brief (NEVER write protocol_brief into .asterml files; use pure # / ## / ### Markdown there).",
 		RequiredFields: []string{"kind", "objective (or summary|goal) and/or sections: [{title, items}]"},
 		OptionalFields: []string{"title", "tags (or badges)", "sections[].items (or points|bullets|content)"},
-		CardActions:    []string{"插入笔记"},
+		CardActions:    []string{"chat display only (write pure Markdown headings into .asterml)"},
 		Template: "```asterlab\n" +
 			"kind: protocol_brief\n" +
 			"title: 免疫荧光实验设计摘要\n" +
@@ -220,9 +234,10 @@ var builtinCardSpecs = []CardHelpSpec{
 	},
 	{
 		Kind:           "vivarium",
+		Scope:          "chat_only",
 		Aliases:        []string{"animal_cohort", "vivarium_select"},
 		Fence:          "asterlab",
-		Purpose:        "Animal cage screening cohort card with filter chips, per-cage individual male/female dot arrays (GB 14925 capacity), and IACUC status.",
+		Purpose:        "Chat-only animal cage screening cohort card with filter chips, per-cage individual male/female dot arrays (GB 14925 capacity), and IACUC status.",
 		RequiredFields: []string{"kind", "cages (or items|results): [{cage_code, strain, male_count|female_count|count}]"},
 		OptionalFields: []string{"title", "source_uri (default vivarium://cages/<codes>)", "filter_tags (or strain/sex/age_wk/grade)", "grade", "iacuc_id", "iacuc_status (valid|expiring)", "total_animals", "total_cages", "cages[].species", "cages[].room", "cages[].rack_pos", "cages[].genotype", "cages[].age_wk", "cages[].weight_g", "cages[].capacity (default 5)", "cages[].uri"},
 		CardActions:    []string{"高亮选中 -> ui.select(source_uri, {cages: [...]})", "打开动物房 -> ui.open(vivarium://cages)", "click cage -> ui.open(cage.uri)"},
@@ -248,8 +263,9 @@ var builtinCardSpecs = []CardHelpSpec{
 	},
 	{
 		Kind:           "timer_plan",
+		Scope:          "chat_only",
 		Fence:          "asterlab",
-		Purpose:        "Segmented bench timer plan strictly separating Hands-On operation from Incubation/Wait (Iron Law #3).",
+		Purpose:        "Chat-only segmented bench timer plan strictly separating Hands-On operation from Incubation/Wait (Iron Law #3).",
 		RequiredFields: []string{"kind", "steps (or segments|phases): [{title, duration_min|duration, mode}]"},
 		OptionalFields: []string{"title", "source_uri (default timer://bench)", "steps[].mode (hands_on vs incubation|wait)", "steps[].temp"},
 		CardActions:    []string{"启动计时器 -> timer.start(source_uri|timer://bench, {title, steps, total_min})", "插入笔记"},
@@ -269,8 +285,9 @@ var builtinCardSpecs = []CardHelpSpec{
 	},
 	{
 		Kind:           "krt_table",
+		Scope:          "chat_only",
 		Fence:          "asterlab",
-		Purpose:        "STAR Methods Key Resources Table (4-column bordered table with automatic missing-RRID / vendor warning pills).",
+		Purpose:        "Chat-only STAR Methods Key Resources Table (4-column bordered table with automatic missing-RRID / vendor warning pills).",
 		RequiredFields: []string{"kind", "rows (or items|resources): [{category, name, vendor, catalog_no, rrid}]"},
 		OptionalFields: []string{"title", "source_uri (default krt://rows)"},
 		CardActions:    []string{"打开 KRT -> ui.open(source_uri|krt://rows)"},
@@ -362,11 +379,13 @@ func allCardKindNames() []string {
 	return out
 }
 
-// RenderHelpCardsIndex returns a compact 1-screen index of all 10 native
-// ```asterlab visual card kinds plus svg/diff/csv fences.
+// RenderHelpCardsIndex returns a compact 1-screen index of all native
+// ```asterlab visual card kinds plus svg/diff/csv fences, clearly separating
+// chat-only visual cards from .asterml document syntax.
 func RenderHelpCardsIndex() (string, error) {
 	type cardSummary struct {
 		Kind    string   `json:"kind"`
+		Scope   string   `json:"scope,omitempty"`
 		Aliases []string `json:"aliases,omitempty"`
 		Purpose string   `json:"purpose"`
 	}
@@ -374,6 +393,7 @@ func RenderHelpCardsIndex() (string, error) {
 	for _, sp := range builtinCardSpecs {
 		asterlabCards = append(asterlabCards, cardSummary{
 			Kind:    sp.Kind,
+			Scope:   sp.Scope,
 			Aliases: sp.Aliases,
 			Purpose: sp.Purpose,
 		})
@@ -387,10 +407,12 @@ func RenderHelpCardsIndex() (string, error) {
 		})
 	}
 	return marshalHelpJSON(map[string]any{
-		"uri":            "help://cards",
-		"hint":           `call read("help://cards/<kind>") for exact minimal YAML template, key fields, and card actions`,
-		"asterlab_cards": asterlabCards,
-		"native_fences":  nativeFences,
+		"uri":             "help://cards",
+		"hint":            `call read("help://cards/<kind>") for exact minimal YAML template, key fields, and card actions`,
+		"chat_only_cards": chatOnlyCardKinds,
+		"asterml_syntax":  `Pure # / ## / ### Markdown + registered asterdoc modules (plate, calculator, timer, checklist, data_table, group_table, param_table, readout, figure, step, workflow, material, sample, assay, experiment, reference) with id: and schema: 1. NEVER write chat-only cards (e.g. protocol_brief) into .asterml files.`,
+		"asterlab_cards":  asterlabCards,
+		"native_fences":   nativeFences,
 	})
 }
 
@@ -408,10 +430,17 @@ func RenderHelpCardDetail(kind string) (string, error) {
 			fmt.Sprintf("valid kinds: %s | call read(\"help://cards\") for overview", strings.Join(allCardKindNames(), ", ")),
 		)
 	}
-	return marshalHelpJSON(map[string]any{
+	payload := map[string]any{
 		"uri":  "help://cards/" + sp.Kind,
 		"card": sp,
-	})
+	}
+	if sp.Scope == "chat_only" {
+		payload["asterml_warning"] = fmt.Sprintf(
+			"Chat-only visual card: render ```asterlab kind: %s in chat replies ONLY. NEVER write %s@1 into .asterml files; .asterml uses pure # / ## / ### Markdown + registered asterdoc modules with id: and schema: 1.",
+			sp.Kind, sp.Kind,
+		)
+	}
+	return marshalHelpJSON(payload)
 }
 
 // RenderHelpURIs returns the compact 5-selector + filter micro-grammar cheat-sheet
@@ -442,8 +471,8 @@ func RenderHelpURIs() (string, error) {
 			"vivarium": "cages / cage",
 			"pantry":   "items / item, boxes / box",
 			"calendar": "events / event",
-			"gallery":  "photos / photo",
-			"krt":      "rows / row",
+			"gallery":  "photos / photo (import vault image via act gallery.import -> gallery://photos)",
+			"krt":      "rows / row (also krt://, krt://all, krt://table)",
 			"timer":    "timers / timer",
 			"run":      "runs / run, steps / step",
 			"vault":    "files / file",

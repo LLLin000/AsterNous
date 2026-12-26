@@ -94,13 +94,15 @@ var allowedTextEditKeys = map[string]bool{
 	"delete":      true,
 }
 
+const editVerbatimExampleJSON = `{"uri":"asterml://current","edits":[{"old_text":"exact line","new_text":"replacement line"}]}`
+
 func unmarshalTextEdit(data []byte, loc string) (TextEdit, error) {
 	var m map[string]json.RawMessage
 	if err := json.Unmarshal(data, &m); err != nil {
-		return TextEdit{}, codedErr("INVALID_ARGS", fmt.Sprintf("malformed JSON object in %s: %v", loc, err), "check exact parameter names and retry")
+		return TextEdit{}, codedErr("INVALID_ARGS", fmt.Sprintf("malformed JSON object in %s: %v", loc, err), "check exact parameter names and retry; example: "+editVerbatimExampleJSON)
 	}
 	if m == nil {
-		return TextEdit{}, codedErr("INVALID_ARGS", fmt.Sprintf("%s must be a JSON object", loc), "check exact parameter names and retry")
+		return TextEdit{}, codedErr("INVALID_ARGS", fmt.Sprintf("%s must be a JSON object", loc), "check exact parameter names and retry; example: "+editVerbatimExampleJSON)
 	}
 	// Reject ANY unknown key deterministically (sorted order) — never silently swallow typos like new_string or content!
 	unknown := make([]string, 0)
@@ -114,7 +116,7 @@ func unmarshalTextEdit(data []byte, loc string) (TextEdit, error) {
 		return TextEdit{}, codedErr(
 			"INVALID_ARGS",
 			fmt.Sprintf("unknown field %q in %s; expected: old_text (required), new_text (required; pass \"\" explicitly to delete), all (optional)", unknown[0], loc),
-			"check exact parameter names and retry",
+			"check exact parameter names and retry; example: "+editVerbatimExampleJSON,
 		)
 	}
 
@@ -143,7 +145,7 @@ func unmarshalTextEdit(data []byte, loc string) (TextEdit, error) {
 		return TextEdit{}, codedErr(
 			"INVALID_ARGS",
 			fmt.Sprintf("%s must include old_text and new_text (or append)", loc),
-			`expected: old_text (required), new_text (required; pass "" explicitly to delete), all (optional)`,
+			`expected: old_text (required), new_text (required; pass "" explicitly to delete), all (optional); example: `+editVerbatimExampleJSON,
 		)
 	}
 	if hasAppend {
@@ -164,7 +166,7 @@ func unmarshalTextEdit(data []byte, loc string) (TextEdit, error) {
 		return TextEdit{}, codedErr(
 			"INVALID_ARGS",
 			fmt.Sprintf(`missing required field "new_text" in %s (never omit new_text; pass "new_text": "" explicitly to delete)`, loc),
-			"check exact parameter names and retry",
+			"check exact parameter names and retry; example: "+editVerbatimExampleJSON,
 		)
 	}
 	if delVal {
@@ -1513,7 +1515,7 @@ func (a *ompEditArgs) UnmarshalJSON(data []byte) error {
 		return codedErr(
 			"INVALID_ARGS",
 			fmt.Sprintf("unknown field %q in edit; expected: old_text (required), new_text (required; pass \"\" explicitly to delete), all (optional)", unknown[0]),
-			"check exact parameter names and retry",
+			"check exact parameter names and retry; example: "+editVerbatimExampleJSON,
 		)
 	}
 
@@ -1562,7 +1564,7 @@ func (a *ompEditArgs) UnmarshalJSON(data []byte) error {
 			hasEditsKey = true
 			var elems []json.RawMessage
 			if err := json.Unmarshal(rawEdits, &elems); err != nil {
-				return codedErr("INVALID_ARGS", fmt.Sprintf("field \"edits\" must be an array: %v", err), "provide edits as an array of {old_text, new_text, all?} objects")
+				return codedErr("INVALID_ARGS", fmt.Sprintf("field \"edits\" must be an array: %v", err), "provide edits as an array of {old_text, new_text, all?} objects; example: "+editVerbatimExampleJSON)
 			}
 			edits = make([]TextEdit, 0, len(elems))
 			for i, elem := range elems {
@@ -1582,7 +1584,7 @@ func (a *ompEditArgs) UnmarshalJSON(data []byte) error {
 		return codedErr(
 			"INVALID_ARGS",
 			`missing required field "new_text" in edit (never omit new_text; pass "new_text": "" explicitly to delete)`,
-			"check exact parameter names and retry",
+			"check exact parameter names and retry; example: "+editVerbatimExampleJSON,
 		)
 	}
 	if delVal {

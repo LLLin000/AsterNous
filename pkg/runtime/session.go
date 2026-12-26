@@ -250,7 +250,11 @@ func OpenSession(ctx context.Context, cfg SessionConfig) (*Session, error) {
 	if cp, err := loadLoopCheckpoint(cfg.VaultRoot, cfg.SessionID); err != nil {
 		return nil, err
 	} else if cp != nil {
-		s.pending = cp
+		if isInterruptResolvedInTree(h.Tree, cp.InterruptID) {
+			deleteLoopCheckpoint(cfg.VaultRoot, cfg.SessionID)
+		} else {
+			s.pending = cp
+		}
 	}
 	if err := s.loadScenes(); err != nil {
 		return nil, err
@@ -1408,6 +1412,35 @@ func appendToLastUser(msgs []*schema.Message, suffix string) []*schema.Message {
 	return append(msgs, schema.UserMessage(suffix))
 }
 
+func extractApprovalDecisionInterruptID(content string) string {
+	idx := strings.Index(content, "interrupt=")
+	if idx < 0 {
+		return ""
+	}
+	rest := content[idx+len("interrupt="):]
+	if sp := strings.IndexAny(rest, " \t\r\n"); sp >= 0 {
+		return strings.TrimSpace(rest[:sp])
+	}
+	return strings.TrimSpace(rest)
+}
+
+func isInterruptResolvedInTree(tree *tx.SessionTree, interruptID string) bool {
+	want := strings.TrimSpace(interruptID)
+	if tree == nil || want == "" {
+		return false
+	}
+	lineage, err := tree.Lineage(tree.ActiveLeaf())
+	if err != nil {
+		return false
+	}
+	for _, e := range lineage {
+		if e.Kind == "approval_decision" && extractApprovalDecisionInterruptID(e.Content) == want {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *Session) RespondApproval(ctx context.Context, interruptID string, approved bool) (*TurnResult, error) {
 	return s.RespondApprovalWithAnswer(ctx, interruptID, approved, "")
 }
@@ -1430,6 +1463,18 @@ func (s *Session) RespondApprovalWithAnswer(ctx context.Context, interruptID str
 	s.mu.Unlock()
 	deleteLoopCheckpoint(s.Config.VaultRoot, s.Config.SessionID)
 
+	// Unconditionally guarantee s.pending and .pending.json stay cleared on exit
+	// unless ResumeTurn explicitly arms a brand-new follow-up checkpoint.
+	rearmedNextCheckpoint := false
+	defer func() {
+		if !rearmedNextCheckpoint {
+			s.mu.Lock()
+			s.pending = nil
+			s.mu.Unlock()
+			deleteLoopCheckpoint(s.Config.VaultRoot, s.Config.SessionID)
+		}
+	}()
+
 	cp.Pending.UserAnswer = strings.TrimSpace(answer)
 
 	// Persist the user's explicit approval decision in SessionTree.
@@ -1445,6 +1490,18 @@ func (s *Session) RespondApprovalWithAnswer(ctx context.Context, interruptID str
 		Approved: &decision,
 		Content:  decisionContent,
 		DocHash:  s.docHash(),
+	})
+
+	// Notify subscribers immediately that this interrupt has been resolved so UI
+	// approval / ForceApproval banners clear unconditionally even on live resume.
+	s.publish(control.HarnessEvent{
+		Kind:        control.EventApprovalResolved,
+		SessionID:   s.Config.SessionID,
+		TurnID:      cp.TurnID,
+		ToolName:    cp.Pending.ToolName,
+		InterruptID: cp.InterruptID,
+		URI:         cp.Pending.URI,
+		Approved:    approved,
 	})
 
 	turnID := newTurnID()
@@ -1482,7 +1539,9 @@ func (s *Session) RespondApprovalWithAnswer(ctx context.Context, interruptID str
 		s.mu.Lock()
 		s.pending = nextCP
 		s.mu.Unlock()
+		rearmedNextCheckpoint = true
 		if err := saveLoopCheckpoint(s.Config.VaultRoot, s.Config.SessionID, nextCP); err != nil {
+			rearmedNextCheckpoint = false
 			return nil, err
 		}
 		appr := &ApprovalRequest{

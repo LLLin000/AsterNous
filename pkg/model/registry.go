@@ -31,18 +31,21 @@ type ProviderPreset struct {
 
 // ModelEntry captures model capabilities for the built-in registry.
 type ModelEntry struct {
-	ID               string      `json:"id"`
-	Label            string      `json:"label"`
-	Provider         string      `json:"provider"`
-	ProviderID       string      `json:"provider_id,omitempty"`
-	Dialect          Dialect     `json:"dialect"`
-	BaseURL          string      `json:"base_url"`
-	ContextWindow    int         `json:"context_window"`
-	SupportsVision   bool        `json:"supports_vision,omitempty"`
-	SupportsThinking bool        `json:"supports_thinking,omitempty"`
-	SupportsTools    bool        `json:"supports_tools,omitempty"`
-	IsLocal          bool        `json:"is_local,omitempty"`
-	Roles            []ModelRole `json:"roles,omitempty"`
+	ID                    string      `json:"id"`
+	Label                 string      `json:"label"`
+	Provider              string      `json:"provider"`
+	ProviderID            string      `json:"provider_id,omitempty"`
+	Dialect               Dialect     `json:"dialect"`
+	BaseURL               string      `json:"base_url"`
+	ContextWindow         int         `json:"context_window"`
+	InputPricePer1M       float64     `json:"input_price_per_1m,omitempty"`
+	CachedInputPricePer1M float64     `json:"cached_input_price_per_1m,omitempty"`
+	OutputPricePer1M      float64     `json:"output_price_per_1m,omitempty"`
+	SupportsVision        bool        `json:"supports_vision,omitempty"`
+	SupportsThinking      bool        `json:"supports_thinking,omitempty"`
+	SupportsTools         bool        `json:"supports_tools,omitempty"`
+	IsLocal               bool        `json:"is_local,omitempty"`
+	Roles                 []ModelRole `json:"roles,omitempty"`
 }
 
 // CatalogEntry is an alias for ModelEntry used by pkg/auth and UI pickers so
@@ -285,24 +288,24 @@ func DefaultProviderPresets() []ProviderPreset {
 func DefaultModelEntries() []ModelEntry {
 	return []ModelEntry{
 		// DeepSeek
-		{ID: "deepseek-chat", Label: "DeepSeek V3", Provider: "DeepSeek", ProviderID: "deepseek", Dialect: DialectOpenAI, BaseURL: "https://api.deepseek.com/v1", ContextWindow: 128000, SupportsTools: true, Roles: []ModelRole{RoleDefault, RoleFast}},
-		{ID: "deepseek-reasoner", Label: "DeepSeek R1", Provider: "DeepSeek", ProviderID: "deepseek", Dialect: DialectOpenAI, BaseURL: "https://api.deepseek.com/v1", ContextWindow: 128000, SupportsThinking: true, SupportsTools: true, Roles: []ModelRole{RoleDeep}},
-		// OpenCode Go
+		{ID: "deepseek-chat", Label: "DeepSeek V3", Provider: "DeepSeek", ProviderID: "deepseek", Dialect: DialectOpenAI, BaseURL: "https://api.deepseek.com/v1", ContextWindow: 128000, InputPricePer1M: 0.27, CachedInputPricePer1M: 0.07, OutputPricePer1M: 1.10, SupportsTools: true, Roles: []ModelRole{RoleDefault, RoleFast}},
+		{ID: "deepseek-reasoner", Label: "DeepSeek R1", Provider: "DeepSeek", ProviderID: "deepseek", Dialect: DialectOpenAI, BaseURL: "https://api.deepseek.com/v1", ContextWindow: 128000, InputPricePer1M: 0.55, CachedInputPricePer1M: 0.14, OutputPricePer1M: 2.19, SupportsThinking: true, SupportsTools: true, Roles: []ModelRole{RoleDeep}},
+		// OpenCode Go (subscription-included; keep 0 unless API returns usage.cost)
 		{ID: "deepseek-v4.1-flash", Label: "DeepSeek V4.1 Flash 1214", Provider: "OpenCode Go", ProviderID: "opencode-go", Dialect: DialectOpenAI, BaseURL: OpenCodeGoDefaultBaseURL, ContextWindow: 1000000, SupportsVision: true, SupportsThinking: true, SupportsTools: true, Roles: []ModelRole{RoleDefault, RoleFast, RoleDeep}},
 		{ID: "muse-ember-1.1", Label: "Muse Ember 1.1", Provider: "OpenCode Go", ProviderID: "opencode-go", Dialect: DialectOpenAIResponses, BaseURL: OpenCodeGoDefaultBaseURL, ContextWindow: 1048576, SupportsVision: true, SupportsThinking: true, SupportsTools: true, Roles: []ModelRole{RoleFast, RoleDefault}},
 		// OpenAI
-		{ID: "gpt-5", Label: "GPT-5", Provider: "OpenAI", ProviderID: "openai", Dialect: DialectOpenAI, BaseURL: "https://api.openai.com/v1", ContextWindow: 400000, SupportsVision: true, SupportsThinking: true, SupportsTools: true, Roles: []ModelRole{RoleDefault, RoleDeep}},
-		{ID: "gpt-4.1", Label: "GPT-4.1", Provider: "OpenAI", ProviderID: "openai", Dialect: DialectOpenAI, BaseURL: "https://api.openai.com/v1", ContextWindow: 1000000, SupportsVision: true, SupportsTools: true, Roles: []ModelRole{RoleResearch}},
-		{ID: "gpt-4o", Label: "GPT-4o", Provider: "OpenAI", ProviderID: "openai", Dialect: DialectOpenAI, BaseURL: "https://api.openai.com/v1", ContextWindow: 128000, SupportsVision: true, SupportsTools: true, Roles: []ModelRole{RoleDefault, RoleResearch}},
-		{ID: "gpt-4o-mini", Label: "GPT-4o mini", Provider: "OpenAI", ProviderID: "openai", Dialect: DialectOpenAI, BaseURL: "https://api.openai.com/v1", ContextWindow: 128000, SupportsVision: true, SupportsTools: true, Roles: []ModelRole{RoleFast}},
-		{ID: "o3", Label: "o3", Provider: "OpenAI", ProviderID: "openai", Dialect: DialectOpenAI, BaseURL: "https://api.openai.com/v1", ContextWindow: 200000, SupportsThinking: true, SupportsTools: true, Roles: []ModelRole{RoleDeep}},
+		{ID: "gpt-5", Label: "GPT-5", Provider: "OpenAI", ProviderID: "openai", Dialect: DialectOpenAI, BaseURL: "https://api.openai.com/v1", ContextWindow: 400000, InputPricePer1M: 1.25, CachedInputPricePer1M: 0.125, OutputPricePer1M: 10.00, SupportsVision: true, SupportsThinking: true, SupportsTools: true, Roles: []ModelRole{RoleDefault, RoleDeep}},
+		{ID: "gpt-4.1", Label: "GPT-4.1", Provider: "OpenAI", ProviderID: "openai", Dialect: DialectOpenAI, BaseURL: "https://api.openai.com/v1", ContextWindow: 1000000, InputPricePer1M: 2.00, CachedInputPricePer1M: 0.50, OutputPricePer1M: 8.00, SupportsVision: true, SupportsTools: true, Roles: []ModelRole{RoleResearch}},
+		{ID: "gpt-4o", Label: "GPT-4o", Provider: "OpenAI", ProviderID: "openai", Dialect: DialectOpenAI, BaseURL: "https://api.openai.com/v1", ContextWindow: 128000, InputPricePer1M: 2.50, CachedInputPricePer1M: 1.25, OutputPricePer1M: 10.00, SupportsVision: true, SupportsTools: true, Roles: []ModelRole{RoleDefault, RoleResearch}},
+		{ID: "gpt-4o-mini", Label: "GPT-4o mini", Provider: "OpenAI", ProviderID: "openai", Dialect: DialectOpenAI, BaseURL: "https://api.openai.com/v1", ContextWindow: 128000, InputPricePer1M: 0.15, CachedInputPricePer1M: 0.075, OutputPricePer1M: 0.60, SupportsVision: true, SupportsTools: true, Roles: []ModelRole{RoleFast}},
+		{ID: "o3", Label: "o3", Provider: "OpenAI", ProviderID: "openai", Dialect: DialectOpenAI, BaseURL: "https://api.openai.com/v1", ContextWindow: 200000, InputPricePer1M: 2.00, CachedInputPricePer1M: 0.50, OutputPricePer1M: 8.00, SupportsThinking: true, SupportsTools: true, Roles: []ModelRole{RoleDeep}},
 		// Anthropic
-		{ID: "claude-opus-4-5", Label: "Claude 4.5 Opus", Provider: "Anthropic", ProviderID: "anthropic", Dialect: DialectAnthropic, BaseURL: "https://api.anthropic.com", ContextWindow: 200000, SupportsVision: true, SupportsThinking: true, SupportsTools: true, Roles: []ModelRole{RoleDeep, RoleResearch}},
-		{ID: "claude-sonnet-4-5", Label: "Claude 4.5 Sonnet", Provider: "Anthropic", ProviderID: "anthropic", Dialect: DialectAnthropic, BaseURL: "https://api.anthropic.com", ContextWindow: 200000, SupportsVision: true, SupportsThinking: true, SupportsTools: true, Roles: []ModelRole{RoleDefault, RoleDeep, RoleResearch}},
-		{ID: "claude-haiku-3-5", Label: "Claude 3.5 Haiku", Provider: "Anthropic", ProviderID: "anthropic", Dialect: DialectAnthropic, BaseURL: "https://api.anthropic.com", ContextWindow: 200000, SupportsVision: true, SupportsTools: true, Roles: []ModelRole{RoleFast}},
+		{ID: "claude-opus-4-5", Label: "Claude 4.5 Opus", Provider: "Anthropic", ProviderID: "anthropic", Dialect: DialectAnthropic, BaseURL: "https://api.anthropic.com", ContextWindow: 200000, InputPricePer1M: 5.00, CachedInputPricePer1M: 0.50, OutputPricePer1M: 25.00, SupportsVision: true, SupportsThinking: true, SupportsTools: true, Roles: []ModelRole{RoleDeep, RoleResearch}},
+		{ID: "claude-sonnet-4-5", Label: "Claude 4.5 Sonnet", Provider: "Anthropic", ProviderID: "anthropic", Dialect: DialectAnthropic, BaseURL: "https://api.anthropic.com", ContextWindow: 200000, InputPricePer1M: 3.00, CachedInputPricePer1M: 0.30, OutputPricePer1M: 15.00, SupportsVision: true, SupportsThinking: true, SupportsTools: true, Roles: []ModelRole{RoleDefault, RoleDeep, RoleResearch}},
+		{ID: "claude-haiku-3-5", Label: "Claude 3.5 Haiku", Provider: "Anthropic", ProviderID: "anthropic", Dialect: DialectAnthropic, BaseURL: "https://api.anthropic.com", ContextWindow: 200000, InputPricePer1M: 0.80, CachedInputPricePer1M: 0.08, OutputPricePer1M: 4.00, SupportsVision: true, SupportsTools: true, Roles: []ModelRole{RoleFast}},
 		// Google Gemini
-		{ID: "gemini-2.5-pro", Label: "Gemini 2.5 Pro", Provider: "Google", ProviderID: "gemini", Dialect: DialectGemini, BaseURL: "https://generativelanguage.googleapis.com/v1beta", ContextWindow: 1000000, SupportsVision: true, SupportsThinking: true, SupportsTools: true, Roles: []ModelRole{RoleDefault, RoleDeep, RoleResearch}},
-		{ID: "gemini-2.5-flash", Label: "Gemini 2.5 Flash", Provider: "Google", ProviderID: "gemini", Dialect: DialectGemini, BaseURL: "https://generativelanguage.googleapis.com/v1beta", ContextWindow: 1000000, SupportsVision: true, SupportsTools: true, Roles: []ModelRole{RoleFast}},
+		{ID: "gemini-2.5-pro", Label: "Gemini 2.5 Pro", Provider: "Google", ProviderID: "gemini", Dialect: DialectGemini, BaseURL: "https://generativelanguage.googleapis.com/v1beta", ContextWindow: 1000000, InputPricePer1M: 1.25, CachedInputPricePer1M: 0.3125, OutputPricePer1M: 10.00, SupportsVision: true, SupportsThinking: true, SupportsTools: true, Roles: []ModelRole{RoleDefault, RoleDeep, RoleResearch}},
+		{ID: "gemini-2.5-flash", Label: "Gemini 2.5 Flash", Provider: "Google", ProviderID: "gemini", Dialect: DialectGemini, BaseURL: "https://generativelanguage.googleapis.com/v1beta", ContextWindow: 1000000, InputPricePer1M: 0.15, CachedInputPricePer1M: 0.0375, OutputPricePer1M: 0.60, SupportsVision: true, SupportsTools: true, Roles: []ModelRole{RoleFast}},
 		// Kimi / Moonshot
 		{ID: "kimi-k2.5", Label: "Kimi K2.5", Provider: "Kimi / Moonshot", ProviderID: "kimi", Dialect: DialectOpenAI, BaseURL: "https://api.moonshot.cn/v1", ContextWindow: 256000, SupportsVision: true, SupportsThinking: true, SupportsTools: true, Roles: []ModelRole{RoleDefault, RoleResearch}},
 		{ID: "kimi-k2-thinking", Label: "Kimi K2 Thinking", Provider: "Kimi / Moonshot", ProviderID: "kimi", Dialect: DialectOpenAI, BaseURL: "https://api.moonshot.cn/v1", ContextWindow: 256000, SupportsThinking: true, SupportsTools: true, Roles: []ModelRole{RoleDeep}},
@@ -323,9 +326,9 @@ func DefaultModelEntries() []ModelEntry {
 		{ID: "MiniMax-M1", Label: "MiniMax-M1", Provider: "MiniMax", ProviderID: "minimax", Dialect: DialectOpenAI, BaseURL: "https://api.minimaxi.com/v1", ContextWindow: 1000000, SupportsThinking: true, SupportsTools: true, Roles: []ModelRole{RoleDeep, RoleResearch}},
 		{ID: "MiniMax-Text-01", Label: "MiniMax-Text-01", Provider: "MiniMax", ProviderID: "minimax", Dialect: DialectOpenAI, BaseURL: "https://api.minimaxi.com/v1", ContextWindow: 1000000, SupportsTools: true, Roles: []ModelRole{RoleResearch}},
 		// OpenRouter
-		{ID: "anthropic/claude-sonnet-4-5", Label: "Claude 4.5 Sonnet (OR)", Provider: "OpenRouter", ProviderID: "openrouter", Dialect: DialectOpenAI, BaseURL: "https://openrouter.ai/api/v1", ContextWindow: 200000, SupportsVision: true, SupportsThinking: true, SupportsTools: true, Roles: []ModelRole{RoleDefault, RoleDeep}},
-		{ID: "openai/gpt-5", Label: "GPT-5 (OR)", Provider: "OpenRouter", ProviderID: "openrouter", Dialect: DialectOpenAI, BaseURL: "https://openrouter.ai/api/v1", ContextWindow: 400000, SupportsVision: true, SupportsThinking: true, SupportsTools: true, Roles: []ModelRole{RoleDeep}},
-		{ID: "deepseek/deepseek-r1", Label: "DeepSeek R1 (OR)", Provider: "OpenRouter", ProviderID: "openrouter", Dialect: DialectOpenAI, BaseURL: "https://openrouter.ai/api/v1", ContextWindow: 128000, SupportsThinking: true, SupportsTools: true, Roles: []ModelRole{RoleDeep}},
+		{ID: "anthropic/claude-sonnet-4-5", Label: "Claude 4.5 Sonnet (OR)", Provider: "OpenRouter", ProviderID: "openrouter", Dialect: DialectOpenAI, BaseURL: "https://openrouter.ai/api/v1", ContextWindow: 200000, InputPricePer1M: 3.00, CachedInputPricePer1M: 0.30, OutputPricePer1M: 15.00, SupportsVision: true, SupportsThinking: true, SupportsTools: true, Roles: []ModelRole{RoleDefault, RoleDeep}},
+		{ID: "openai/gpt-5", Label: "GPT-5 (OR)", Provider: "OpenRouter", ProviderID: "openrouter", Dialect: DialectOpenAI, BaseURL: "https://openrouter.ai/api/v1", ContextWindow: 400000, InputPricePer1M: 1.25, CachedInputPricePer1M: 0.125, OutputPricePer1M: 10.00, SupportsVision: true, SupportsThinking: true, SupportsTools: true, Roles: []ModelRole{RoleDeep}},
+		{ID: "deepseek/deepseek-r1", Label: "DeepSeek R1 (OR)", Provider: "OpenRouter", ProviderID: "openrouter", Dialect: DialectOpenAI, BaseURL: "https://openrouter.ai/api/v1", ContextWindow: 128000, InputPricePer1M: 0.55, CachedInputPricePer1M: 0.14, OutputPricePer1M: 2.19, SupportsThinking: true, SupportsTools: true, Roles: []ModelRole{RoleDeep}},
 		// xAI (Grok)
 		{ID: "grok-3", Label: "Grok 3", Provider: "xAI", ProviderID: "xai", Dialect: DialectOpenAI, BaseURL: "https://api.x.ai/v1", ContextWindow: 131072, SupportsTools: true, Roles: []ModelRole{RoleDefault}},
 		{ID: "grok-3-mini", Label: "Grok 3 Mini", Provider: "xAI", ProviderID: "xai", Dialect: DialectOpenAI, BaseURL: "https://api.x.ai/v1", ContextWindow: 131072, SupportsThinking: true, SupportsTools: true, Roles: []ModelRole{RoleFast, RoleDeep}},
@@ -337,6 +340,64 @@ func DefaultModelEntries() []ModelEntry {
 }
 
 var defaultRegistry = NewDefaultRegistry()
+
+// EstimateCostUSD estimates USD cost for (modelID, in, cached, out) using
+// standard published per-1M token pricing in the built-in registry.
+// Returns 0 for unknown, local, or subscription-included models (such as
+// OpenCode Go) that have no public USD rate unless the upstream API reports cost.
+func EstimateCostUSD(modelID string, in, cached, out int) float64 {
+	id := strings.TrimSpace(modelID)
+	if id == "" || (in <= 0 && out <= 0) {
+		return 0
+	}
+	entry, ok := defaultRegistry.GetModel(id)
+	if !ok {
+		// Handle provider-prefixed IDs (e.g. "anthropic/claude-sonnet-4-5") or
+		// dated snapshots (e.g. "claude-sonnet-4-5-20250929", "gpt-4o-2024-11-20").
+		base := id
+		if slash := strings.LastIndex(base, "/"); slash >= 0 && slash+1 < len(base) {
+			base = base[slash+1:]
+		}
+		if m, found := defaultRegistry.GetModel(base); found {
+			entry, ok = m, true
+		} else {
+			low := strings.ToLower(base)
+			bestLen := 0
+			for _, m := range defaultRegistry.models {
+				if m.InputPricePer1M <= 0 && m.OutputPricePer1M <= 0 {
+					continue
+				}
+				mid := strings.ToLower(m.ID)
+				if strings.HasPrefix(low, mid+"-") && len(mid) > bestLen {
+					entry = m
+					ok = true
+					bestLen = len(mid)
+				}
+			}
+		}
+	}
+	if !ok || (entry.InputPricePer1M <= 0 && entry.CachedInputPricePer1M <= 0 && entry.OutputPricePer1M <= 0) {
+		return 0
+	}
+	if in < 0 {
+		in = 0
+	}
+	if cached < 0 {
+		cached = 0
+	}
+	if cached > in {
+		cached = in
+	}
+	if out < 0 {
+		out = 0
+	}
+	uncached := in - cached
+	cachedRate := entry.CachedInputPricePer1M
+	if cachedRate <= 0 {
+		cachedRate = entry.InputPricePer1M
+	}
+	return (float64(uncached)*entry.InputPricePer1M + float64(cached)*cachedRate + float64(out)*entry.OutputPricePer1M) / 1e6
+}
 
 // ContextWindowFor returns the canonical context window token count for a
 // (dialect, modelID) pair, consulting the unified registry first and falling

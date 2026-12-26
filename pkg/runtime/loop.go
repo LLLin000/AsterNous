@@ -448,6 +448,14 @@ func runLoop(ctx context.Context, cfg LoopConfig, initialMsgs []*schema.Message,
 			return out, nil
 		}
 
+		// Normalize any empty tool call IDs before persisting so assistant.ToolCalls
+		// and subsequent tool results always share identical non-empty call_ids.
+		for i := range assistantMsg.ToolCalls {
+			if strings.TrimSpace(assistantMsg.ToolCalls[i].ID) == "" {
+				assistantMsg.ToolCalls[i].ID = fmt.Sprintf("call-%d", loopCallSeq.Add(1))
+			}
+		}
+
 		// Persist assistant message (with tool_calls & reasoning) and append to live msgs.
 		out.LastEntryID = persistAssistantEntry(cfg, assistantMsg, nil, false)
 		msgs = append(msgs, assistantMsg)
@@ -1044,7 +1052,17 @@ func invokeModel(ctx context.Context, m einomodel.ToolCallingChatModel, msgs []*
 				out.CachedTokens += streamCached
 				out.CacheWriteTokens += streamCacheWrite
 				out.OutputTokens += streamOut
-				out.CostUSD += streamCost
+				if streamCost > 0 {
+					out.CostUSD += streamCost
+				} else if streamIn > 0 || streamOut > 0 {
+					modelID := strings.TrimSpace(out.ResolvedModel)
+					if modelID == "" && cfg.ModelProfile != nil {
+						modelID = strings.TrimSpace(cfg.ModelProfile.Name)
+					}
+					if est := modelpkg.EstimateCostUSD(modelID, streamIn, streamCached, streamOut); est > 0 {
+						out.CostUSD += est
+					}
+				}
 				sample = CacheUsageSample{
 					PromptTokens: streamIn,
 					CachedTokens: streamCached,
@@ -1165,6 +1183,18 @@ func invokeModel(ctx context.Context, m einomodel.ToolCallingChatModel, msgs []*
 		out.Reasoning += msg.ReasoningContent
 		publishLoopEvent(cfg, control.HarnessEvent{Kind: control.EventThinkingDelta, Text: msg.ReasoningContent})
 	}
+	var stepCost float64
+	if msg.Extra != nil {
+		if c, ok := msg.Extra["cost_usd"].(float64); ok && c > 0 {
+			stepCost = c
+		}
+		if p, ok := msg.Extra["provider"].(string); ok && p != "" {
+			out.Provider = p
+		}
+		if rm, ok := msg.Extra["resolved_model"].(string); ok && rm != "" {
+			out.ResolvedModel = rm
+		}
+	}
 	if msg.ResponseMeta != nil && msg.ResponseMeta.Usage != nil {
 		u := msg.ResponseMeta.Usage
 		out.InputTokens += u.PromptTokens
@@ -1176,17 +1206,16 @@ func invokeModel(ctx context.Context, m einomodel.ToolCallingChatModel, msgs []*
 			CachedTokens: u.PromptTokenDetails.CachedTokens,
 			CacheWrite:   u.PromptTokenDetails.CacheWriteTokens,
 		}
+		if stepCost <= 0 && (u.PromptTokens > 0 || u.CompletionTokens > 0) {
+			modelID := strings.TrimSpace(out.ResolvedModel)
+			if modelID == "" && cfg.ModelProfile != nil {
+				modelID = strings.TrimSpace(cfg.ModelProfile.Name)
+			}
+			stepCost = modelpkg.EstimateCostUSD(modelID, u.PromptTokens, u.PromptTokenDetails.CachedTokens, u.CompletionTokens)
+		}
 	}
-	if msg.Extra != nil {
-		if c, ok := msg.Extra["cost_usd"].(float64); ok && c > 0 {
-			out.CostUSD += c
-		}
-		if p, ok := msg.Extra["provider"].(string); ok && p != "" {
-			out.Provider = p
-		}
-		if rm, ok := msg.Extra["resolved_model"].(string); ok && rm != "" {
-			out.ResolvedModel = rm
-		}
+	if stepCost > 0 {
+		out.CostUSD += stepCost
 	}
 	return msg, sample, nil
 }

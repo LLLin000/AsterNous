@@ -448,14 +448,12 @@ func resolveModelProfileBudgets(cfg HarnessConfig) (budgetCfg control.BudgetConf
 		}
 		if compactMsgs <= 0 {
 			switch {
-			case p.ContextWindow >= 400000:
-				compactMsgs = 20
-			case p.ContextWindow >= 200000:
-				compactMsgs = 16
-			case p.ThinkingEffort == "low":
-				compactMsgs = 8
+			case p.ContextWindow >= 500000:
+				compactMsgs = 200
+			case p.ContextWindow >= 180000:
+				compactMsgs = 120
 			default:
-				compactMsgs = 12
+				compactMsgs = 60
 			}
 		}
 	}
@@ -463,7 +461,7 @@ func resolveModelProfileBudgets(cfg HarnessConfig) (budgetCfg control.BudgetConf
 		maxToolSteps = 24
 	}
 	if compactMsgs <= 0 {
-		compactMsgs = 12
+		compactMsgs = 60
 	}
 	maxIterations = cfg.MaxIterations
 	if maxIterations <= 0 {

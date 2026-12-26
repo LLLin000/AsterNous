@@ -197,6 +197,9 @@ func LoadSettingsFile(vaultRoot string) (SettingsState, error) {
 			st.ApprovalMode = asternous.ApprovalAutoEdit
 		}
 	}
+	if st.CompactAfterMsgs == 12 {
+		st.CompactAfterMsgs = 0
+	}
 	st.APIKeySet = false
 	st.APIKeyMasked = ""
 	st.ExaKeySet = false

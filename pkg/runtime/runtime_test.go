@@ -182,6 +182,7 @@ func TestRuntime_DoomLoop_Compact_And_ReadOnlySubContext(t *testing.T) {
 
 	h, err := NewScientificHarness(ctx, HarnessConfig{
 		VaultRoot: vault, SessionID: "s-guard", Model: &scriptedModel{}, Doc: doc, Gate: gate, Router: router,
+		MaxMessagesBeforeCompact: 12,
 	})
 	if err != nil {
 		t.Fatal(err)

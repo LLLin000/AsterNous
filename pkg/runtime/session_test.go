@@ -46,8 +46,8 @@ func TestOpenSession_WALRecoveryOnBoot(t *testing.T) {
 		t.Fatalf("OpenSession: %v", err)
 	}
 	defer sess.Close()
-	if sess.Config.MaxMessagesBeforeCompact != 12 {
-		t.Fatalf("expected default MaxMessagesBeforeCompact=12, got %d", sess.Config.MaxMessagesBeforeCompact)
+	if sess.Config.MaxMessagesBeforeCompact != 60 {
+		t.Fatalf("expected default MaxMessagesBeforeCompact=60, got %d", sess.Config.MaxMessagesBeforeCompact)
 	}
 
 	raw, err := os.ReadFile(filepath.Join(walDir, "wal.jsonl"))

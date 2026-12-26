@@ -56,7 +56,7 @@ func DefaultSettings() SettingsState {
 		CollapseTiming:   agent.CollapseOnCompletion,
 		FoldedReplies:    agent.FoldedAll,
 		UsageMode:        agent.UsageCompact,
-		CompactAfterMsgs: 12,
+		CompactAfterMsgs: 0,
 		MaxToolSteps:     24,
 		MaxSessionTokens: 0,
 		ApprovalMode:     asternous.ApprovalAutoEdit,

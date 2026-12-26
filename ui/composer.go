@@ -412,7 +412,12 @@ func renderComposer(tok tokens.Tokens, store *ChatStore, cb ChatCallbacks, mobil
 					s.Width(s.Fill),
 					s.Align(s.Center),
 					s.Justify(s.SpaceBetween),
-					s.Gap(float32(tok.Spacing8)),
+					s.Dynamic(func() s.Attr {
+						if isMobile() && store.Streaming.Get() {
+							return s.Gap(float32(tok.Spacing4))
+						}
+						return s.Gap(float32(tok.Spacing8))
+					}),
 				).Children(func() {
 					ui.Row().Style(
 						s.Align(s.Center),
@@ -439,7 +444,7 @@ func renderComposer(tok tokens.Tokens, store *ChatStore, cb ChatCallbacks, mobil
 						s.NoShrink(true),
 					).Children(func() {
 						// Alma calm muted-earth Context Ring chip (toggles compact ~234px popover).
-						renderAlmaContextRingChip(tok, store, minHeightAttr)
+						renderAlmaContextRingChip(tok, store, minHeightAttr, isMobile)
 
 						ui.Show(store.Streaming, func() {
 							ui.Row().Style(
@@ -448,10 +453,17 @@ func renderComposer(tok tokens.Tokens, store *ChatStore, cb ChatCallbacks, mobil
 								ui.Animate(&ui.Transition{Animation: motion.Snappy, Opacity: true, Pose: true}),
 							).Children(func() {
 								ui.Show(func() bool { return strings.TrimSpace(store.Input.Get()) != "" }, func() {
+									mobileCompactPad := s.Dynamic(func() s.Attr {
+										if isMobile() {
+											return s.Padding(0, float32(tok.Spacing8))
+										}
+										return s.Padding(0, float32(tok.Spacing12))
+									})
 									components.ButtonWith("插话", components.ButtonOptions{
 										Variant: components.ButtonOutline,
 									}).Style(
 										minHeightAttr,
+										mobileCompactPad,
 										s.Radius(float32(tok.ControlRadius)),
 									).OnClick(send)
 									// "排队" visible on BOTH desktop AND mobile!
@@ -459,6 +471,7 @@ func renderComposer(tok tokens.Tokens, store *ChatStore, cb ChatCallbacks, mobil
 										Variant: components.ButtonGhost,
 									}).Style(
 										minHeightAttr,
+										mobileCompactPad,
 										s.Radius(float32(tok.ControlRadius)),
 									).OnClick(queueFollowUp)
 								})
@@ -1533,7 +1546,10 @@ func contextPopoverStatRow(tok tokens.Tokens, label, val string) {
 	})
 }
 
-func renderAlmaContextRingChip(tok tokens.Tokens, store *ChatStore, minHAttr s.Attr) {
+func renderAlmaContextRingChip(tok tokens.Tokens, store *ChatStore, minHAttr s.Attr, isMobile func() bool) {
+	mobileStreaming := ui.NewMemo(func() bool {
+		return isMobile() && store.Streaming.Get()
+	})
 	fracMemo := ui.NewMemo(func() float32 {
 		_ = store.SelectedModel.Get()
 		_ = store.Usage.Get()
@@ -1545,6 +1561,9 @@ func renderAlmaContextRingChip(tok tokens.Tokens, store *ChatStore, minHAttr s.A
 		return int(fracMemo.Get() * 100)
 	})
 	warnMemo := ui.NewMemo(func() bool {
+		if mobileStreaming.Get() {
+			return false
+		}
 		return pctMemo.Get() >= 85 || store.Usage.Get().BudgetWarning
 	})
 
@@ -1579,9 +1598,15 @@ func renderAlmaContextRingChip(tok tokens.Tokens, store *ChatStore, minHAttr s.A
 				motion.TactilePress(),
 				s.Direction(s.Horizontal),
 				s.Align(s.Center),
+				s.Justify(s.Center),
 				minHAttr,
 				s.Gap(float32(tok.Spacing4)),
-				s.Padding(0, float32(tok.Spacing8)),
+				s.Dynamic(func() s.Attr {
+					if mobileStreaming.Get() {
+						return s.Of(s.Padding(0, float32(tok.Spacing4)), s.MinWidth(float32(tok.Spacing32)))
+					}
+					return s.Padding(0, float32(tok.Spacing8))
+				}),
 				s.Radius(float32(tok.ControlRadius)),
 				s.Background(s.Transparent),
 				s.BorderWidth(0),
@@ -1610,23 +1635,25 @@ func renderAlmaContextRingChip(tok tokens.Tokens, store *ChatStore, minHAttr s.A
 						geo.WithProgressLabel("上下文用量环"),
 					)
 				})
-				ui.Text(func() string {
-					return fmt.Sprintf("%d%%", pctMemo.Get())
-				}).Style(
-					s.FontSize(float32(tok.TextMeta)),
-					s.FontFeatures("tnum"),
-					s.Dynamic(func() s.Attr {
-						p := pctMemo.Get()
-						if p >= 85 {
-							return s.TextColor(tok.DangerText)
-						}
-						if p >= 65 {
-							return s.TextColor(tok.WarningText)
-						}
-						return s.TextColor(tok.TextMuted)
-					}),
-					s.SingleLine(true),
-				)
+				ui.Show(func() bool { return !mobileStreaming.Get() }, func() {
+					ui.Text(func() string {
+						return fmt.Sprintf("%d%%", pctMemo.Get())
+					}).Style(
+						s.FontSize(float32(tok.TextMeta)),
+						s.FontFeatures("tnum"),
+						s.Dynamic(func() s.Attr {
+							p := pctMemo.Get()
+							if p >= 85 {
+								return s.TextColor(tok.DangerText)
+							}
+							if p >= 65 {
+								return s.TextColor(tok.WarningText)
+							}
+							return s.TextColor(tok.TextMuted)
+						}),
+						s.SingleLine(true),
+					)
+				})
 			}).
 			OnClick(func() {
 				if store.ContextPopoverOpen != nil {
@@ -1664,6 +1691,37 @@ func effortRingFrac(lv agent.EffortLevel) float32 {
 	}
 }
 
+// compactMobileModelAlias returns a concise model alias for narrow mobile
+// composer widths (especially 402px while streaming with 插话 + 排队 + Stop)
+// so the combined [深度环 | 模型名 ▾] chip stays readable instead of collapsing
+// to an empty `◯ | ▾`.
+func compactMobileModelAlias(label string, streaming bool) string {
+	trimmed := strings.TrimSpace(label)
+	if trimmed == "" {
+		return ""
+	}
+	runes := []rune(trimmed)
+	if !streaming {
+		if len(runes) > 10 {
+			return string(runes[:9]) + "…"
+		}
+		return trimmed
+	}
+	if len(runes) <= 7 {
+		return trimmed
+	}
+	fields := strings.Fields(trimmed)
+	first := trimmed
+	if len(fields) > 0 {
+		first = fields[0]
+	}
+	fr := []rune(first)
+	if len(fr) > 8 {
+		return string(fr[:7]) + "…"
+	}
+	return first
+}
+
 // renderCombinedEffortModelChip renders Tern's combined [深度环 | 模型名 ▾] pill:
 // left ring cycles all 4 effort levels (关闭/轻量/标准/深度); right model name opens /model (or /login).
 func renderCombinedEffortModelChip(tok tokens.Tokens, store *ChatStore, minHAttr s.Attr, isMobile func() bool) {
@@ -1673,8 +1731,14 @@ func renderCombinedEffortModelChip(tok tokens.Tokens, store *ChatStore, minHAttr
 		_ = store.SelectedModel.Get()
 		return store.HasAuthenticatedModel()
 	})
+	mobileStreaming := ui.NewMemo(func() bool {
+		return isMobile() && store.Streaming.Get()
+	})
 	activeLabelFn := func() string {
 		if !isAuthed.Get() {
+			if mobileStreaming.Get() {
+				return "未登录"
+			}
 			return "未登录 · /login"
 		}
 		models := DefaultModelCatalog()
@@ -1686,8 +1750,8 @@ func renderCombinedEffortModelChip(tok tokens.Tokens, store *ChatStore, minHAttr
 				break
 			}
 		}
-		if isMobile() && len([]rune(activeLabel)) > 10 {
-			activeLabel = string([]rune(activeLabel)[:9]) + "…"
+		if isMobile() {
+			return compactMobileModelAlias(activeLabel, store.Streaming.Get())
 		}
 		return activeLabel
 	}
@@ -1718,7 +1782,12 @@ func renderCombinedEffortModelChip(tok tokens.Tokens, store *ChatStore, minHAttr
 					s.Justify(s.Center),
 					minHAttr,
 					s.Gap(float32(tok.Spacing4)),
-					s.Padding(0, float32(tok.Spacing8)),
+					s.Dynamic(func() s.Attr {
+						if mobileStreaming.Get() {
+							return s.Padding(0, float32(tok.Spacing4))
+						}
+						return s.Padding(0, float32(tok.Spacing8))
+					}),
 					s.Background(s.Transparent),
 					s.BorderWidth(0),
 					s.Hover(s.Background(tok.ElementHover)),
@@ -1782,7 +1851,12 @@ func renderCombinedEffortModelChip(tok tokens.Tokens, store *ChatStore, minHAttr
 				s.Justify(s.Center),
 				minHAttr,
 				s.Gap(float32(tok.Spacing4)),
-				s.Padding(0, float32(tok.Spacing8)),
+				s.Dynamic(func() s.Attr {
+					if mobileStreaming.Get() {
+						return s.Padding(0, float32(tok.Spacing4))
+					}
+					return s.Padding(0, float32(tok.Spacing8))
+				}),
 				s.Background(s.Transparent),
 				s.BorderWidth(0),
 				s.Hover(s.Background(tok.ElementHover)),
@@ -1791,7 +1865,7 @@ func renderCombinedEffortModelChip(tok tokens.Tokens, store *ChatStore, minHAttr
 				s.MinWidth(0),
 			).
 			Children(func() {
-				ui.Show(func() bool { return !isAuthed.Get() }, func() {
+				ui.Show(func() bool { return !isAuthed.Get() && !mobileStreaming.Get() }, func() {
 					components.IconBoxSized(lucide.Lock(), tok.IconSm, tok.WarningText)
 				})
 				ui.Text(activeLabelFn).Style(
@@ -1805,6 +1879,8 @@ func renderCombinedEffortModelChip(tok tokens.Tokens, store *ChatStore, minHAttr
 					}),
 					s.SingleLine(true),
 					s.Ellipsis("…"),
+					s.Shrink(1),
+					s.MinWidth(0),
 				)
 				components.IconBoxSized(lucide.ChevronDown(), tok.IconSm, tok.TextPlaceholder)
 			}).

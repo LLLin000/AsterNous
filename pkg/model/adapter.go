@@ -677,8 +677,35 @@ func openAITools(tools []*schema.ToolInfo) ([]any, error) {
 	return out, nil
 }
 func openAIResponsesInput(input []*schema.Message) ([]any, string, error) {
+	// Pre-scan for valid paired call_ids that appear in an earlier assistant.ToolCalls
+	// AND a later schema.Tool message so OpenAI Responses API never rejects the request
+	// with HTTP 400 on rewind/cancel/compacted histories.
+	seenCalls := make(map[string]struct{})
+	pairedCalls := make(map[string]struct{})
+	for _, m := range input {
+		if m == nil {
+			continue
+		}
+		switch m.Role {
+		case schema.Assistant:
+			for _, tc := range m.ToolCalls {
+				if id := strings.TrimSpace(tc.ID); id != "" {
+					seenCalls[id] = struct{}{}
+				}
+			}
+		case schema.Tool:
+			if id := strings.TrimSpace(m.ToolCallID); id != "" {
+				if _, ok := seenCalls[id]; ok {
+					pairedCalls[id] = struct{}{}
+				}
+			}
+		}
+	}
+
 	items := make([]any, 0, len(input))
 	var instructions []string
+	emittedCalls := make(map[string]struct{}, len(pairedCalls))
+	emittedOutputs := make(map[string]struct{}, len(pairedCalls))
 	for _, m := range input {
 		if m == nil {
 			continue
@@ -689,9 +716,20 @@ func openAIResponsesInput(input []*schema.Message) ([]any, string, error) {
 				instructions = append(instructions, m.Content)
 			}
 		case schema.Tool:
+			callID := strings.TrimSpace(m.ToolCallID)
+			if callID == "" {
+				continue
+			}
+			if _, ok := emittedCalls[callID]; !ok {
+				continue
+			}
+			if _, dup := emittedOutputs[callID]; dup {
+				continue
+			}
+			emittedOutputs[callID] = struct{}{}
 			items = append(items, map[string]any{
 				"type":    "function_call_output",
-				"call_id": m.ToolCallID,
+				"call_id": callID,
 				"output":  m.Content,
 			})
 		case schema.Assistant:
@@ -702,13 +740,24 @@ func openAIResponsesInput(input []*schema.Message) ([]any, string, error) {
 				})
 			}
 			for _, tc := range m.ToolCalls {
+				callID := strings.TrimSpace(tc.ID)
+				if callID == "" {
+					continue
+				}
+				if _, ok := pairedCalls[callID]; !ok {
+					continue
+				}
+				if _, dup := emittedCalls[callID]; dup {
+					continue
+				}
+				emittedCalls[callID] = struct{}{}
 				args := tc.Function.Arguments
 				if strings.TrimSpace(args) == "" {
 					args = "{}"
 				}
 				items = append(items, map[string]any{
 					"type":      "function_call",
-					"call_id":   tc.ID,
+					"call_id":   callID,
 					"name":      tc.Function.Name,
 					"arguments": args,
 				})
@@ -1057,6 +1106,7 @@ func (a *Adapter) decode(data []byte) (*schema.Message, error) {
 				InputDetails struct {
 					Cached int `json:"cached_tokens"`
 				} `json:"input_tokens_details"`
+				Cost float64 `json:"cost"`
 			} `json:"usage"`
 		}
 		if err := json.Unmarshal(data, &r); err != nil {
@@ -1111,7 +1161,7 @@ func (a *Adapter) decode(data []byte) (*schema.Message, error) {
 				PromptTokenDetails: schema.PromptTokenDetails{CachedTokens: r.Usage.InputDetails.Cached},
 			},
 		}
-		setOpenAIExtra(&m, 0, "", r.Model)
+		setOpenAIExtra(&m, r.Usage.Cost, "", r.Model)
 	case DialectAnthropic:
 		var r struct {
 			Content []struct {
@@ -1373,6 +1423,7 @@ func (a *Adapter) streamEventWithState(raw []byte, eventName string, respState *
 					InputDetails struct {
 						Cached int `json:"cached_tokens"`
 					} `json:"input_tokens_details"`
+					Cost float64 `json:"cost"`
 				} `json:"usage"`
 			} `json:"response"`
 		}
@@ -1453,6 +1504,7 @@ func (a *Adapter) streamEventWithState(raw []byte, eventName string, respState *
 		case "response.completed":
 			if e.Response != nil {
 				m.ResponseMeta = &schema.ResponseMeta{FinishReason: e.Response.Status}
+				var costUSD float64
 				if e.Response.Usage != nil {
 					total := e.Response.Usage.Total
 					if total == 0 {
@@ -1464,8 +1516,9 @@ func (a *Adapter) streamEventWithState(raw []byte, eventName string, respState *
 						TotalTokens:        total,
 						PromptTokenDetails: schema.PromptTokenDetails{CachedTokens: e.Response.Usage.InputDetails.Cached},
 					}
+					costUSD = e.Response.Usage.Cost
 				}
-				setOpenAIExtra(&m, 0, "", e.Response.Model)
+				setOpenAIExtra(&m, costUSD, "", e.Response.Model)
 			}
 		}
 	case DialectAnthropic:

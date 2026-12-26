@@ -198,8 +198,17 @@ func (c *Compactor) Compact(ctx context.Context, messages []*schema.Message, pin
 	if keep > len(messages) {
 		keep = len(messages)
 	}
-	old := messages[:len(messages)-keep]
-	recent := messages[len(messages)-keep:]
+	split := alignCompactionSplit(messages, len(messages)-keep)
+	if split == 0 {
+		return &CompactionResult{
+			Messages: messages,
+			Anchored: anchored,
+			Report:   VerifyFidelity(anchored, messages),
+			TierUsed: "none",
+		}, nil
+	}
+	old := messages[:split]
+	recent := messages[split:]
 
 	summary, tierUsed, fallbackReason, err := c.runCompactionCascade(ctx, old, recent, anchored)
 	if err != nil {
@@ -234,7 +243,7 @@ func (c *Compactor) Compact(ctx context.Context, messages []*schema.Message, pin
 		}
 	}
 
-	result := make([]*schema.Message, 0, keep+2)
+	result := make([]*schema.Message, 0, len(recent)+2)
 	if summary != "" {
 		result = append(result, schema.SystemMessage(summary))
 	}
@@ -248,6 +257,46 @@ func (c *Compactor) Compact(ctx context.Context, messages []*schema.Message, pin
 		TierUsed:        tierUsed,
 		FallbackReason:  fallbackReason,
 	}, nil
+}
+
+// alignCompactionSplit aligns a candidate compaction boundary strictly to a safe
+// assistant(ToolCalls) <-> tool(ToolCallID) group boundary:
+//   - If messages[split] is a Tool output (skipping any nil slots), walk backward
+//     past consecutive Tool (or nil) entries to locate the owning Assistant message
+//     with len(ToolCalls) > 0; if that index > 0, move split there so the entire
+//     tool group remains intact in recent.
+//   - If walking back would leave old empty (back == 0) or no owning assistant
+//     exists, walk split forward past all leading Tool (or nil) messages so recent
+//     NEVER begins with an orphaned tool output.
+func alignCompactionSplit(messages []*schema.Message, split int) int {
+	if split < 0 {
+		split = 0
+	}
+	if split >= len(messages) {
+		return len(messages)
+	}
+	probe := split
+	for probe < len(messages) && messages[probe] == nil {
+		probe++
+	}
+	if probe >= len(messages) {
+		return len(messages)
+	}
+	if messages[probe].Role != schema.Tool {
+		return probe
+	}
+	back := probe - 1
+	for back >= 0 && (messages[back] == nil || messages[back].Role == schema.Tool) {
+		back--
+	}
+	if back > 0 && messages[back] != nil && messages[back].Role == schema.Assistant && len(messages[back].ToolCalls) > 0 {
+		return back
+	}
+	fwd := probe
+	for fwd < len(messages) && (messages[fwd] == nil || messages[fwd].Role == schema.Tool) {
+		fwd++
+	}
+	return fwd
 }
 
 // runCompactionCascade executes the ordered compaction tiers:

@@ -577,6 +577,7 @@ func reconstructMessages(entries []tx.SessionEntry) []*schema.Message {
 	}
 
 	msgs := make([]*schema.Message, 0, len(entries)-startIdx)
+	seenCallIDs := make(map[string]struct{})
 	for _, e := range entries[startIdx:] {
 		switch e.Kind {
 		case "compaction":
@@ -594,6 +595,9 @@ func reconstructMessages(entries []tx.SessionEntry) []*schema.Message {
 		case "assistant":
 			var tcs []schema.ToolCall
 			for _, r := range e.ToolCalls {
+				if id := strings.TrimSpace(r.ID); id != "" {
+					seenCallIDs[id] = struct{}{}
+				}
 				tcs = append(tcs, schema.ToolCall{
 					ID:       r.ID,
 					Type:     r.Type,
@@ -604,6 +608,13 @@ func reconstructMessages(entries []tx.SessionEntry) []*schema.Message {
 			msg.ReasoningContent = e.Reasoning
 			msgs = append(msgs, msg)
 		case "tool":
+			callID := strings.TrimSpace(e.ToolCallID)
+			if callID == "" {
+				continue
+			}
+			if _, ok := seenCallIDs[callID]; !ok {
+				continue
+			}
 			msgs = append(msgs, &schema.Message{
 				Role:       schema.Tool,
 				ToolCallID: e.ToolCallID,
@@ -618,10 +629,28 @@ func reconstructMessages(entries []tx.SessionEntry) []*schema.Message {
 			case "user":
 				msgs = append(msgs, schema.UserMessage(e.Content))
 			case "assistant":
-				msgs = append(msgs, schema.AssistantMessage(e.Content, nil))
+				var tcs []schema.ToolCall
+				for _, r := range e.ToolCalls {
+					if id := strings.TrimSpace(r.ID); id != "" {
+						seenCallIDs[id] = struct{}{}
+					}
+					tcs = append(tcs, schema.ToolCall{
+						ID:       r.ID,
+						Type:     r.Type,
+						Function: schema.FunctionCall{Name: r.Name, Arguments: r.Arguments},
+					})
+				}
+				msgs = append(msgs, schema.AssistantMessage(e.Content, tcs))
 			case "system":
 				msgs = append(msgs, schema.SystemMessage(e.Content))
 			case "tool":
+				callID := strings.TrimSpace(e.ToolCallID)
+				if callID == "" {
+					continue
+				}
+				if _, ok := seenCallIDs[callID]; !ok {
+					continue
+				}
 				msgs = append(msgs, &schema.Message{Role: schema.Tool, ToolCallID: e.ToolCallID, ToolName: e.ToolName, Content: e.Content})
 			}
 		}

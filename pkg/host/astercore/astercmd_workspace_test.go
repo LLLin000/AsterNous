@@ -262,3 +262,75 @@ func TestBuiltinWorkspaceReads(t *testing.T) {
 		t.Fatalf("unexpected vault://index output:\n%s", idxJSON)
 	}
 }
+
+func TestCamelCasePantryJSONLZeroStrippedFields(t *testing.T) {
+	dir := t.TempDir()
+	metaDir := filepath.Join(dir, ".asterlab")
+	if err := os.MkdirAll(metaDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	in5Days := time.Now().AddDate(0, 0, 5).Format("2006-01-02")
+
+	lines := strings.Join([]string{
+		`{"type":"schema","version":2}`,
+		`{"type":"reagent","id":"reag-1","labelCode":"PN-012","projectId":"proj-1","name":"Anti-CD31 Rabbit","location":"-20C Freezer","purchasedOn":"2026-01-10","openedOn":"2026-02-01","shelfLifeDays":365,"openedShelfLifeDays":90,"exhausted":false,"revision":4,"createdAt":"2026-01-10T08:00:00Z","updatedAt":"2026-03-01T12:00:00Z","meta":{"catalogNo":"ab28364","lotNo":"GR3456-1","remainingQty":15,"qtyUnit":"uL","lowStockThreshold":20,"boxId":"B-01","boxSlot":"A1","boxSlots":["A1","A2"],"expiresOn":"` + in5Days + `","notes":"Aliquot at -20C"}}`,
+		`{"type":"meta","id":"reag-1","meta":{"catalogNo":"ab28364","lotNo":"GR3456-1","remainingQty":12,"qtyUnit":"uL","lowStockThreshold":20,"boxId":"B-01","boxSlot":"A2","expiresOn":"` + in5Days + `","notes":"Updated after dispense"}}`,
+		`{"type":"box","id":"B-01","name":"Cryo Box 1","kind":"cryo_9x9","zoneKey":"-80C","shelfPos":"Rack 2 / Shelf 3","rows":9,"cols":9,"notes":"Primary Abs"}`,
+		`{"type":"vivarium","id":"viv-1","name":"C57BL/6J Cohort A","cageCode":"C-104","species":"mouse","strain":"C57BL/6J","genotype":"WT","maleCount":3,"femaleCount":2,"facilityGrade":"SPF","room":"Room 204","rackPos":"Rack B / Row 2","dob":"2026-10-01","arrivedOn":"2026-10-28","quarantineDays":7,"weightG":23.4,"iacucNo":"IACUC-2026-08","iacucExpiresOn":"` + in5Days + `","vendor":"Jackson","certNo":"CERT-99","idMethod":"ear_notch","animalIds":"1,2,3,4,5","status":"active","experimentRef":"exp-01.asterml","healthNotes":"Healthy","updatedAt":"2026-12-20T09:00:00Z"}`,
+	}, "\n") + "\n"
+	if err := os.WriteFile(filepath.Join(metaDir, "pantry.jsonl"), []byte(lines), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	reagents, boxes, vivs, err := loadPantryJSONL(dir)
+	if err != nil {
+		t.Fatalf("loadPantryJSONL: %v", err)
+	}
+	if len(reagents) != 1 || len(boxes) != 1 || len(vivs) != 1 {
+		t.Fatalf("expected 1 reagent, 1 box, 1 vivarium; got %d, %d, %d", len(reagents), len(boxes), len(vivs))
+	}
+
+	r := reagents[0]
+	if r.LabelCode != "PN-012" || r.PurchasedOn != "2026-01-10" || r.OpenedOn != "2026-02-01" ||
+		r.ShelfLifeDays == nil || *r.ShelfLifeDays != 365 ||
+		r.UpdatedAt != "2026-03-01T12:00:00Z" ||
+		r.CatalogNumber != "ab28364" || r.LotNumber != "GR3456-1" ||
+		r.RemainingQty != 12 || r.QtyUnit != "uL" ||
+		r.BoxID != "B-01" || r.BoxSlot != "A2" ||
+		r.ExpiresOn != in5Days || r.Notes != "Updated after dispense" {
+		t.Fatalf("camelCase reagent fields stripped or mismatched: %+v", r)
+	}
+
+	b := boxes[0]
+	if b.ID != "B-01" || b.ZoneKey != "-80C" || b.ShelfPos != "Rack 2 / Shelf 3" || b.Rows != 9 || b.Cols != 9 || b.Notes != "Primary Abs" {
+		t.Fatalf("camelCase box fields stripped or mismatched: %+v", b)
+	}
+
+	v := vivs[0]
+	if v.CageCode != "C-104" || v.MaleCount != 3 || v.FemaleCount != 2 || v.RackPos != "Rack B / Row 2" ||
+		v.IACUCExpiresOn != in5Days || v.WeightG != 23.4 || v.Room != "Room 204" || v.UpdatedAt != "2026-12-20T09:00:00Z" {
+		t.Fatalf("camelCase vivarium fields stripped or mismatched: %+v", v)
+	}
+
+	// Verify canonical read URIs work against real camelCase data
+	itemJSON, err := ReadBuiltinWorkspace(dir, "pantry://item/PN-012", "", 0, 0)
+	if err != nil || !strings.Contains(itemJSON, "ab28364") || !strings.Contains(itemJSON, "GR3456-1") {
+		t.Fatalf("pantry://item/PN-012 failed: err=%v json=%s", err, itemJSON)
+	}
+	boxJSON, err := ReadBuiltinWorkspace(dir, "pantry://box/B-01", "", 0, 0)
+	if err != nil || !strings.Contains(boxJSON, "Rack 2 / Shelf 3") {
+		t.Fatalf("pantry://box/B-01 failed: err=%v json=%s", err, boxJSON)
+	}
+	cageJSON, err := ReadBuiltinWorkspace(dir, "vivarium://cage/C-104", "", 0, 0)
+	if err != nil || !strings.Contains(cageJSON, `"male_count": 3`) || !strings.Contains(cageJSON, `"rack_pos": "Rack B / Row 2"`) {
+		t.Fatalf("vivarium://cage/C-104 failed: err=%v json=%s", err, cageJSON)
+	}
+	lowJSON, err := ReadBuiltinWorkspace(dir, "pantry://low", "", 0, 0)
+	if err != nil || !strings.Contains(lowJSON, "Anti-CD31 Rabbit") {
+		t.Fatalf("pantry://low on camelCase record failed: err=%v json=%s", err, lowJSON)
+	}
+	alertsJSON, err := ReadBuiltinWorkspace(dir, "vivarium://alerts", "", 0, 0)
+	if err != nil || !strings.Contains(alertsJSON, "C-104") {
+		t.Fatalf("vivarium://alerts on camelCase record failed: err=%v json=%s", err, alertsJSON)
+	}
+}

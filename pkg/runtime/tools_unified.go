@@ -69,14 +69,14 @@ func (s *AgentStore) ListIDs() []string {
 	return out
 }
 
-// buildUnifiedTools constructs the converged OMP-inspired 4+1 minimal
-// scientific tool surface:
+// buildUnifiedTools constructs the converged 6 minimal scientific primitives:
 //
-//  1. read     (unified URI namespace via SchemeRegistry: asterml/obj/ledger/vault/pantry/vivarium/calendar/timer/run/labguide/gallery/krt/app/cfg/skill/source/capability/agent/cmd/doi/pmid/pmc/mcp/rrid/pubchem/reagent/scheme/https)
-//  2. edit     (symmetric URI mutations governed by SchemeRegistry + HarnessGate + post-write SciGraph diagnostics)
-//  3. eval     (desktop native Python/R/Shell under ApprovalMode with seamless pure-Go goja JS fallback; mobile pure-Go goja JS only; side-channel media artifact discovery)
-//  4. delegate (first-class read-only subagent reusing runLoop)
-//  5. ask_user (structured human-in-the-loop confirmation/choice card)
+//  1. read     (pure URL read via SchemeRegistry: asterml/obj/ledger/vault/pantry/vivarium/calendar/timer/run/labguide/gallery/krt/ui/app/cfg/help/skill/source/capability/agent/cmd/doi/pmid/pmc/mcp/rrid/pubchem/reagent/scheme/https)
+//  2. edit     (atomic .asterml document & ledger mutations + backward-compatible legacy workspace URI edits)
+//  3. act      (domain-scoped app & workspace control across vivarium, pantry, calendar, gallery, krt, timer, run, vault, ui, cfg)
+//  4. eval     (desktop native Python/R/Shell under ApprovalMode with seamless pure-Go goja JS fallback; mobile pure-Go goja JS only; side-channel media artifact discovery)
+//  5. delegate (first-class read-only subagent reusing runLoop)
+//  6. ask_user (structured human-in-the-loop confirmation/choice card)
 //
 // Legacy 75-param `compute` and 10.8 KB 69-component `viz` JSON DSL tools are
 // retired from the LLM tool surface to eliminate cold-prefix prompt tax and
@@ -106,7 +106,7 @@ func buildUnifiedTools(h *ScientificHarness, cfg HarnessConfig, effectiveHost *h
 
 	readInfo, _ := readTool.Info(context.Background())
 	if readInfo != nil {
-		readInfo.Desc = "Unified read over ALL AsterLab URIs (symmetric with edit): asterml://current/{raw|objects|graph|schedule|assess|outline}, obj://<id|?q=...>, ledger://{current|open_questions|decisions|evidence|constraints|facts}, vault://{relpath|index}, pantry://..., vivarium://..., calendar://..., timer://..., run://..., labguide://..., gallery://..., krt://..., app://..., cfg://..., reagent://..., skill://{index|<name>}, agent://<id>, cmd://{list|describe/<id>}, capability://search?q=..., scheme://index, source://search/{web|lit}?q=..., doi://..., pmid://..., pmc://..., rrid://..., pubchem://..., mcp://..., https://..."
+		readInfo.Desc = "Unified pure-URL read over ALL AsterLab URIs: asterml://current/{raw|objects|graph|schedule|assess|outline}, obj://<id|?q=...>, ledger://{current|open_questions|decisions|evidence|constraints|facts}, vault://{relpath|index}, vivarium://..., pantry://..., calendar://..., timer://..., run://..., labguide://..., gallery://..., krt://..., ui://..., app://..., cfg://..., help://actions[/<domain>], reagent://..., skill://{index|<name>}, agent://<id>, cmd://{list|describe/<id>}, capability://search?q=..., scheme://index, source://search/{web|lit}?q=..., doi://..., pmid://..., pmc://..., rrid://..., pubchem://..., mcp://..., https://..."
 	}
 
 	editInfo := unifiedEditToolInfo()
@@ -121,6 +121,7 @@ func buildUnifiedTools(h *ScientificHarness, cfg HarnessConfig, effectiveHost *h
 			},
 		},
 		buildUnifiedEditTool(h, editTool, editInfo, cfg),
+		buildActTool(effectiveHost.Workspace),
 		buildEvalTool(cfg),
 		buildDelegateTool(h, cfg, readTool),
 		buildAskUserTool(cfg.AskUserHandler),

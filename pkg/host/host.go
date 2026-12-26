@@ -8,6 +8,7 @@
 package host
 
 import (
+	"context"
 	"encoding/json"
 
 	"github.com/LLLin000/AsterNous/pkg/tx"
@@ -96,6 +97,47 @@ type WorkspaceHost interface {
 type WorkspaceMutateHost interface {
 	PrepareWorkspaceEdit(uri string, argsJSON string) (diffPreview string, autoApprove bool, err error)
 	CommitWorkspaceEdit(uri string, argsJSON string) (string, error)
+}
+
+// ActionRequest represents a domain-scoped application control request
+// dispatched through the `act(action, target, params)` primitive.
+type ActionRequest struct {
+	Action string         `json:"action"`
+	Target string         `json:"target"`
+	Params map[string]any `json:"params,omitempty"`
+}
+
+// WorkspaceEditPrepared is the pure-JSON prepared state returned by
+// WorkspaceActionHost.PrepareWorkspaceAction for human preview & checkpointing
+// before CommitWorkspaceAction executes.
+type WorkspaceEditPrepared struct {
+	Action          string         `json:"action"`
+	Target          string         `json:"target,omitempty"`
+	Summary         string         `json:"summary,omitempty"`
+	DiffPreview     string         `json:"diff_preview,omitempty"`
+	AutoApprove     bool           `json:"auto_approve,omitempty"`
+	RequireApproval bool           `json:"require_approval,omitempty"`
+	Payload         map[string]any `json:"payload,omitempty"`
+	Token           string         `json:"token,omitempty"`
+}
+
+// WorkspaceEditResult is the structured JSON outcome returned by
+// WorkspaceActionHost.CommitWorkspaceAction.
+type WorkspaceEditResult struct {
+	OK          bool           `json:"ok"`
+	Action      string         `json:"action"`
+	Target      string         `json:"target,omitempty"`
+	Summary     string         `json:"summary,omitempty"`
+	AffectedIDs []string       `json:"affected_ids,omitempty"`
+	Data        map[string]any `json:"data,omitempty"`
+	Warnings    []string       `json:"warnings,omitempty"`
+}
+
+// WorkspaceActionHost is an additive optional WorkspaceHost extension providing
+// two-phase prepare/commit execution for domain-scoped `act(...)` actions.
+type WorkspaceActionHost interface {
+	PrepareWorkspaceAction(ctx context.Context, req ActionRequest) (*WorkspaceEditPrepared, error)
+	CommitWorkspaceAction(ctx context.Context, prepared *WorkspaceEditPrepared) (*WorkspaceEditResult, error)
 }
 
 // Host bundles the capability interfaces injected into the core.

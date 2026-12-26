@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"slices"
 	"strings"
-	"time"
 
 	"github.com/LLLin000/AsterCore/vizui/chatfence"
 	"github.com/LLLin000/AsterUI/agent"
@@ -16,7 +15,6 @@ import (
 	"github.com/LLLin000/AsterUI/tokens"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
-	"github.com/egoist/mygo/ui/editor"
 	"github.com/egoist/mygo/ui/markdown"
 
 	asternous "github.com/LLLin000/AsterNous"
@@ -35,6 +33,7 @@ type ChatCallbacks struct {
 	OnSwitchSession func(sessionID string)
 	OnInsertAsterML func(asterml string)
 	OnZoomSVG       func(svgSource string)
+	OnAct           func(action, targetURI string, params map[string]any)
 	StaticOrb       bool
 }
 
@@ -56,8 +55,8 @@ var defaultStarters = []agent.StarterPrompt{
 // RenderChat renders the calm Tern-OMP Scientific Harness conversation canvas:
 // crisp session header + ModeLab badge, Ledger strip, ScrollView feed with
 // ThinkingPill, Work Fold, GroupedReadRow, ActionReceiptRow, SubagentCard (cap 4),
-// Compaction Divider, DraftWidget cards, 500ms-armed ApprovalCard, Floating
-// Composer Island, and active Overlay Sheet dispatcher.
+// Compaction Divider, DraftWidget cards, inline diff preview figures, Floating
+// Composer Island with 500ms-armed Action Dock, and active Overlay Sheet dispatcher.
 func RenderChat(store *ChatStore, cb ChatCallbacks) ui.Element {
 	tok := components.Tokens()
 	if cb.OnInsertAsterML != nil {
@@ -70,6 +69,7 @@ func RenderChat(store *ChatStore, cb ChatCallbacks) ui.Element {
 		Tokens:          tok,
 		OnInsertAsterML: cb.OnInsertAsterML,
 		OnZoomSVG:       cb.OnZoomSVG,
+		OnAct:           cb.OnAct,
 		OnOpenLink: func(dest string) {
 			if cb.OnOpenCitation != nil {
 				cb.OnOpenCitation(agent.CitationItem{
@@ -141,21 +141,6 @@ func RenderChat(store *ChatStore, cb ChatCallbacks) ui.Element {
 										Markdown:       mdOpts,
 										StaticOrb:      cb.StaticOrb,
 										OnOpenCitation: cb.OnOpenCitation,
-										OnApprove: func(sp agent.ApprovalSpec) {
-											if !store.IsApprovalArmed(sp.InterruptID, time.Now()) {
-												return
-											}
-											if cb.OnApprove != nil {
-												cb.OnApprove(sp.InterruptID, true)
-											}
-											store.ClearApproval(sp.InterruptID)
-										},
-										OnDecline: func(sp agent.ApprovalSpec) {
-											if cb.OnApprove != nil {
-												cb.OnApprove(sp.InterruptID, false)
-											}
-											store.ClearApproval(sp.InterruptID)
-										},
 									})
 								})
 							})
@@ -478,33 +463,17 @@ func renderAssistantTurnZH(tok tokens.Tokens, turn *agent.TurnModel, ext *TurnEx
 				})
 			})
 
-			hasApproval := ui.NewMemo(func() bool {
-				return isRevealed.Get() && turn.Approval.Get() != nil
+			hasPendingDiff := ui.NewMemo(func() bool {
+				if !isRevealed.Get() {
+					return false
+				}
+				spec := turn.Approval.Get()
+				return spec != nil && spec.URI != askUserPromptURI && strings.TrimSpace(spec.DiffPreview) != ""
 			})
-			ui.Show(hasApproval, func() {
+			ui.Show(hasPendingDiff, func() {
 				ui.Dynamic(func() {
 					if spec := turn.Approval.Get(); spec != nil {
-						sp := *spec
-						renderApprovalCardZH(tok, sp, store, func() {
-							if opts.OnApprove != nil {
-								opts.OnApprove(sp)
-							}
-						}, func() {
-							if store.Hooks.OnApproveSession != nil {
-								if !store.IsApprovalArmed(sp.InterruptID, time.Now()) {
-									return
-								}
-								store.Hooks.OnApproveSession(sp.InterruptID)
-								return
-							}
-							if opts.OnApprove != nil {
-								opts.OnApprove(sp)
-							}
-						}, func() {
-							if opts.OnDecline != nil {
-								opts.OnDecline(sp)
-							}
-						})
+						renderPendingDiffPreviewZH(tok, *spec)
 					}
 				})
 			})
@@ -1214,195 +1183,43 @@ func renderActivityGlyphZH(tok tokens.Tokens, st agent.ActivityStatus) {
 	}
 }
 
-func renderApprovalCardZH(tok tokens.Tokens, spec agent.ApprovalSpec, store *ChatStore, onApproveOnce, onApproveSession, onDenyAndSteer func()) {
-	touchHeightAttr := s.Dynamic(func() s.Attr {
-		touchH := float32(tok.ButtonHeight)
-		if store.MobilePreview != nil && store.MobilePreview.Get() && float32(tok.Spacing48)-float32(tok.Spacing4) > touchH {
-			touchH = float32(tok.Spacing48) - float32(tok.Spacing4)
-		}
-		return s.MinHeight(touchH)
-	})
+const askUserPromptURI = "ask_user://prompt"
+
+func renderPendingDiffPreviewZH(tok tokens.Tokens, spec agent.ApprovalSpec) {
+	if spec.URI == askUserPromptURI || strings.TrimSpace(spec.DiffPreview) == "" {
+		return
+	}
 	ui.Column().Style(
-		craft.ElevationStyle(tok, craft.LevelCard),
 		s.Width(s.Fill),
 		s.NoShrink(true),
-		s.Radius(float32(tok.PanelRadius)),
-		s.BorderWidth(1),
-		s.BorderColor(tok.Line2),
-		s.Padding(float32(tok.Spacing12)),
-		s.Gap(float32(tok.Spacing8)),
+		s.Gap(float32(tok.Spacing4)),
 	).Children(func() {
 		ui.Row().Style(
 			s.Width(s.Fill),
 			s.Align(s.Center),
 			s.Justify(s.Start),
 			s.Gap(float32(tok.Spacing8)),
+			s.Padding(0, float32(tok.Spacing4)),
 		).Children(func() {
-			components.IconBoxSized(lucide.FileDiff(), tok.IconSm, tok.Text)
-			ui.Text("文档修改确认").Style(
-				s.FontSize(float32(tok.TextBody)),
-				s.FontWeight(s.Semibold),
-				s.TextColor(tok.Text),
+			components.IconBoxSized(lucide.FileDiff(), tok.IconSm, tok.TextMuted)
+			ui.Text("变更预览").Style(
+				s.FontSize(float32(tok.TextMeta)),
+				s.FontWeight(s.Medium),
+				s.TextColor(tok.TextMuted),
 				s.SingleLine(true),
+				s.NoShrink(true),
 			)
-			if spec.URI != "" {
-				ui.Text(spec.URI).Style(
+			if uri := strings.TrimSpace(spec.URI); uri != "" {
+				ui.Text(uri).Style(
 					s.FontSize(float32(tok.TextMeta)),
-					s.TextColor(tok.TextMuted),
+					s.TextColor(tok.TextPlaceholder),
 					s.SingleLine(true),
 					s.Ellipsis("…"),
+					s.MinWidth(0),
 				)
 			}
 		})
-
-		if spec.ModeLab {
-			ui.Row().Style(
-				s.Width(s.Fill),
-				s.Align(s.Center),
-				s.Gap(float32(tok.Spacing8)),
-				s.Padding(float32(tok.Spacing8), float32(tok.Spacing12)),
-				s.Background(tok.InfoBg),
-				s.BorderWidth(0),
-				s.Radius(float32(tok.ControlRadius)),
-			).Children(func() {
-				components.IconBoxSized(lucide.ShieldAlert(), tok.IconSm, tok.InfoText)
-				ui.Text("实验执行中，方案已锁定只读").Style(
-					s.FontSize(float32(tok.TextMeta)),
-					s.TextColor(tok.InfoText),
-				)
-			})
-		}
-
-		if strings.TrimSpace(spec.DiffPreview) != "" {
-			renderSemanticDiffZH(tok, spec.DiffPreview)
-		}
-
-		components.HairlineDivider()
-
-		ui.Row().Style(
-			s.Width(s.Fill),
-			s.Wrap(true),
-			s.Align(s.Center),
-			s.Justify(s.End),
-			s.Gap(float32(tok.Spacing8)),
-		).Children(func() {
-			components.ButtonWith("拒绝并纠偏", components.ButtonOptions{
-				Variant: components.ButtonGhost,
-			}).Style(touchHeightAttr, s.Radius(float32(tok.ControlRadius))).OnClick(onDenyAndSteer)
-
-			sessionBtn := components.ButtonWith("本会话允许", components.ButtonOptions{
-				Variant: components.ButtonSecondary,
-			}).Style(touchHeightAttr, s.Radius(float32(tok.ControlRadius))).OnClick(onApproveSession)
-
-			onceBtn := components.ButtonWith("批准一次", components.ButtonOptions{
-				Variant: components.ButtonPrimary,
-			}).Style(touchHeightAttr, s.Radius(float32(tok.ControlRadius))).OnClick(onApproveOnce)
-
-			if spec.ModeLab {
-				sessionBtn.Disabled(true)
-				onceBtn.Disabled(true)
-			}
-		})
-	})
-}
-
-func extractDiffOldNew(diff string) (oldText, newText string, ok bool) {
-	lines := strings.Split(strings.TrimRight(diff, "\r\n"), "\n")
-	var oldLines, newLines []string
-	hasChange := false
-	for _, ln := range lines {
-		switch {
-		case strings.HasPrefix(ln, "diff --git "),
-			strings.HasPrefix(ln, "index "),
-			strings.HasPrefix(ln, "--- "),
-			strings.HasPrefix(ln, "+++ "),
-			strings.HasPrefix(ln, "@@"),
-			strings.HasPrefix(ln, `\ No newline`):
-			continue
-		case strings.HasPrefix(ln, "-"):
-			oldLines = append(oldLines, ln[1:])
-			hasChange = true
-		case strings.HasPrefix(ln, "+"):
-			newLines = append(newLines, ln[1:])
-			hasChange = true
-		case strings.HasPrefix(ln, " "):
-			oldLines = append(oldLines, ln[1:])
-			newLines = append(newLines, ln[1:])
-		default:
-			oldLines = append(oldLines, ln)
-			newLines = append(newLines, ln)
-		}
-	}
-	if !hasChange {
-		return "", "", false
-	}
-	return strings.Join(oldLines, "\n"), strings.Join(newLines, "\n"), true
-}
-
-func renderSemanticDiffZH(tok tokens.Tokens, diff string) {
-	var ds *editor.DiffState
-	if files, err := editor.ParsePatch(diff); err == nil && len(files) > 0 && len(files[0].Hunks) > 0 {
-		ds = &editor.DiffState{
-			Layout:       editor.DiffUnified,
-			Indicators:   editor.DiffClassic,
-			FitContent:   true,
-			Wrap:         true,
-			NoScrollbars: true,
-			NoCaretFind:  true,
-			Font:         editor.Font{Size: float32(tok.TextMeta)},
-		}
-		ds.SetPatch(files[0])
-	} else if oldText, newText, ok := extractDiffOldNew(diff); ok {
-		ds = &editor.DiffState{
-			Old:             editor.NewBuffer(oldText),
-			New:             editor.NewBuffer(newText),
-			Layout:          editor.DiffUnified,
-			Indicators:      editor.DiffClassic,
-			FitContent:      true,
-			Wrap:            true,
-			NoScrollbars:    true,
-			NoCaretFind:     true,
-			ExpandUnchanged: true,
-			Font:            editor.Font{Size: float32(tok.TextMeta)},
-		}
-	}
-
-	if ds != nil {
-		ui.Box().Style(
-			s.Width(s.Fill),
-			s.Background(tok.CodeBg),
-			s.Radius(float32(tok.ControlRadius)),
-			s.BorderWidth(1),
-			s.BorderColor(tok.Line1),
-			s.Overflow(s.Clip),
-		).Children(func() {
-			editor.DiffView(ds).Style(s.Width(s.Fill))
-		})
-		return
-	}
-
-	lines := strings.Split(strings.TrimRight(diff, "\r\n"), "\n")
-	diffPadY := float32(tok.Spacing4) * 0.25
-	ui.Column().Style(
-		s.Width(s.Fill),
-		s.Background(tok.CodeBg),
-		s.Radius(float32(tok.ControlRadius)),
-		s.BorderWidth(1),
-		s.BorderColor(tok.Line1),
-		s.Padding(float32(tok.Spacing8)),
-		s.Gap(2),
-	).Children(func() {
-		for _, ln := range lines {
-			ui.Box().Style(
-				s.Width(s.Fill),
-				s.Padding(diffPadY, float32(tok.Spacing8)),
-			).Children(func() {
-				ui.Text(ln).Style(
-					s.FontSize(float32(tok.TextMeta)),
-					s.TextColor(tok.TextMuted),
-				)
-			})
-		}
+		chatfence.RenderDiffBlock(tok, spec.DiffPreview)
 	})
 }
 

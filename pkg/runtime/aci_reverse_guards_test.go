@@ -215,8 +215,8 @@ func TestB3FiveMandatoryReverseGuards(t *testing.T) {
 		if _, err := sess.Send(ctx, "Run serial dilution", ""); err != nil {
 			t.Fatalf("Send with nil NL advisor failed: %v", err)
 		}
-		if len(toolSet) != 5 {
-			t.Fatalf("expected all 5 converged primitives with nil NL advisor, got %d: %v", len(toolSet), toolSet)
+		if len(toolSet) != 6 {
+			t.Fatalf("expected all 6 converged primitives with nil NL advisor, got %d: %v", len(toolSet), toolSet)
 		}
 		for _, retired := range []string{"calc", "compute", "viz"} {
 			if toolSet[retired] {
@@ -275,8 +275,8 @@ func TestB3FiveMandatoryReverseGuards(t *testing.T) {
 		strong := collectToolMap(runtime.ACINLRouter, "claude-opus-4-1")
 		small := collectToolMap(runtime.ACINLRouter, "qwen3:1.7b")
 
-		if len(armB) != 5 {
-			t.Fatalf("expected 5 unified primitives in Arm B, got %d: %v", len(armB), armB)
+		if len(armB) != 6 {
+			t.Fatalf("expected 6 unified primitives in Arm B, got %d: %v", len(armB), armB)
 		}
 		if !reflect.DeepEqual(armU, armB) || !reflect.DeepEqual(armB, armC) || !reflect.DeepEqual(armB, armD) {
 			t.Fatal("tool set or descriptions diverged across Unified/B/C/D")

@@ -301,6 +301,11 @@ func (t *ReadTool) InvokableRun(ctx context.Context, argsJSON string, _ ...tool.
 		return out, t.Telemetry.record("read", argsJSON, start, nil)
 	}
 
+	if strings.HasPrefix(req.URI, "help://") {
+		out, err := renderHelpActionsURI(req.URI)
+		return out, t.Telemetry.record("read", argsJSON, start, err)
+	}
+
 	if strings.HasPrefix(req.URI, "cmd://") ||
 		strings.HasPrefix(req.URI, "calendar://") ||
 		strings.HasPrefix(req.URI, "pantry://") ||
@@ -310,6 +315,7 @@ func (t *ReadTool) InvokableRun(ctx context.Context, argsJSON string, _ ...tool.
 		strings.HasPrefix(req.URI, "gallery://") ||
 		strings.HasPrefix(req.URI, "cfg://") ||
 		strings.HasPrefix(req.URI, "app://") ||
+		strings.HasPrefix(req.URI, "ui://") ||
 		strings.HasPrefix(req.URI, "run://") ||
 		strings.HasPrefix(req.URI, "labguide://") ||
 		req.URI == "vault://index" ||

@@ -1,8 +1,10 @@
 package ui
 
 import (
+	"encoding/json"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/LLLin000/AsterUI/agent"
 	"github.com/LLLin000/AsterUI/components"
@@ -48,16 +50,29 @@ func renderComposer(tok tokens.Tokens, store *ChatStore, cb ChatCallbacks, mobil
 		return len(store.AttachmentChips.Get()) > 0
 	}
 
-	pendingApprovalID := func() string {
+	activeApproval := ui.NewMemo(func() activeApprovalState {
+		turns := store.Turns.Get()
+		for i := len(turns) - 1; i >= 0; i-- {
+			if t := turns[i]; t != nil {
+				if ap := t.Approval.Get(); ap != nil {
+					return activeApprovalState{has: true, spec: *ap}
+				}
+			}
+		}
+		return activeApprovalState{}
+	})
+
+	pendingApprovalPeek := func() *agent.ApprovalSpec {
 		turns := store.Turns.Peek()
 		for i := len(turns) - 1; i >= 0; i-- {
 			if t := turns[i]; t != nil {
 				if ap := t.Approval.Peek(); ap != nil {
-					return ap.InterruptID
+					cp := *ap
+					return &cp
 				}
 			}
 		}
-		return ""
+		return nil
 	}
 
 	queueFollowUp := func() {
@@ -87,13 +102,15 @@ func renderComposer(tok tokens.Tokens, store *ChatStore, cb ChatCallbacks, mobil
 			store.Input.Set("")
 			return
 		}
-		// Deny-and-steer when an approval card is pending and user types feedback.
-		if apID := pendingApprovalID(); apID != "" && txt != "" {
+		// Deny-and-steer (or custom ask_user reply) when an approval/prompt is pending.
+		if ap := pendingApprovalPeek(); ap != nil && txt != "" {
 			if store.Hooks.OnDenyAndSteer != nil {
-				store.Hooks.OnDenyAndSteer(apID, txt)
-			} else if cb.OnApprove != nil {
-				cb.OnApprove(apID, false)
-				store.ClearApproval(apID)
+				store.Hooks.OnDenyAndSteer(ap.InterruptID, txt)
+			} else {
+				if cb.OnApprove != nil {
+					cb.OnApprove(ap.InterruptID, ap.URI == askUserPromptURI)
+				}
+				store.ClearApproval(ap.InterruptID)
 				if cb.OnSteer != nil {
 					cb.OnSteer(txt)
 				}
@@ -138,15 +155,16 @@ func renderComposer(tok tokens.Tokens, store *ChatStore, cb ChatCallbacks, mobil
 		// 4. Drop-up `/` command & `@` role autocomplete popover.
 		renderSlashPopover(tok, store, cb, isMobile)
 
-		// 5. Floating Composer Card with 1px->2px real-window top-edge context meter.
+		// 5. Floating Composer Card with 1px->2px real-window top-edge context meter
+		//    and integrated Obsidian-calm Action Dock (Approval / ask_user).
 		composerBox := tokens.ApplyComposerFrost(ui.Column(), tok).Style(
 			s.Position(s.Relative),
 			s.Width(s.Fill),
 			s.NoShrink(true),
 			s.FocusWithin(s.BorderColor(tok.Line4)),
 			ui.Animate(&ui.Transition{Animation: motion.Effective(motion.Micro), Colors: true}),
-			s.Padding(float32(tok.Spacing8), float32(tok.Spacing12)),
-			s.Gap(float32(tok.Spacing4)),
+			s.Padding(0),
+			s.Gap(0),
 			s.Overflow(s.Clip),
 		)
 
@@ -154,141 +172,568 @@ func renderComposer(tok tokens.Tokens, store *ChatStore, cb ChatCallbacks, mobil
 			// 1px -> 2px Top-Edge Real-Window Context Meter (NO hardcoded 128000!).
 			renderTopEdgeContextMeter(tok, store)
 
-			ui.Show(func() bool { return len(store.AttachmentChips.Get()) > 0 }, func() {
-				renderComposerAttachments(tok, store)
-			})
+			// Integrated Composer Action Dock (Mode A: Approval, Mode B: ask_user).
+			renderComposerActionDock(tok, store, cb, activeApproval, minHeightAttr)
 
-			var ta *ui.TextAreaElement
-			ta = ui.TextArea(store.Input).
-				Lines(1, 8).
-				Placeholder(func() string {
-					if pendingApprovalID() != "" {
-						return "输入修改意见以拒绝并引导重写…"
-					}
-					if store.LearnedHints != nil && store.LearnedHints.Get()["slash"] < 3 {
-						return "输入实验指令，或键入 / 使用命令、@ 切换用途…"
-					}
-					if isMobile() {
-						return "输入实验设计、配液或分析问题…"
-					}
-					return "输入实验设计、配液或文献指令…"
-				}).
-				OnChange(func() {
-					syncSlashAutocomplete(store, store.Input.Peek())
-				}).
-				OnPaste(func(text string) bool {
-					collapsed, _ := store.PasteMaybeCollapse(text)
-					return collapsed
-				}).
-				OnSubmit(send).
-				OnTextKey(func(k ui.TextKey) bool {
-					if k.Key == ui.KeyEscape && store.SlashOpen != nil && store.SlashOpen.Peek() {
-						store.SlashOpen.Set(false)
-						return true
-					}
-					if k.Key != ui.KeyEnter {
-						return false
-					}
-					if ta != nil && ta.Composing() {
-						return false
-					}
-					if k.Mods == ui.Ctrl && store.Streaming.Peek() {
-						queueFollowUp()
-						return true
-					}
-					if k.Mods != 0 {
-						return false
-					}
-					send()
-					return true
-				})
-			ta.Label("实验指令输入")
-			ta.Style(
+			// Composer input + bottom controls bay.
+			ui.Column().Style(
 				s.Width(s.Fill),
-				s.Dynamic(func() s.Attr {
-					inputMinH := float32(tok.Spacing32) + float32(tok.Spacing4)
-					if isMobile() {
-						inputMinH = hitMin()
-					}
-					return s.MinHeight(inputMinH)
-				}),
-				s.Padding(float32(tok.Spacing4), float32(tok.Spacing4)),
-				s.Background(s.Transparent),
-				s.BorderWidth(0),
-				s.FontSize(float32(tok.TextBody)),
-				s.TextColor(tok.Text),
-				s.PlaceholderColor(tok.TextPlaceholder),
-			)
-
-			ui.Row().Style(
-				s.Width(s.Fill),
-				s.Align(s.Center),
-				s.Justify(s.SpaceBetween),
-				s.Gap(float32(tok.Spacing8)),
+				s.Padding(float32(tok.Spacing8), float32(tok.Spacing12)),
+				s.Gap(float32(tok.Spacing4)),
 			).Children(func() {
-				ui.Row().Style(
-					s.Align(s.Center),
-					s.Gap(float32(tok.Spacing4)),
-					s.Shrink(1),
-					s.MinWidth(0),
-				).Children(func() {
-					if cb.OnAttach != nil {
-						components.IconButton(lucide.Paperclip(), "添加附件或图片", components.ButtonGhost).
-							Style(
-								minHitBoxAttr,
-								s.FocusVisible(s.BorderWidth(1), s.BorderColor(tok.Line4)),
-							).
-							OnClick(cb.OnAttach)
-					}
-					renderModelChip(tok, store, minHeightAttr, isMobile)
-					renderEffortRingChip(tok, store.Effort, minHeightAttr, isMobile)
+				ui.Show(func() bool { return len(store.AttachmentChips.Get()) > 0 }, func() {
+					renderComposerAttachments(tok, store)
 				})
 
-				ui.Row().Style(
-					s.Align(s.Center),
-					s.Justify(s.End),
-					s.Gap(float32(tok.Spacing4)),
-					s.NoShrink(true),
-				).Children(func() {
-					// Compact clickable context % chip (remains visible & tappable on mobile!).
-					renderCompactContextChip(tok, store, minHeightAttr)
+				var ta *ui.TextAreaElement
+				ta = ui.TextArea(store.Input).
+					Lines(1, 8).
+					Placeholder(func() string {
+						if st := activeApproval.Get(); st.has {
+							if st.spec.URI == askUserPromptURI {
+								return "或直接输入自定义回复…"
+							}
+							return "输入修改意见将拒绝并引导重写…"
+						}
+						if store.LearnedHints != nil && store.LearnedHints.Get()["slash"] < 3 {
+							return "输入实验指令，或键入 / 使用命令、@ 切换用途…"
+						}
+						if isMobile() {
+							return "输入实验设计、配液或分析问题…"
+						}
+						return "输入实验设计、配液或文献指令…"
+					}).
+					OnChange(func() {
+						syncSlashAutocomplete(store, store.Input.Peek())
+					}).
+					OnPaste(func(text string) bool {
+						collapsed, _ := store.PasteMaybeCollapse(text)
+						return collapsed
+					}).
+					OnSubmit(send).
+					OnTextKey(func(k ui.TextKey) bool {
+						if k.Key == ui.KeyEscape && store.SlashOpen != nil && store.SlashOpen.Peek() {
+							store.SlashOpen.Set(false)
+							return true
+						}
+						if k.Key != ui.KeyEnter {
+							return false
+						}
+						if ta != nil && ta.Composing() {
+							return false
+						}
+						if k.Mods == ui.Ctrl && store.Streaming.Peek() {
+							queueFollowUp()
+							return true
+						}
+						if k.Mods != 0 {
+							return false
+						}
+						send()
+						return true
+					})
+				ta.Label("实验指令输入")
+				ta.Style(
+					s.Width(s.Fill),
+					s.Dynamic(func() s.Attr {
+						inputMinH := float32(tok.Spacing32) + float32(tok.Spacing4)
+						if isMobile() {
+							inputMinH = hitMin()
+						}
+						return s.MinHeight(inputMinH)
+					}),
+					s.Padding(float32(tok.Spacing4), float32(tok.Spacing4)),
+					s.Background(s.Transparent),
+					s.BorderWidth(0),
+					s.FontSize(float32(tok.TextBody)),
+					s.TextColor(tok.Text),
+					s.PlaceholderColor(tok.TextPlaceholder),
+				)
 
-					ui.Show(store.Streaming, func() {
-						ui.Row().Style(
-							s.Align(s.Center),
-							s.Gap(float32(tok.Spacing4)),
-							ui.Animate(&ui.Transition{Animation: motion.Snappy, Opacity: true, Pose: true}),
-						).Children(func() {
-							ui.Show(func() bool { return strings.TrimSpace(store.Input.Get()) != "" }, func() {
-								components.ButtonWith("插话", components.ButtonOptions{
-									Variant: components.ButtonOutline,
-								}).Style(
-									minHeightAttr,
-									s.Radius(float32(tok.ControlRadius)),
-								).OnClick(send)
-								if !isMobile() {
-									components.ButtonWith("排队", components.ButtonOptions{
-										Variant: components.ButtonGhost,
+				ui.Row().Style(
+					s.Width(s.Fill),
+					s.Align(s.Center),
+					s.Justify(s.SpaceBetween),
+					s.Gap(float32(tok.Spacing8)),
+				).Children(func() {
+					ui.Row().Style(
+						s.Align(s.Center),
+						s.Gap(float32(tok.Spacing4)),
+						s.Shrink(1),
+						s.MinWidth(0),
+					).Children(func() {
+						if cb.OnAttach != nil {
+							components.IconButton(lucide.Paperclip(), "添加附件或图片", components.ButtonGhost).
+								Style(
+									minHitBoxAttr,
+									s.FocusVisible(s.BorderWidth(1), s.BorderColor(tok.Line4)),
+								).
+								OnClick(cb.OnAttach)
+						}
+						renderModelChip(tok, store, minHeightAttr, isMobile)
+						renderEffortRingChip(tok, store.Effort, minHeightAttr, isMobile)
+					})
+
+					ui.Row().Style(
+						s.Align(s.Center),
+						s.Justify(s.End),
+						s.Gap(float32(tok.Spacing4)),
+						s.NoShrink(true),
+					).Children(func() {
+						// Compact clickable context % chip (remains visible & tappable on mobile!).
+						renderCompactContextChip(tok, store, minHeightAttr)
+
+						ui.Show(store.Streaming, func() {
+							ui.Row().Style(
+								s.Align(s.Center),
+								s.Gap(float32(tok.Spacing4)),
+								ui.Animate(&ui.Transition{Animation: motion.Snappy, Opacity: true, Pose: true}),
+							).Children(func() {
+								ui.Show(func() bool { return strings.TrimSpace(store.Input.Get()) != "" }, func() {
+									components.ButtonWith("插话", components.ButtonOptions{
+										Variant: components.ButtonOutline,
 									}).Style(
 										minHeightAttr,
 										s.Radius(float32(tok.ControlRadius)),
-									).OnClick(queueFollowUp)
-								}
+									).OnClick(send)
+									if !isMobile() {
+										components.ButtonWith("排队", components.ButtonOptions{
+											Variant: components.ButtonGhost,
+										}).Style(
+											minHeightAttr,
+											s.Radius(float32(tok.ControlRadius)),
+										).OnClick(queueFollowUp)
+									}
+								})
+								composerCircleAction(tok, lucide.Square(), "停止生成", tok.DangerBg, tok.DangerText, hitMin, func() bool { return false }, func() {
+									if cb.OnStop != nil {
+										cb.OnStop()
+									}
+								})
 							})
-							composerCircleAction(tok, lucide.Square(), "停止生成", tok.DangerBg, tok.DangerText, hitMin, func() bool { return false }, func() {
-								if cb.OnStop != nil {
-									cb.OnStop()
-								}
-							})
+						}, func() {
+							composerCircleAction(tok, lucide.ArrowUp(), "发送", tok.Accent, tok.AccentText, hitMin, func() bool {
+								return !hasPayload()
+							}, send)
 						})
-					}, func() {
-						composerCircleAction(tok, lucide.ArrowUp(), "发送", tok.Accent, tok.AccentText, hitMin, func() bool {
-							return !hasPayload()
-						}, send)
 					})
 				})
 			})
 		})
+	})
+}
+
+type activeApprovalState struct {
+	has  bool
+	spec agent.ApprovalSpec
+}
+
+type askUserPromptSpec struct {
+	Question      string   `json:"question"`
+	Options       []string `json:"options"`
+	MultiSelect   bool     `json:"multi_select"`
+	AllowFreeform *bool    `json:"allow_freeform,omitempty"`
+	DefaultValue  string   `json:"default_value"`
+}
+
+func parseAskUserPrompt(raw string) askUserPromptSpec {
+	var p askUserPromptSpec
+	if err := json.Unmarshal([]byte(strings.TrimSpace(raw)), &p); err == nil {
+		p.Question = strings.TrimSpace(p.Question)
+		p.DefaultValue = strings.TrimSpace(p.DefaultValue)
+		if len(p.Options) > 0 {
+			clean := make([]string, 0, len(p.Options))
+			for _, o := range p.Options {
+				if t := strings.TrimSpace(o); t != "" {
+					clean = append(clean, t)
+				}
+			}
+			p.Options = clean
+		}
+	}
+	if p.Question == "" {
+		if t := strings.TrimSpace(raw); t != "" && !strings.HasPrefix(t, "{") {
+			p.Question = t
+		} else {
+			p.Question = "请选择或补充说明"
+		}
+	}
+	return p
+}
+
+func renderComposerActionDock(
+	tok tokens.Tokens,
+	store *ChatStore,
+	cb ChatCallbacks,
+	activeApproval *ui.Memo[activeApprovalState],
+	minHeightAttr s.Attr,
+) {
+	hasApproval := ui.NewMemo(func() bool {
+		return activeApproval.Get().has
+	})
+	ui.Show(hasApproval, func() {
+		ui.Dynamic(func() {
+			st := activeApproval.Get()
+			if !st.has {
+				return
+			}
+			sp := st.spec
+			ui.Column().Style(
+				s.Width(s.Fill),
+				s.NoShrink(true),
+				s.Background(tok.Fill1),
+			).Children(func() {
+				if sp.URI == askUserPromptURI {
+					renderComposerAskUserDock(tok, store, cb, sp, minHeightAttr)
+				} else {
+					renderComposerApprovalDock(tok, store, cb, sp, minHeightAttr)
+				}
+				components.HairlineDivider()
+			})
+		})
+	})
+}
+
+func renderComposerApprovalDock(
+	tok tokens.Tokens,
+	store *ChatStore,
+	cb ChatCallbacks,
+	sp agent.ApprovalSpec,
+	minHeightAttr s.Attr,
+) {
+	onApproveOnce := func() {
+		if sp.ModeLab || !store.IsApprovalArmed(sp.InterruptID, time.Now()) {
+			return
+		}
+		if cb.OnApprove != nil {
+			cb.OnApprove(sp.InterruptID, true)
+		}
+		store.ClearApproval(sp.InterruptID)
+	}
+	onApproveSession := func() {
+		if sp.ModeLab || !store.IsApprovalArmed(sp.InterruptID, time.Now()) {
+			return
+		}
+		if store.Hooks.OnApproveSession != nil {
+			store.Hooks.OnApproveSession(sp.InterruptID)
+			return
+		}
+		if cb.OnApprove != nil {
+			cb.OnApprove(sp.InterruptID, true)
+		}
+		store.ClearApproval(sp.InterruptID)
+	}
+	onDeny := func() {
+		if cb.OnApprove != nil {
+			cb.OnApprove(sp.InterruptID, false)
+		}
+		store.ClearApproval(sp.InterruptID)
+	}
+
+	ui.Row().Style(
+		s.Width(s.Fill),
+		s.Wrap(true),
+		s.Align(s.Center),
+		s.Justify(s.SpaceBetween),
+		s.Gap(float32(tok.Spacing8)),
+		s.Padding(float32(tok.Spacing8), float32(tok.Spacing12)),
+	).Children(func() {
+		ui.Row().Style(
+			s.Align(s.Center),
+			s.Gap(float32(tok.Spacing8)),
+			s.Grow(1),
+			s.MinWidth(0),
+		).Children(func() {
+			if sp.ModeLab {
+				components.IconBoxSized(lucide.ShieldAlert(), tok.IconSm, tok.InfoText)
+				ui.Text("实验执行中，方案已锁定只读").Style(
+					s.FontSize(float32(tok.TextMeta)),
+					s.FontWeight(s.Medium),
+					s.TextColor(tok.InfoText),
+					s.SingleLine(true),
+					s.Ellipsis("…"),
+					s.MinWidth(0),
+				)
+			} else {
+				components.IconBoxSized(lucide.FileDiff(), tok.IconSm, tok.TextMuted)
+				ui.Text("等待确认").Style(
+					s.FontSize(float32(tok.TextMeta)),
+					s.FontWeight(s.Semibold),
+					s.TextColor(tok.Text),
+					s.SingleLine(true),
+					s.NoShrink(true),
+				)
+			}
+			if uri := strings.TrimSpace(sp.URI); uri != "" {
+				ui.Box().Style(
+					s.Padding(0, float32(tok.Spacing8)),
+					s.MinHeight(float32(tok.Spacing20)),
+					s.Align(s.Center),
+					s.Justify(s.Center),
+					s.Radius(float32(tok.ControlRadius)),
+					s.Background(tok.Surface),
+					s.BorderWidth(1),
+					s.BorderColor(tok.Line1),
+					s.Shrink(1),
+					s.MinWidth(0),
+				).Children(func() {
+					ui.Text(uri).Style(
+						s.FontSize(float32(tok.TextMeta)),
+						s.TextColor(tok.TextMuted),
+						s.SingleLine(true),
+						s.Ellipsis("…"),
+					)
+				})
+			}
+		})
+
+		ui.Row().Style(
+			s.Align(s.Center),
+			s.Justify(s.End),
+			s.Wrap(true),
+			s.Gap(float32(tok.Spacing8)),
+			s.NoShrink(true),
+		).Children(func() {
+			components.ButtonWith("拒绝并纠偏", components.ButtonOptions{
+				Variant: components.ButtonGhost,
+			}).Style(
+				minHeightAttr,
+				s.Radius(float32(tok.ControlRadius)),
+			).OnClick(onDeny)
+
+			sessionBtn := components.ButtonWith("本会话允许", components.ButtonOptions{
+				Variant: components.ButtonSecondary,
+			}).Style(
+				minHeightAttr,
+				s.Radius(float32(tok.ControlRadius)),
+			).OnClick(onApproveSession)
+
+			onceBtn := components.ButtonWith("批准一次", components.ButtonOptions{
+				Variant: components.ButtonPrimary,
+			}).Style(
+				minHeightAttr,
+				s.Radius(float32(tok.ControlRadius)),
+			).OnClick(onApproveOnce)
+
+			if sp.ModeLab {
+				sessionBtn.Disabled(true)
+				onceBtn.Disabled(true)
+			}
+		})
+	})
+}
+
+func renderComposerAskUserDock(
+	tok tokens.Tokens,
+	store *ChatStore,
+	cb ChatCallbacks,
+	sp agent.ApprovalSpec,
+	minHeightAttr s.Attr,
+) {
+	prompt := parseAskUserPrompt(sp.DiffPreview)
+
+	submitAnswer := func(answer string) {
+		ans := strings.TrimSpace(answer)
+		if ans == "" {
+			return
+		}
+		if store.Hooks.OnDenyAndSteer != nil {
+			store.Hooks.OnDenyAndSteer(sp.InterruptID, ans)
+			return
+		}
+		if cb.OnApprove != nil {
+			cb.OnApprove(sp.InterruptID, true)
+		}
+		store.ClearApproval(sp.InterruptID)
+	}
+
+	onSkip := func() {
+		if cb.OnApprove != nil {
+			cb.OnApprove(sp.InterruptID, false)
+		}
+		store.ClearApproval(sp.InterruptID)
+	}
+
+	ui.Column().Style(
+		s.Width(s.Fill),
+		s.Padding(float32(tok.Spacing8), float32(tok.Spacing12)),
+		s.Gap(float32(tok.Spacing8)),
+	).Children(func() {
+		ui.Row().Style(
+			s.Width(s.Fill),
+			s.Align(s.Center),
+			s.Justify(s.SpaceBetween),
+			s.Gap(float32(tok.Spacing8)),
+		).Children(func() {
+			ui.Row().Style(
+				s.Align(s.Center),
+				s.Gap(float32(tok.Spacing8)),
+				s.Grow(1),
+				s.MinWidth(0),
+			).Children(func() {
+				components.IconBoxSized(lucide.CircleQuestionMark(), tok.IconSm, tok.TextMuted)
+				ui.Text(prompt.Question).Style(
+					s.FontSize(float32(tok.TextData)),
+					s.FontWeight(s.Semibold),
+					s.TextColor(tok.Text),
+					s.Grow(1),
+					s.MinWidth(0),
+				)
+			})
+			components.ButtonWith("跳过", components.ButtonOptions{
+				Variant: components.ButtonGhost,
+			}).Style(
+				minHeightAttr,
+				s.Radius(float32(tok.ControlRadius)),
+				s.NoShrink(true),
+			).OnClick(onSkip)
+		})
+
+		if len(prompt.Options) > 0 {
+			if prompt.MultiSelect {
+				initial := make(map[string]bool)
+				if prompt.DefaultValue != "" {
+					initial[prompt.DefaultValue] = true
+				}
+				selected := ui.NewSignalFunc(initial, nil)
+
+				ui.Row().Style(
+					s.Width(s.Fill),
+					s.Wrap(true),
+					s.Align(s.Center),
+					s.Gap(float32(tok.Spacing8)),
+				).Children(func() {
+					for _, rawOpt := range prompt.Options {
+						opt := rawOpt
+						isSel := func() bool {
+							return selected.Get()[opt]
+						}
+						ui.ButtonBase().
+							Label(opt).
+							Style(
+								motion.TactilePress(),
+								ui.Animate(&ui.Transition{Animation: motion.Effective(motion.Micro), Colors: true}),
+								s.Direction(s.Horizontal),
+								s.Align(s.Center),
+								s.Justify(s.Center),
+								minHeightAttr,
+								s.Gap(float32(tok.Spacing4)),
+								s.Padding(0, float32(tok.Spacing12)),
+								s.Radius(float32(tok.PillRadius)),
+								s.BorderWidth(1),
+								s.Dynamic(func() s.Attr {
+									if isSel() {
+										return s.Of(s.Background(tok.SelectedRow), s.BorderColor(tok.Line4))
+									}
+									return s.Of(s.Background(tok.Surface), s.BorderColor(tok.Line2))
+								}),
+								s.Hover(s.Background(tok.Elevated), s.BorderColor(tok.Line3)),
+								s.FocusVisible(s.BorderWidth(1), s.BorderColor(tok.Line4)),
+								s.Cursor(s.CursorPointer),
+							).
+							Children(func() {
+								ui.Show(isSel, func() {
+									components.IconBoxSized(lucide.Check(), tok.IconSm, tok.Text)
+								})
+								ui.Text(opt).Style(
+									s.FontSize(float32(tok.TextMeta)),
+									s.Dynamic(func() s.Attr {
+										if isSel() {
+											return s.Of(s.FontWeight(s.Semibold), s.TextColor(tok.Text))
+										}
+										return s.Of(s.FontWeight(s.Medium), s.TextColor(tok.Text))
+									}),
+									s.SingleLine(true),
+								)
+							}).
+							OnClick(func() {
+								cur := selected.Peek()
+								next := make(map[string]bool, len(cur)+1)
+								for k, v := range cur {
+									next[k] = v
+								}
+								if next[opt] {
+									delete(next, opt)
+								} else {
+									next[opt] = true
+								}
+								selected.Set(next)
+							})
+					}
+
+					components.ButtonWith("确认选择", components.ButtonOptions{
+						Variant: components.ButtonPrimary,
+					}).Style(
+						minHeightAttr,
+						s.Radius(float32(tok.PillRadius)),
+					).Disabled(func() bool {
+						return len(selected.Get()) == 0
+					}).OnClick(func() {
+						cur := selected.Peek()
+						var chosen []string
+						for _, opt := range prompt.Options {
+							if cur[opt] {
+								chosen = append(chosen, opt)
+							}
+						}
+						submitAnswer(strings.Join(chosen, "、"))
+					})
+				})
+			} else {
+				ui.Row().Style(
+					s.Width(s.Fill),
+					s.Wrap(true),
+					s.Align(s.Center),
+					s.Gap(float32(tok.Spacing8)),
+				).Children(func() {
+					for _, rawOpt := range prompt.Options {
+						opt := rawOpt
+						isDefault := prompt.DefaultValue != "" && opt == prompt.DefaultValue
+						bg := tok.Surface
+						border := tok.Line2
+						weight := s.Medium
+						if isDefault {
+							bg = tok.SelectedRow
+							border = tok.Line4
+							weight = s.Semibold
+						}
+						ui.ButtonBase().
+							Label(opt).
+							Style(
+								motion.TactilePress(),
+								ui.Animate(&ui.Transition{Animation: motion.Effective(motion.Micro), Colors: true}),
+								s.Direction(s.Horizontal),
+								s.Align(s.Center),
+								s.Justify(s.Center),
+								minHeightAttr,
+								s.Gap(float32(tok.Spacing4)),
+								s.Padding(0, float32(tok.Spacing12)),
+								s.Radius(float32(tok.PillRadius)),
+								s.Background(bg),
+								s.BorderWidth(1),
+								s.BorderColor(border),
+								s.Hover(s.Background(tok.Elevated), s.BorderColor(tok.Line3)),
+								s.FocusVisible(s.BorderWidth(1), s.BorderColor(tok.Line4)),
+								s.Cursor(s.CursorPointer),
+							).
+							Children(func() {
+								if isDefault {
+									components.IconBoxSized(lucide.Check(), tok.IconSm, tok.Text)
+								}
+								ui.Text(opt).Style(
+									s.FontSize(float32(tok.TextMeta)),
+									s.FontWeight(weight),
+									s.TextColor(tok.Text),
+									s.SingleLine(true),
+								)
+							}).
+							OnClick(func() {
+								submitAnswer(opt)
+							})
+					}
+				})
+			}
+		}
 	})
 }
 
@@ -527,6 +972,7 @@ func renderTopEdgeContextMeter(tok tokens.Tokens, store *ChatStore) {
 		s.Top(0),
 		s.Left(float32(tok.Spacing12)),
 		s.Right(float32(tok.Spacing12)),
+		s.ZIndex(2),
 		s.Height(1),
 		s.Background(tok.Line1),
 		s.Hover(s.Height(2)),

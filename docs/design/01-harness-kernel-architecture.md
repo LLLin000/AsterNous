@@ -19,11 +19,11 @@
 
 | 权威工程法则 | AsterNous 已有基础 | 当前真实深层缺口 | 目标加固方案 |
 |---|---|---|---|
-| **KV-Cache 前缀绝对稳定**（Manus 第一法则：缓存命中差 5×–10× 成本与延迟） | 纯 Go `runLoop` + 冷热上下文分离 | v2 期间 `compute` 膨胀至 ~75 个扁平参数、`viz` 焊入 10.8 KB / 69 组件私有 JSON Schema，冷前缀白烧 2,500+ tokens | **极简正交原语收敛**：退场 `compute` 与 `viz` 私有 DSL，静态冷前缀只放 L0 + 4+1 极简原语 Schema（`read`/`edit`/`eval`/`delegate`/`ask_user`）+ L1 Skill 索引；动态状态一律 Tail Recitation |
+| **KV-Cache 前缀绝对稳定**（Manus 第一法则：缓存命中差 5×–10× 成本与延迟） | 纯 Go `runLoop` + 冷热上下文分离 | v2 期间 `compute` 膨胀至 ~75 个扁平参数、`viz` 焊入 10.8 KB / 69 组件私有 JSON Schema，冷前缀白烧 2,500+ tokens | **极简正交原语收敛**：退场 `compute` 与 `viz` 私有 DSL，静态冷前缀只放 L0 + 6 个极简原语 Schema（`read`/`edit`/`act`/`eval`/`delegate`/`ask_user`）+ L1 Skill 索引；动态状态一律 Tail Recitation |
 | **实时控制流：Steering / Doom-Loop / Keep Errors**（LangChain / OMP / Manus / Alma） | `ControlPlane` + `SteeringQueue` + `DoomLoopGuard` + `BudgetGuard` | 缺少成功态复读、流式参数退化、思考链死循环、等待人工审批感知的 `watchdog`、参数校验连错打断 | Wave A 补齐五道流式护栏 + `cache_control` 严格代理自动剥离 + Gemini `thoughtSignature` 兼容 |
 | **非线性会话树 Session Tree**（Pi / OMP / Codex） | `.asterlab/sessions/<sid>.jsonl` + `LoopCheckpoint` + Intent WAL | 中途压缩在取消/报错/看门狗退出路径未全量落盘，缺乏游标式 `toolclear` | Wave A 补齐压缩四件套（游标 `toolclear`、Usage-Anchored 防空压滞回、全退出路径落盘、4 段科研交接单） |
 | **Trace-Driven 闭环可观测性**（LangChain / OpenAI / Alma） | `.asterlab/traces/<sid>.jsonl` + `pkg/eval/aci` 40 题基准 | 缺少端侧隐私足迹摘要与真流量缓存命中率观测 | 科研版 `Rearview` 封闭词表隐私足迹 + 基准透明 usage 统计代理 |
-| **Unhobbling 减法原则 & `ModelProfile`**（Anthropic 2026） | 永不卸载硬边界 + `ModelProfile` | 强模型与本地/开源中等模型混用同一套繁重工具提示与桌面代码限制 | 拆分 **永不卸载的物理/数据硬边界**（`ExpectedHash`、`PolicyAbortOnPinned`、Intent WAL、SSRF、`ModeLab`、审批门禁）与 **按模型家族切换的 `ModelProfile`**；桌面端不阉割代码执行 |
+| **Unhobbling 减法原则 & `ModelProfile`**（Anthropic 2026） | 永不卸载硬边界 + `ModelProfile` | 强模型与本地/开源中等模型混用同一套繁重工具提示与桌面代码限制 | 拆分 **永不卸载的物理/数据硬边界**（`ExpectedHash`、`PolicyAbortOnPinned`、Intent WAL、SSRF、`ModeLab`、审批与 `ForceApproval` 门禁）与 **按模型家族切换的 `ModelProfile`**；桌面端不阉割代码执行 |
 | **只读 Research Sub-Context**（Anthropic *Context Engineering*） | `delegate` 只读子循环（产物落 `agent://<id>`） | 多文件深读仍需配合 `read-supersede` 防主窗口膨胀 | 保留 `delegate` + `read-supersede` 重复读取自动裁剪 |
 
 ---
@@ -34,7 +34,7 @@
 ┌─────────────────────────────────────────────────────────────────────────┐
 │ COLD PREFIX (字节级永不变 · 命中 Prompt Cache)                            │
 │  [1] L0 极简核心原则（< 400 tokens，无时间戳、无哈希、无文档状态）        │
-│  [2] 固定 4+1 极简原语 Schema：read / edit / eval / delegate / ask_user │
+│  [2] 固定 6 个极简原语 Schema：read / edit / act / eval / delegate / ask_user │
 │  [3] Level 1 Skill 索引（核心 Skill 的 name + 1 句触发描述 ~320 tok）    │
 ├─────────────────────────────────────────────────────────────────────────┤
 │ APPEND-ONLY CONVERSATION HISTORY                                        │
@@ -121,17 +121,18 @@ MyGo 桌面/移动五端 UI 统一订阅强类型 `HarnessEvent`：
   2. `viz` 将 248 行 / 10.8 KB 的 69 组件私有 JSON DSL Schema 焊死在冷前缀中，B5 实测中 B/C/D 臂 **0 次调用**、A 臂调用 24 次失败率 **>54%**（连续 `VIZ_BINDING_ERROR`）；
   3. `edit` 目前仅覆盖单文档与 `ledger://current`，尚未按 OMP 风格覆盖全软件子系统写入与操控。
 
-### 7.3 工具层终局收敛：OMP 风格「4+1 极简原语」与全软件对称可控
+### 7.3 工具层终局收敛：正交「6 极简原语」与全软件统一控制面
 
-正式退场 75 参数 `compute`、独立 `calc` 与 69 组件 `viz` 私有 DSL 工具，顶层工具永久锁定为 **4 个核心原语 + 1 个极简提问原语**：
+正式退场 75 参数 `compute`、独立 `calc` 与 69 组件 `viz` 私有 DSL 工具，顶层工具永久锁定为 **6 个正交极简原语**（`read` / `edit` / `act` / `eval` / `delegate` / `ask_user`）：
 
-| # | 原语 | 定位与核心能力 | 关键边界 |
+| # | 原语 | 定位与核心能力 | 关键边界与内核契约 |
 |---|---|---|---|
-| **1** | **`read(uri)`** | 对标 OMP `InternalUrlRouter`（`SchemeSpec` 驱动）：统一读全软件语义资源与外部知识（`asterml://`、`vault://`、`pantry://`、`vivarium://`、`calendar://`、`timer://`、`run://`、`labguide://`、`gallery://`、`krt://`、`app://`、`cfg://`、`reagent://`、`source://`、`doi/pmid/pmc://`、`skill://`、`agent://`、`mcp://`、`cmd://`） | 支持路径选择器（`:1-50`/`:raw`）、大资源摘要优先、`read-supersede` 重读自动裁剪旧切片；复用 `reagent-kb` / `labguide` / `ingest-classifier` 同源结果 |
-| **2** | **`edit(uri, ...)`** | **对称 `SchemeSpec` 写入与全软件操控**：一个原语操控软件的每一个角落——文档与 `docengine` 事务（含 `TogglePinned` / `RebindTargetScope` / `Undo`）、多文件 Vault/模板实例化、储藏室入库/快扣/盒位/KRT 回写、动物房、日程排期、计时器启停、Run 打卡/实测/原始读数/异常孔、图库选优、`app://focus`/`app://view`/`app://export`、`cfg://` 设置 | 每个 Scheme 声明 `backing`（`file`/`virtual`/`device`）、`write.tier` 审批级别与 `rewrites` 并发锁；统一走 `HarnessGate` + `ExpectedHash` + `PolicyAbortOnPinned` + `ModeLab` + `Undo`；文档写入后由后端 `docengine`/`SciGraph` 自动重算并回传诊断 |
-| **3** | **`eval`** | **统一计算、数据分析、表格清洗、批量处理与出图**（取代 `compute` 与 `calc`） | **桌面端**：绝不阉割！直接开放用户电脑原生能力（Python / R / Shell，走统一 `ApprovalMode` 审批，不设“默认关闭”或繁琐档位切换）；仅在裸机完全未装 Python 时自动无缝回落内置纯 Go ES6 JS（`goja`，MIT，限步限内存），保证基础算账与 CSV 整理永不罢工；后端 `AsterCore` 确定性算法按需经 `asterlab` CLI 或轻桥接供脚本调用。<br>**手机端**：自然差异化，仅保留轻量纯 Go 内置 `eval`（`goja`），坚决拒绝 GPL 传染的 iSH/PRoot，暂不做跨设备 LAN 算力委派 |
-| **4** | **`delegate`** | 只读子循环，复用 `runLoop`，用于多篇文献精读与跨多文件汇总 | 仅暴露 `read`，产物落 `agent://<id>` |
-| **5** | **`ask_user`** | 极简结构化提问卡（对标 Alma `user-question` / OpenMinis `UserAsk` / OMP `ask`） | 仅支持单选 / 多选 / 极短文本或数值输入（~15 行 Schema），用于候选试剂确认、方案分叉选择、缺参补齐 |
+| **1** | **`read(uri)`** | **纯 URL 只读查询与渐进式发现**：统一读全软件语义资源与外部知识（`asterml://`、`vault://`、`vivarium://`、`pantry://`、`calendar://`、`timer://`、`run://`、`labguide://`、`gallery://`、`krt://`、`ui://`、`app://`、`cfg://`、`help://actions[/<domain>]`、`reagent://`、`source://`、`doi/pmid/pmc://`、`skill://`、`agent://`、`mcp://`、`cmd://`、`scheme://index`） | 由 `pkg/host/uri.go` 的 **`ParsedURI`** + **`ParseWorkspaceURI`** 统一解析 5 种选择器（`collection` / `single` / `subresource` 含切片展开如 `animals/1,2,4`、`slots/A1..A6` / `multi_id` / `selection`）与过滤微语法（OR `a,b`、NOT `!x`、区间 `min-max`/`a..b`、比较符 `>=`/`<=`/`>`/`<`/`!=`、`min_*`/`max_*`、默认 `limit=30`），共享 `MatchFilter` / `MatchStringFilter` / `MatchFloatFilter` 并 100% 兼容历史别名；支持 `read-supersede` 重读裁剪 |
+| **2** | **`edit(uri, ...)`** | **纯 `.asterml` 文档与 `ledger://` 原子编辑**：结构化块增改、锚点替换与 `docengine` 事务（含 `TogglePinned` / `RebindTargetScope` / `Undo`） | 走 `HarnessGate` + `ExpectedHash` + `PolicyAbortOnPinned` + `ModeLab` + Intent WAL，写后由后端 `docengine`/`SciGraph` 自动重算并回传诊断；对遗留非文档 `WorkspaceMutateHost` URI 保留 100% 向后兼容转发 |
+| **3** | **`act(action, target, params)`** | **领域级全软件操控原语**：覆盖 10 域 67 个真实用户动作（`vivarium` 12、`pantry` 14、`calendar` 4、`gallery` 4、`krt` 4、`timer` 5、`run` 4、`vault` 10、`ui` 9、`cfg` 1），由 `read("help://actions[/<domain>]")` 渐进式披露 | 经 `pkg/host/host.go` 的可选扩展接口 **`WorkspaceActionHost`**（`PrepareWorkspaceAction` / `CommitWorkspaceAction` + 纯 JSON `ActionRequest` / `WorkspaceEditPrepared` / `WorkspaceEditResult`）执行；由 `pkg/runtime/tool_act.go` 的 **`ActionRegistry`** 校验动作（拼错返回自愈式同域动作列表）并分级管控 `WriteTierAuto` vs `WriteTierApproval`；**`run.unblind` 与 `vault.seal` 设置 `PendingWrite.ForceApproval = true`**，在 `executeSingleTool` 中无视 `ApprovalAutoEdit`/`ApprovalSessionSmart` 强制挂起人工审批；`LoopCheckpoint` 持久化 `PreparedAction` 以支持跨重启恢复 |
+| **4** | **`eval`** | **统一计算、数据分析、表格清洗、批量处理与出图**（取代 `compute` 与 `calc`） | **桌面端**：绝不阉割！直接开放用户电脑原生能力（Python / R / Shell，走统一 `ApprovalMode` 审批，不设“默认关闭”或繁琐档位切换）；仅在裸机完全未装 Python 时自动无缝回落内置纯 Go ES6 JS（`goja`，MIT，限步限内存），保证基础算账与 CSV 整理永不罢工；后端 `AsterCore` 确定性算法按需经 `asterlab` CLI 或轻桥接供脚本调用。<br>**手机端**：自然差异化，仅保留轻量纯 Go 内置 `eval`（`goja`），坚决拒绝 GPL 传染的 iSH/PRoot，暂不做跨设备 LAN 算力委派 |
+| **5** | **`delegate`** | 只读子循环，复用 `runLoop`，用于多篇文献精读与跨多文件汇总 | 仅暴露 `read`，产物落 `agent://<id>` |
+| **6** | **`ask_user`** | 极简结构化提问卡（对标 Alma `user-question` / OpenMinis `UserAsk` / OMP `ask`） | 仅支持单选 / 多选 / 极短文本或数值输入（~15 行 Schema），用于候选试剂确认、方案分叉选择、缺参补齐 |
 
 ### 7.4 聊天呈现与动态渲染定稿（零新 DSL 三件套）
 
@@ -144,7 +145,7 @@ MyGo 桌面/移动五端 UI 统一订阅强类型 `HarnessEvent`：
 
 ### 7.5 Harness vNext 分波实施清单（对标 Alma & OpenMinis 精挑细选，坚持零膨胀）
 
-1. **Wave A（P0 · 运行时稳定底座 + 4+1 工具瘦身，最高优先级）**：
+1. **Wave A（P0 · 运行时稳定底座 + 6 极简原语收敛，最高优先级）**：
    - **压缩四件套（`pkg/compaction` + `pkg/runtime/session.go`）**：
      - 游标式旧工具输出归档清理（`toolclear`）：先于摘要把最新 3 条之外 `> 600` 字符的旧 `read` 输出落盘并替换为单行归档指针，固定 `toolOutputsClearedThrough` 游标保 KV-Cache 前缀稳定；
      - **校准型 Outbound 上下文计量 + Usage-Anchored 防空压滞回状态机**：结合 OpenMinis 按模型校准系数与 Alma 真实 `PromptTokens` 锚点，收益不足时暂停至再增长 `min(50k, 10% window)` 再重武装；
@@ -156,9 +157,9 @@ MyGo 桌面/移动五端 UI 统一订阅强类型 `HarnessEvent`：
      - 流式工具参数退化掐断 `runaway`（末尾 16 KB 周期 ≤ 256 复读立即截断并纠偏）；
      - 思考链死循环熔断 `reasoningloop`（32 KB 内 200B 精确重复 ≥ 4 次且跨度 ≥ 4 KB）；
      - `cache_control` 严格中转站 4xx / 200 SSE 首帧报错自动降级剥离 + Gemini `thoughtSignature` 兼容。
-   - **工具层瘦身与 OMP `SchemeRegistry` 骨架**：下线 75 参 `compute` 与 10.8 KB `viz` 工具，落地 `read` / `edit`（对称 `SchemeSpec` 全软件操控骨架）/ `eval`（桌面原生 + 无 Python `goja` 兜底；手机纯 Go `goja`）/ `delegate` / `ask_user` + 聊天区 ```` ```asterlab ```` 原位渲染与媒体内联。
-2. **Wave B（P1 · 全软件 Scheme 补全 + MyGo 聊天体验与隐私可观测性）**：
-   - 补齐 `pantry://`、`vivarium://`、`calendar://`、`timer://`、`run://`、`vault://`、`labguide://`、`gallery://`、`krt://`、`app://`、`cfg://` 的对称 `edit` 处理器与审批预览；
+   - **工具层瘦身与 Read/Edit/Act 统一层**：下线 75 参 `compute` 与 10.8 KB `viz` 工具，落地 6 原语 `read`（`pkg/host/uri.go` `ParsedURI` + `help://actions`）/ `edit`（纯 `.asterml` 与兼容转发）/ `act`（`WorkspaceActionHost` + 67 动作 `ActionRegistry` + `ForceApproval`）/ `eval`（桌面原生 + 无 Python `goja` 兜底；手机纯 Go `goja`）/ `delegate` / `ask_user` + 聊天区 ```` ```asterlab ```` 原位渲染与媒体内联。
+2. **Wave B（P1 · 全软件 `WorkspaceBus` + MyGo 聊天体验与隐私可观测性）**：
+   - 在 `AsterLab/prototypes/mygo-run/internal/nousadapter` 落地 1 条 `WorkspaceBus` + N 个可插拔 `DomainAdapter`，67/67 动作全直连真实存储（零影子文件）并由契约测试强校验；
    - **`AsterNous/ui`**：引入 Alma 同源 MyGo 经验——`SendKey` 统一消息身份与 Tombstone 合并账本、首字静默 10 秒计时器（`思考中… 24s · 约 XXK tokens`）、MyGo 小动画 30fps 统一节拍防止长期锁住 GPU 显存；
    - **科研版 `Rearview` 隐私足迹账本**：封闭词表（`turn>read>eval!>edit ✓`）+ 只降不升诚实回执（`✓/?/!`）+ 分钟级时间 + 零自动上传，对接脱敏诊断包；
    - **会话相对统一媒体 URI**（借鉴 `minis://`）+ `ModelImageGate`（EXIF 纠偏 / 尺寸与 MIME 统一门禁）。

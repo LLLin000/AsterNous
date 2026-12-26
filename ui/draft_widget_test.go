@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/LLLin000/AsterUI/agent"
 	"github.com/egoist/mygo/ui"
 
 	asternous "github.com/LLLin000/AsterNous"
@@ -383,13 +384,17 @@ func TestChatSurfaceDisclosureApprovalAndMobile402(t *testing.T) {
 	}, 402, 874, ui.TesterOptions{})
 	tt.Frame()
 
-	// Human-readable Chinese tool disclosure + approval CTA + mobile composer controls.
-	for _, want := range []string{"已完成", "读取文档与检索", "工作液配制试算", "免疫荧光一抗工作液配制", "文档修改确认", "批准一次", "拒绝并纠偏", "实验指令输入", "发送"} {
+	// Human-readable Chinese tool disclosure + inline diff preview + Composer Approval Dock + mobile composer controls.
+	for _, want := range []string{"已完成", "读取文档与检索", "工作液配制试算", "免疫荧光一抗工作液配制", "变更预览", "等待确认", "批准一次", "拒绝并纠偏", "实验指令输入", "发送"} {
 		if !tt.HasText(want) {
 			t.Fatalf("missing %q on 402x874 mobile chat surface, texts=%v", want, tt.Texts())
 		}
 	}
-	// Test interactive approval CTA on a focused mobile approval turn inside viewport.
+	if tt.HasText("文档修改确认") {
+		t.Fatalf("standalone 文档修改确认 bubble should be removed from message stream, texts=%v", tt.Texts())
+	}
+
+	// Test interactive approval CTA on the Composer Approval Dock on mobile 402x874.
 	apprStore := NewChatStore()
 	apprStore.MobilePreview.Set(true)
 	apprStore.HydratePending(&asternous.ApprovalReq{
@@ -408,13 +413,60 @@ func TestChatSurfaceDisclosureApprovalAndMobile402(t *testing.T) {
 		})
 	}, 402, 874, ui.TesterOptions{})
 	ttAppr.Frame()
+	if !ttAppr.HasText("变更预览") || !ttAppr.HasText("等待确认") {
+		t.Fatalf("expected inline diff preview + Composer Approval Dock, texts=%v", ttAppr.Texts())
+	}
 	apprStore.SetApprovalArmedAt("demo-int-1", time.Now().Add(-time.Second))
 	if err := ttAppr.Click("批准一次"); err != nil {
-		t.Fatalf("click 批准一次 failed: %v", err)
+		t.Fatalf("click 批准一次 on Composer Dock failed: %v", err)
 	}
 	ttAppr.Frame()
 	if approvedID != "demo-int-1" || !approvedVal {
 		t.Fatalf("expected approval callback demo-int-1=true, got %q=%v", approvedID, approvedVal)
+	}
+	if ttAppr.HasText("等待确认") {
+		t.Fatalf("expected Composer Approval Dock cleared after approval, texts=%v", ttAppr.Texts())
+	}
+
+	// Test Mode B: ask_user interactive prompt docked above Composer without dumping raw JSON in message stream.
+	askStore := NewChatStore()
+	askStore.MobilePreview.Set(true)
+	askTurn := askStore.BeginUserTurn("请帮我选择封闭液条件。", "turn-ask-1")
+	askTurn.Text.Set("开始配置免疫荧光封闭液前，需要确认您使用的体系：")
+	askTurn.Done.Set(true)
+	askStore.Streaming.Set(false)
+	askTurn.Approval.Set(&agent.ApprovalSpec{
+		InterruptID: "ask-int-1",
+		URI:         "ask_user://prompt",
+		DiffPreview: `{"question":"本次免疫荧光封闭液倾向使用哪种体系？","options":["5% BSA/PBS","5% 正常山羊血清","1% BSA + 0.1% Triton"],"default_value":"5% BSA/PBS"}`,
+	})
+	var steeredID, steeredAnswer string
+	askStore.Hooks.OnDenyAndSteer = func(id, feedback string) {
+		steeredID = id
+		steeredAnswer = feedback
+		askStore.ClearApproval(id)
+	}
+	ttAsk := ui.NewTesterWith(func() {
+		RenderChat(askStore, ChatCallbacks{StaticOrb: true})
+	}, 402, 874, ui.TesterOptions{})
+	ttAsk.Advance(300 * time.Millisecond)
+	for _, want := range []string{"本次免疫荧光封闭液倾向使用哪种体系？", "5% BSA/PBS", "5% 正常山羊血清", "跳过"} {
+		if !ttAsk.HasText(want) {
+			t.Fatalf("missing %q in ask_user Composer Dock, texts=%v", want, ttAsk.Texts())
+		}
+	}
+	if ttAsk.HasText("default_value") || ttAsk.HasText("变更预览") {
+		t.Fatalf("ask_user raw JSON or diff header must not leak into message stream, texts=%v", ttAsk.Texts())
+	}
+	if err := ttAsk.Click("5% 正常山羊血清"); err != nil {
+		t.Fatalf("click ask_user option failed: %v", err)
+	}
+	ttAsk.Frame()
+	if steeredID != "ask-int-1" || steeredAnswer != "5% 正常山羊血清" {
+		t.Fatalf("expected ask_user option routed to OnDenyAndSteer(ask-int-1, 5%% 正常山羊血清), got (%q, %q)", steeredID, steeredAnswer)
+	}
+	if ttAsk.HasText("跳过") {
+		t.Fatalf("expected ask_user Composer Dock cleared after choosing option, texts=%v", ttAsk.Texts())
 	}
 }
 
@@ -585,27 +637,61 @@ func TestExportB4DraftWidgetScreenshots(t *testing.T) {
 		t.Logf("exported %s", dest)
 	})
 
-	// 3. Approval card (文档修改确认)
+	// 3. Inline diff preview + Composer Approval Dock
 	t.Run("b4_approval_card", func(t *testing.T) {
 		store := NewChatStore()
 		turn := store.BeginUserTurn("请将免疫荧光方案中各组复孔数从 3 修改为 4。", "turn-appr")
-		turn.Text.Set("已生成修改预览，请确认是否将以下变更写入正式实验方案文档：")
+		turn.Text.Set("已生成修改预览，请在下方确认是否将变更写入正式实验方案文档：")
 		turn.Done.Set(true)
-		store.HydratePending(&asternous.ApprovalReq{
+		store.Streaming.Set(false)
+		turn.Approval.Set(&agent.ApprovalSpec{
 			InterruptID:  "demo-int-1",
 			URI:          "exp-if.asterml",
 			ExpectedHash: "a8f3c210e4b1",
-			DiffPreview:  "--- exp-if.asterml\n+++ exp-if.asterml\n@@ -12,1 +12,1 @@\n-replicates: 3\n+replicates: 4\n",
+			DiffPreview:  "--- exp-if.asterml\n+++ exp-if.asterml\n@@ -10,5 +10,5 @@\n groups:\n   - name: Control\n-    replicates: 3\n+    replicates: 4\n   - name: Ki67-Treated\n-    replicates: 3\n+    replicates: 4\n",
 		})
 		tt := ui.NewTesterWith(func() {
 			RenderChat(store, ChatCallbacks{StaticOrb: true})
 		}, 1200, 680, ui.TesterOptions{})
-		tt.Advance(250 * time.Millisecond)
+		tt.Advance(900 * time.Millisecond)
 		img := tt.Image()
 		if img == nil {
-			t.Fatal("nil image for Approval card")
+			t.Fatal("nil image for Approval dock")
 		}
 		dest := filepath.Join(outDir, "b4_approval_card_1200x680.png")
+		f, err := os.Create(dest)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := png.Encode(f, img); err != nil {
+			_ = f.Close()
+			t.Fatal(err)
+		}
+		_ = f.Close()
+		t.Logf("exported %s", dest)
+	})
+
+	// 3b. ask_user interactive prompt docked above Composer
+	t.Run("b4_ask_user_dock", func(t *testing.T) {
+		store := NewChatStore()
+		turn := store.BeginUserTurn("帮我设计小鼠脑片免疫荧光染色封闭与通透条件。", "turn-ask-dock")
+		turn.Text.Set("常规免疫荧光染色通常在封闭阶段同步完成通透。在为您生成正式配液方案与实验步骤前，请先确认偏好的封闭体系：")
+		turn.Done.Set(true)
+		store.Streaming.Set(false)
+		turn.Approval.Set(&agent.ApprovalSpec{
+			InterruptID: "ask-demo-1",
+			URI:         "ask_user://prompt",
+			DiffPreview: `{"question":"本次脑片免疫荧光封闭液倾向使用哪种体系？","options":["5% BSA / PBS","5% 正常山羊血清","3% BSA + 0.3% Triton X-100","保持方案默认设置"],"default_value":"5% 正常山羊血清"}`,
+		})
+		tt := ui.NewTesterWith(func() {
+			RenderChat(store, ChatCallbacks{StaticOrb: true})
+		}, 1200, 680, ui.TesterOptions{})
+		tt.Advance(900 * time.Millisecond)
+		img := tt.Image()
+		if img == nil {
+			t.Fatal("nil image for ask_user dock")
+		}
+		dest := filepath.Join(outDir, "b4_ask_user_dock_1200x680.png")
 		f, err := os.Create(dest)
 		if err != nil {
 			t.Fatal(err)

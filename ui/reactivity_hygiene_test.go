@@ -163,8 +163,8 @@ func TestMyGo10ReactivityHygiene_RevealedGatingAndDiffView(t *testing.T) {
 		DiffPreview: "--- exp-if.asterml\n+++ exp-if.asterml\n@@ -12,1 +12,1 @@\n-replicates: 3\n+replicates: 4\n",
 	})
 	tt.Advance(100 * time.Millisecond)
-	if !tt.HasText("文档修改确认") || !tt.HasText("批准一次") {
-		t.Fatalf("expected approval card with DiffView rendered, texts=%v", tt.Texts())
+	if !tt.HasText("变更预览") || !tt.HasText("等待确认") || !tt.HasText("批准一次") {
+		t.Fatalf("expected inline diff preview + composer approval dock rendered, texts=%v", tt.Texts())
 	}
 
 	// Summary-only fallback preview without +/- hunks.

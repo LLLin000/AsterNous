@@ -42,14 +42,14 @@ func TestConvergedFourPlusOnePrimitivesAndSchemeRegistry(t *testing.T) {
 		t.Fatalf("NewScientificHarness failed: %v", err)
 	}
 
-	if len(h.Tools) != 5 {
-		t.Fatalf("expected exactly 5 converged primitives (4+1), got %d", len(h.Tools))
+	if len(h.Tools) != 6 {
+		t.Fatalf("expected exactly 6 converged primitives (read/edit/act/eval/delegate/ask_user), got %d", len(h.Tools))
 	}
 	got := map[string]LoopTool{}
 	for _, tl := range h.Tools {
 		got[tl.Name] = tl
 	}
-	for _, want := range []string{"read", "edit", "eval", "delegate", "ask_user"} {
+	for _, want := range []string{"read", "edit", "act", "eval", "delegate", "ask_user"} {
 		if _, ok := got[want]; !ok {
 			t.Fatalf("missing required converged primitive %q", want)
 		}

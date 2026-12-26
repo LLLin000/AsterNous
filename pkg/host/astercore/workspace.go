@@ -16,6 +16,7 @@ import (
 	"github.com/LLLin000/AsterCore/astercmd"
 	"github.com/LLLin000/AsterCore/asterdoc"
 	"github.com/LLLin000/AsterCore/schedule"
+	"github.com/LLLin000/AsterNous/pkg/host"
 )
 
 func (h *coreHost) ReadWorkspace(uri, query string, offset, limit int) (string, error) {
@@ -44,7 +45,7 @@ func ReadBuiltinWorkspace(vaultRoot, uri, query string, offset, limit int) (stri
 	case "pantry":
 		return readPantryURI(vaultRoot, hostPart, pathPart, qParam, offset, limit)
 	case "vivarium":
-		return readVivariumURI(vaultRoot, hostPart, qParam, offset, limit)
+		return readVivariumURI(vaultRoot, hostPart, pathPart, qParam, offset, limit)
 	case "calendar":
 		return readCalendarURI(vaultRoot, hostPart, pathPart, u.Query(), qParam, offset, limit)
 	case "timer":
@@ -54,7 +55,7 @@ func ReadBuiltinWorkspace(vaultRoot, uri, query string, offset, limit int) (stri
 			"note":   "no active runtime timers on disk-only host",
 		})
 	case "vault":
-		if hostPart == "index" {
+		if hostPart == "index" || hostPart == "files" {
 			return readVaultIndex(vaultRoot, qParam, offset, limit)
 		}
 		return "", fmt.Errorf("unsupported vault workspace URI %q", uri)
@@ -127,25 +128,429 @@ func readCmdURI(hostPart, pathPart string, vals url.Values, query string) (strin
 	}
 }
 
+type pantryMetaRecord struct {
+	ItemType          string   `json:"item_type,omitempty"`
+	SampleKind        string   `json:"sample_kind,omitempty"`
+	Passage           string   `json:"passage,omitempty"`
+	FrozenOn          string   `json:"frozen_on,omitempty"`
+	CryoMedium        string   `json:"cryo_medium,omitempty"`
+	Concentration     string   `json:"concentration,omitempty"`
+	Operator          string   `json:"operator,omitempty"`
+	VesselID          string   `json:"vessel_id,omitempty"`
+	CatalogNo         string   `json:"catalog_no,omitempty"`
+	LotNo             string   `json:"lot_no,omitempty"`
+	VolumeNote        string   `json:"volume_note,omitempty"`
+	ProductURL        string   `json:"product_url,omitempty"`
+	Notes             string   `json:"notes,omitempty"`
+	BoxID             string   `json:"box_id,omitempty"`
+	BoxSlot           string   `json:"box_slot,omitempty"`
+	BoxSlots          []string `json:"box_slots,omitempty"`
+	RemainingQty      float64  `json:"remaining_qty,omitempty"`
+	QtyUnit           string   `json:"qty_unit,omitempty"`
+	LowStockThreshold float64  `json:"low_stock_threshold,omitempty"`
+	ExpiresOn         string   `json:"expires_on,omitempty"`
+	RestockBy         string   `json:"restock_by,omitempty"`
+}
+
+func (m *pantryMetaRecord) UnmarshalJSON(data []byte) error {
+	var raw struct {
+		// Real AsterLab camelCase tags
+		ItemType          string   `json:"itemType"`
+		SampleKind        string   `json:"sampleKind"`
+		Passage           string   `json:"passage"`
+		FrozenOn          string   `json:"frozenOn"`
+		CryoMedium        string   `json:"cryoMedium"`
+		Concentration     string   `json:"concentration"`
+		Operator          string   `json:"operator"`
+		VesselID          string   `json:"vesselId"`
+		CatalogNo         string   `json:"catalogNo"`
+		LotNo             string   `json:"lotNo"`
+		VolumeNote        string   `json:"volumeNote"`
+		ProductURL        string   `json:"productUrl"`
+		Notes             string   `json:"notes"`
+		BoxID             string   `json:"boxId"`
+		BoxSlot           string   `json:"boxSlot"`
+		BoxSlots          []string `json:"boxSlots"`
+		RemainingQty      *float64 `json:"remainingQty"`
+		QtyUnit           string   `json:"qtyUnit"`
+		LowStockThreshold *float64 `json:"lowStockThreshold"`
+		ExpiresOn         string   `json:"expiresOn"`
+		RestockBy         string   `json:"restockBy"`
+
+		// Legacy snake_case fallbacks
+		ItemTypeSnake          string   `json:"item_type"`
+		SampleKindSnake        string   `json:"sample_kind"`
+		FrozenOnSnake          string   `json:"frozen_on"`
+		CryoMediumSnake        string   `json:"cryo_medium"`
+		VesselIDSnake          string   `json:"vessel_id"`
+		CatalogNoSnake         string   `json:"catalog_no"`
+		CatalogNumberSnake     string   `json:"catalog_number"`
+		LotNoSnake             string   `json:"lot_no"`
+		LotNumberSnake         string   `json:"lot_number"`
+		VolumeNoteSnake        string   `json:"volume_note"`
+		ProductURLSnake        string   `json:"product_url"`
+		BoxIDSnake             string   `json:"box_id"`
+		BoxSlotSnake           string   `json:"box_slot"`
+		BoxSlotsSnake          []string `json:"box_slots"`
+		RemainingQtySnake      *float64 `json:"remaining_qty"`
+		QtyUnitSnake           string   `json:"qty_unit"`
+		LowStockThresholdSnake *float64 `json:"low_stock_threshold"`
+		ExpiresOnSnake         string   `json:"expires_on"`
+		RestockBySnake         string   `json:"restock_by"`
+	}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	m.ItemType = firstNonEmpty(raw.ItemType, raw.ItemTypeSnake)
+	m.SampleKind = firstNonEmpty(raw.SampleKind, raw.SampleKindSnake)
+	m.Passage = raw.Passage
+	m.FrozenOn = firstNonEmpty(raw.FrozenOn, raw.FrozenOnSnake)
+	m.CryoMedium = firstNonEmpty(raw.CryoMedium, raw.CryoMediumSnake)
+	m.Concentration = raw.Concentration
+	m.Operator = raw.Operator
+	m.VesselID = firstNonEmpty(raw.VesselID, raw.VesselIDSnake)
+	m.CatalogNo = firstNonEmpty(raw.CatalogNo, raw.CatalogNoSnake, raw.CatalogNumberSnake)
+	m.LotNo = firstNonEmpty(raw.LotNo, raw.LotNoSnake, raw.LotNumberSnake)
+	m.VolumeNote = firstNonEmpty(raw.VolumeNote, raw.VolumeNoteSnake)
+	m.ProductURL = firstNonEmpty(raw.ProductURL, raw.ProductURLSnake)
+	m.Notes = raw.Notes
+	m.BoxID = firstNonEmpty(raw.BoxID, raw.BoxIDSnake)
+	m.BoxSlot = firstNonEmpty(raw.BoxSlot, raw.BoxSlotSnake)
+	if len(raw.BoxSlots) > 0 {
+		m.BoxSlots = raw.BoxSlots
+	} else if len(raw.BoxSlotsSnake) > 0 {
+		m.BoxSlots = raw.BoxSlotsSnake
+	}
+	if raw.RemainingQty != nil {
+		m.RemainingQty = *raw.RemainingQty
+	} else if raw.RemainingQtySnake != nil {
+		m.RemainingQty = *raw.RemainingQtySnake
+	}
+	m.QtyUnit = firstNonEmpty(raw.QtyUnit, raw.QtyUnitSnake)
+	if raw.LowStockThreshold != nil {
+		m.LowStockThreshold = *raw.LowStockThreshold
+	} else if raw.LowStockThresholdSnake != nil {
+		m.LowStockThreshold = *raw.LowStockThresholdSnake
+	}
+	m.ExpiresOn = firstNonEmpty(raw.ExpiresOn, raw.ExpiresOnSnake)
+	m.RestockBy = firstNonEmpty(raw.RestockBy, raw.RestockBySnake)
+	return nil
+}
+
 type pantryRecord struct {
-	Type              string  `json:"type"`
-	ID                string  `json:"id"`
-	Name              string  `json:"name"`
-	Location          string  `json:"location,omitempty"`
-	Status            string  `json:"status,omitempty"`
-	PurchasedOn       string  `json:"purchased_on,omitempty"`
-	OpenedOn          string  `json:"opened_on,omitempty"`
-	ExpiresOn         string  `json:"expires_on,omitempty"`
-	RestockBy         string  `json:"restock_by,omitempty"`
-	LotNumber         string  `json:"lot_number,omitempty"`
-	CatalogNumber     string  `json:"catalog_number,omitempty"`
-	RemainingQty      float64 `json:"remaining_qty,omitempty"`
-	LowStockThreshold float64 `json:"low_stock_threshold,omitempty"`
-	QtyUnit           string  `json:"qty_unit,omitempty"`
-	Exhausted         bool    `json:"exhausted,omitempty"`
-	Strain            string  `json:"strain,omitempty"`
-	CageCode          string  `json:"cage_code,omitempty"`
-	IACUCExpiresOn    string  `json:"iacuc_expires_on,omitempty"`
+	Type                string            `json:"type"`
+	ID                  string            `json:"id"`
+	LabelCode           string            `json:"label_code,omitempty"`
+	ProjectID           string            `json:"project_id,omitempty"`
+	Name                string            `json:"name"`
+	Location            string            `json:"location,omitempty"`
+	Status              string            `json:"status,omitempty"`
+	PurchasedOn         string            `json:"purchased_on,omitempty"`
+	OpenedOn            string            `json:"opened_on,omitempty"`
+	ShelfLifeDays       *uint32           `json:"shelf_life_days,omitempty"`
+	OpenedShelfLifeDays *uint32           `json:"opened_shelf_life_days,omitempty"`
+	ExpiresOn           string            `json:"expires_on,omitempty"`
+	RestockBy           string            `json:"restock_by,omitempty"`
+	LotNumber           string            `json:"lot_number,omitempty"`
+	CatalogNumber       string            `json:"catalog_number,omitempty"`
+	RemainingQty        float64           `json:"remaining_qty,omitempty"`
+	LowStockThreshold   float64           `json:"low_stock_threshold,omitempty"`
+	QtyUnit             string            `json:"qty_unit,omitempty"`
+	Exhausted           bool              `json:"exhausted,omitempty"`
+	Revision            int64             `json:"revision,omitempty"`
+	CreatedAt           string            `json:"created_at,omitempty"`
+	UpdatedAt           string            `json:"updated_at,omitempty"`
+	BoxID               string            `json:"box_id,omitempty"`
+	BoxSlot             string            `json:"box_slot,omitempty"`
+	BoxSlots            []string          `json:"box_slots,omitempty"`
+	Notes               string            `json:"notes,omitempty"`
+	Meta                *pantryMetaRecord `json:"meta,omitempty"`
+
+	// Box fields
+	Kind     string `json:"kind,omitempty"`
+	ZoneKey  string `json:"zone_key,omitempty"`
+	ShelfPos string `json:"shelf_pos,omitempty"`
+	Rows     int    `json:"rows,omitempty"`
+	Cols     int    `json:"cols,omitempty"`
+
+	// Vivarium fields
+	Species        string  `json:"species,omitempty"`
+	Strain         string  `json:"strain,omitempty"`
+	Genotype       string  `json:"genotype,omitempty"`
+	CageCode       string  `json:"cage_code,omitempty"`
+	MaleCount      int     `json:"male_count,omitempty"`
+	FemaleCount    int     `json:"female_count,omitempty"`
+	FacilityGrade  string  `json:"facility_grade,omitempty"`
+	Room           string  `json:"room,omitempty"`
+	RackPos        string  `json:"rack_pos,omitempty"`
+	DOB            string  `json:"dob,omitempty"`
+	ArrivedOn      string  `json:"arrived_on,omitempty"`
+	QuarantineDays int     `json:"quarantine_days,omitempty"`
+	WeightG        float64 `json:"weight_g,omitempty"`
+	IACUCNo        string  `json:"iacuc_no,omitempty"`
+	IACUCExpiresOn string  `json:"iacuc_expires_on,omitempty"`
+	Vendor         string  `json:"vendor,omitempty"`
+	CertNo         string  `json:"cert_no,omitempty"`
+	IDMethod       string  `json:"id_method,omitempty"`
+	AnimalIDs      string  `json:"animal_ids,omitempty"`
+	ExperimentRef  string  `json:"experiment_ref,omitempty"`
+	HealthNotes    string  `json:"health_notes,omitempty"`
+}
+
+// UnmarshalJSON decodes both real AsterLab camelCase pantry.jsonl records
+// (including nested meta, box, and vivarium fields) and legacy snake_case records.
+func (r *pantryRecord) UnmarshalJSON(data []byte) error {
+	var raw struct {
+		Type     string `json:"type"`
+		ID       string `json:"id"`
+		Name     string `json:"name"`
+		Location string `json:"location"`
+		Status   string `json:"status"`
+		Notes    string `json:"notes"`
+		Revision int64  `json:"revision"`
+
+		// Reagent camelCase
+		LabelCode           string            `json:"labelCode"`
+		ProjectID           string            `json:"projectId"`
+		PurchasedOn         string            `json:"purchasedOn"`
+		OpenedOn            string            `json:"openedOn"`
+		ShelfLifeDays       *uint32           `json:"shelfLifeDays"`
+		OpenedShelfLifeDays *uint32           `json:"openedShelfLifeDays"`
+		ExpiresOn           string            `json:"expiresOn"`
+		RestockBy           string            `json:"restockBy"`
+		LotNo               string            `json:"lotNo"`
+		CatalogNo           string            `json:"catalogNo"`
+		RemainingQty        *float64          `json:"remainingQty"`
+		LowStockThreshold   *float64          `json:"lowStockThreshold"`
+		QtyUnit             string            `json:"qtyUnit"`
+		Exhausted           bool              `json:"exhausted"`
+		CreatedAt           string            `json:"createdAt"`
+		UpdatedAt           string            `json:"updatedAt"`
+		BoxID               string            `json:"boxId"`
+		BoxSlot             string            `json:"boxSlot"`
+		BoxSlots            []string          `json:"boxSlots"`
+		Meta                *pantryMetaRecord `json:"meta"`
+
+		// Reagent snake_case
+		LabelCodeSnake           string   `json:"label_code"`
+		ProjectIDSnake           string   `json:"project_id"`
+		PurchasedOnSnake         string   `json:"purchased_on"`
+		OpenedOnSnake            string   `json:"opened_on"`
+		ShelfLifeDaysSnake       *uint32  `json:"shelf_life_days"`
+		OpenedShelfLifeDaysSnake *uint32  `json:"opened_shelf_life_days"`
+		ExpiresOnSnake           string   `json:"expires_on"`
+		RestockBySnake           string   `json:"restock_by"`
+		LotNumberSnake           string   `json:"lot_number"`
+		CatalogNumberSnake       string   `json:"catalog_number"`
+		RemainingQtySnake        *float64 `json:"remaining_qty"`
+		LowStockThresholdSnake   *float64 `json:"low_stock_threshold"`
+		QtyUnitSnake             string   `json:"qty_unit"`
+		CreatedAtSnake           string   `json:"created_at"`
+		UpdatedAtSnake           string   `json:"updated_at"`
+		BoxIDSnake               string   `json:"box_id"`
+		BoxSlotSnake             string   `json:"box_slot"`
+		BoxSlotsSnake            []string `json:"box_slots"`
+
+		// Box camelCase & snake_case
+		Kind          string `json:"kind"`
+		ZoneKey       string `json:"zoneKey"`
+		ZoneKeySnake  string `json:"zone_key"`
+		ShelfPos      string `json:"shelfPos"`
+		ShelfPosSnake string `json:"shelf_pos"`
+		Rows          int    `json:"rows"`
+		Cols          int    `json:"cols"`
+
+		// Vivarium camelCase
+		Species        string   `json:"species"`
+		Strain         string   `json:"strain"`
+		Genotype       string   `json:"genotype"`
+		CageCode       string   `json:"cageCode"`
+		MaleCount      *int     `json:"maleCount"`
+		FemaleCount    *int     `json:"femaleCount"`
+		FacilityGrade  string   `json:"facilityGrade"`
+		Room           string   `json:"room"`
+		RackPos        string   `json:"rackPos"`
+		DOB            string   `json:"dob"`
+		ArrivedOn      string   `json:"arrivedOn"`
+		QuarantineDays *int     `json:"quarantineDays"`
+		WeightG        *float64 `json:"weightG"`
+		IACUCNo        string   `json:"iacucNo"`
+		IACUCExpiresOn string   `json:"iacucExpiresOn"`
+		Vendor         string   `json:"vendor"`
+		CertNo         string   `json:"certNo"`
+		IDMethod       string   `json:"idMethod"`
+		AnimalIDs      string   `json:"animalIds"`
+		ExperimentRef  string   `json:"experimentRef"`
+		HealthNotes    string   `json:"healthNotes"`
+
+		// Vivarium snake_case
+		CageCodeSnake       string   `json:"cage_code"`
+		MaleCountSnake      *int     `json:"male_count"`
+		FemaleCountSnake    *int     `json:"female_count"`
+		FacilityGradeSnake  string   `json:"facility_grade"`
+		RackPosSnake        string   `json:"rack_pos"`
+		ArrivedOnSnake      string   `json:"arrived_on"`
+		QuarantineDaysSnake *int     `json:"quarantine_days"`
+		WeightGSnake        *float64 `json:"weight_g"`
+		IACUCNoSnake        string   `json:"iacuc_no"`
+		IACUCExpiresOnSnake string   `json:"iacuc_expires_on"`
+		CertNoSnake         string   `json:"cert_no"`
+		IDMethodSnake       string   `json:"id_method"`
+		AnimalIDsSnake      string   `json:"animal_ids"`
+		ExperimentRefSnake  string   `json:"experiment_ref"`
+		HealthNotesSnake    string   `json:"health_notes"`
+	}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+
+	r.Type = raw.Type
+	r.ID = raw.ID
+	r.LabelCode = firstNonEmpty(raw.LabelCode, raw.LabelCodeSnake)
+	r.ProjectID = firstNonEmpty(raw.ProjectID, raw.ProjectIDSnake)
+	r.Name = raw.Name
+	r.Location = raw.Location
+	r.Status = raw.Status
+	r.PurchasedOn = firstNonEmpty(raw.PurchasedOn, raw.PurchasedOnSnake)
+	r.OpenedOn = firstNonEmpty(raw.OpenedOn, raw.OpenedOnSnake)
+	if raw.ShelfLifeDays != nil {
+		r.ShelfLifeDays = raw.ShelfLifeDays
+	} else {
+		r.ShelfLifeDays = raw.ShelfLifeDaysSnake
+	}
+	if raw.OpenedShelfLifeDays != nil {
+		r.OpenedShelfLifeDays = raw.OpenedShelfLifeDays
+	} else {
+		r.OpenedShelfLifeDays = raw.OpenedShelfLifeDaysSnake
+	}
+	r.ExpiresOn = firstNonEmpty(raw.ExpiresOn, raw.ExpiresOnSnake)
+	r.RestockBy = firstNonEmpty(raw.RestockBy, raw.RestockBySnake)
+	r.LotNumber = firstNonEmpty(raw.LotNo, raw.LotNumberSnake)
+	r.CatalogNumber = firstNonEmpty(raw.CatalogNo, raw.CatalogNumberSnake)
+	if raw.RemainingQty != nil {
+		r.RemainingQty = *raw.RemainingQty
+	} else if raw.RemainingQtySnake != nil {
+		r.RemainingQty = *raw.RemainingQtySnake
+	}
+	if raw.LowStockThreshold != nil {
+		r.LowStockThreshold = *raw.LowStockThreshold
+	} else if raw.LowStockThresholdSnake != nil {
+		r.LowStockThreshold = *raw.LowStockThresholdSnake
+	}
+	r.QtyUnit = firstNonEmpty(raw.QtyUnit, raw.QtyUnitSnake)
+	r.Exhausted = raw.Exhausted
+	r.Revision = raw.Revision
+	r.CreatedAt = firstNonEmpty(raw.CreatedAt, raw.CreatedAtSnake)
+	r.UpdatedAt = firstNonEmpty(raw.UpdatedAt, raw.UpdatedAtSnake)
+	r.BoxID = firstNonEmpty(raw.BoxID, raw.BoxIDSnake)
+	r.BoxSlot = firstNonEmpty(raw.BoxSlot, raw.BoxSlotSnake)
+	if len(raw.BoxSlots) > 0 {
+		r.BoxSlots = raw.BoxSlots
+	} else if len(raw.BoxSlotsSnake) > 0 {
+		r.BoxSlots = raw.BoxSlotsSnake
+	}
+	r.Notes = raw.Notes
+	r.Meta = raw.Meta
+
+	// Box fields
+	r.Kind = raw.Kind
+	r.ZoneKey = firstNonEmpty(raw.ZoneKey, raw.ZoneKeySnake)
+	r.ShelfPos = firstNonEmpty(raw.ShelfPos, raw.ShelfPosSnake)
+	r.Rows = raw.Rows
+	r.Cols = raw.Cols
+
+	// Vivarium fields
+	r.Species = raw.Species
+	r.Strain = raw.Strain
+	r.Genotype = raw.Genotype
+	r.CageCode = firstNonEmpty(raw.CageCode, raw.CageCodeSnake)
+	if raw.MaleCount != nil {
+		r.MaleCount = *raw.MaleCount
+	} else if raw.MaleCountSnake != nil {
+		r.MaleCount = *raw.MaleCountSnake
+	}
+	if raw.FemaleCount != nil {
+		r.FemaleCount = *raw.FemaleCount
+	} else if raw.FemaleCountSnake != nil {
+		r.FemaleCount = *raw.FemaleCountSnake
+	}
+	r.FacilityGrade = firstNonEmpty(raw.FacilityGrade, raw.FacilityGradeSnake)
+	r.Room = raw.Room
+	r.RackPos = firstNonEmpty(raw.RackPos, raw.RackPosSnake)
+	r.DOB = raw.DOB
+	r.ArrivedOn = firstNonEmpty(raw.ArrivedOn, raw.ArrivedOnSnake)
+	if raw.QuarantineDays != nil {
+		r.QuarantineDays = *raw.QuarantineDays
+	} else if raw.QuarantineDaysSnake != nil {
+		r.QuarantineDays = *raw.QuarantineDaysSnake
+	}
+	if raw.WeightG != nil {
+		r.WeightG = *raw.WeightG
+	} else if raw.WeightGSnake != nil {
+		r.WeightG = *raw.WeightGSnake
+	}
+	r.IACUCNo = firstNonEmpty(raw.IACUCNo, raw.IACUCNoSnake)
+	r.IACUCExpiresOn = firstNonEmpty(raw.IACUCExpiresOn, raw.IACUCExpiresOnSnake)
+	r.Vendor = raw.Vendor
+	r.CertNo = firstNonEmpty(raw.CertNo, raw.CertNoSnake)
+	r.IDMethod = firstNonEmpty(raw.IDMethod, raw.IDMethodSnake)
+	r.AnimalIDs = firstNonEmpty(raw.AnimalIDs, raw.AnimalIDsSnake)
+	r.ExperimentRef = firstNonEmpty(raw.ExperimentRef, raw.ExperimentRefSnake)
+	r.HealthNotes = firstNonEmpty(raw.HealthNotes, raw.HealthNotesSnake)
+
+	if r.Meta != nil {
+		r.applyMeta(r.Meta)
+	}
+	return nil
+}
+
+func (r *pantryRecord) applyMeta(m *pantryMetaRecord) {
+	if m == nil {
+		return
+	}
+	r.Meta = m
+	if m.CatalogNo != "" {
+		r.CatalogNumber = m.CatalogNo
+	}
+	if m.LotNo != "" {
+		r.LotNumber = m.LotNo
+	}
+	if m.RemainingQty != 0 {
+		r.RemainingQty = m.RemainingQty
+	}
+	if m.LowStockThreshold != 0 {
+		r.LowStockThreshold = m.LowStockThreshold
+	}
+	if m.QtyUnit != "" {
+		r.QtyUnit = m.QtyUnit
+	}
+	if m.BoxID != "" {
+		r.BoxID = m.BoxID
+	}
+	if m.BoxSlot != "" {
+		r.BoxSlot = m.BoxSlot
+	}
+	if len(m.BoxSlots) > 0 {
+		r.BoxSlots = m.BoxSlots
+	}
+	if m.ExpiresOn != "" {
+		r.ExpiresOn = m.ExpiresOn
+	}
+	if m.RestockBy != "" {
+		r.RestockBy = m.RestockBy
+	}
+	if m.Notes != "" {
+		r.Notes = m.Notes
+	}
+}
+
+func firstNonEmpty(vals ...string) string {
+	for _, v := range vals {
+		if strings.TrimSpace(v) != "" {
+			return v
+		}
+	}
+	return ""
 }
 
 func loadPantryJSONL(vaultRoot string) ([]pantryRecord, []pantryRecord, []pantryRecord, error) {
@@ -168,6 +573,7 @@ func loadPantryJSONL(vaultRoot string) ([]pantryRecord, []pantryRecord, []pantry
 	var rOrder, bOrder, vOrder []string
 
 	sc := bufio.NewScanner(f)
+	sc.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
 	for sc.Scan() {
 		line := strings.TrimSpace(sc.Text())
 		if line == "" {
@@ -181,11 +587,16 @@ func loadPantryJSONL(vaultRoot string) ([]pantryRecord, []pantryRecord, []pantry
 			continue
 		}
 		switch strings.ToLower(rec.Type) {
-		case "reagent":
+		case "reagent", "item":
 			if _, ok := reagents[rec.ID]; !ok {
 				rOrder = append(rOrder, rec.ID)
 			}
 			reagents[rec.ID] = rec
+		case "meta":
+			if existing, ok := reagents[rec.ID]; ok && rec.Meta != nil {
+				existing.applyMeta(rec.Meta)
+				reagents[rec.ID] = existing
+			}
 		case "box":
 			if _, ok := boxes[rec.ID]; !ok {
 				bOrder = append(bOrder, rec.ID)
@@ -226,9 +637,17 @@ func readPantryURI(vaultRoot, hostPart, pathPart, query string, offset, limit in
 		items := sliceWindow(boxes, offset, limit)
 		return marshalWorkspaceJSON(map[string]any{"engine": "astercore", "count": len(boxes), "boxes": items})
 	}
+	if hostPart == "box" && pathPart != "" {
+		for _, b := range boxes {
+			if b.ID == pathPart {
+				return marshalWorkspaceJSON(b)
+			}
+		}
+		return "", fmt.Errorf("pantry box %q not found", pathPart)
+	}
 	if hostPart == "item" && pathPart != "" {
 		for _, r := range reagents {
-			if r.ID == pathPart {
+			if r.ID == pathPart || (r.LabelCode != "" && r.LabelCode == pathPart) {
 				return marshalWorkspaceJSON(r)
 			}
 		}
@@ -259,13 +678,13 @@ func readPantryURI(vaultRoot, hostPart, pathPart, query string, offset, limit in
 			if !isExpiring && !isExpired {
 				continue
 			}
-		case "", "all", "search", "matched":
+		case "", "all", "items", "search", "matched":
 			// matched on disk-only returns all matching query
 		default:
 			return "", fmt.Errorf("unsupported pantry:// view %q", hostPart)
 		}
 		if q != "" {
-			hay := strings.ToLower(r.ID + " " + r.Name + " " + r.Location + " " + r.LotNumber + " " + r.CatalogNumber + " " + r.Status)
+			hay := strings.ToLower(r.ID + " " + r.LabelCode + " " + r.Name + " " + r.Location + " " + r.LotNumber + " " + r.CatalogNumber + " " + r.Status + " " + r.BoxID + " " + r.Notes)
 			if !strings.Contains(hay, q) {
 				continue
 			}
@@ -281,10 +700,18 @@ func readPantryURI(vaultRoot, hostPart, pathPart, query string, offset, limit in
 	})
 }
 
-func readVivariumURI(vaultRoot, hostPart, query string, offset, limit int) (string, error) {
+func readVivariumURI(vaultRoot, hostPart, pathPart, query string, offset, limit int) (string, error) {
 	_, _, viv, err := loadPantryJSONL(vaultRoot)
 	if err != nil {
 		return "", err
+	}
+	if hostPart == "cage" && pathPart != "" {
+		for _, v := range viv {
+			if v.ID == pathPart || (v.CageCode != "" && v.CageCode == pathPart) {
+				return marshalWorkspaceJSON(v)
+			}
+		}
+		return "", fmt.Errorf("vivarium cage %q not found", pathPart)
 	}
 	today := time.Now().AddDate(0, 0, 30).Format("2006-01-02")
 	q := strings.ToLower(strings.TrimSpace(query))
@@ -294,7 +721,7 @@ func readVivariumURI(vaultRoot, hostPart, query string, offset, limit int) (stri
 			continue
 		}
 		if q != "" {
-			hay := strings.ToLower(v.ID + " " + v.Name + " " + v.CageCode + " " + v.Strain + " " + v.Location)
+			hay := strings.ToLower(v.ID + " " + v.Name + " " + v.CageCode + " " + v.Strain + " " + v.Location + " " + v.Room + " " + v.RackPos + " " + v.IACUCNo)
 			if !strings.Contains(hay, q) {
 				continue
 			}
@@ -321,6 +748,13 @@ func readCalendarURI(vaultRoot, hostPart, pathPart string, vals url.Values, quer
 	case "", "today":
 		for _, ev := range sorted {
 			if ev.DateYMD == today {
+				matched = append(matched, ev)
+			}
+		}
+	case "week":
+		cutoff := time.Now().AddDate(0, 0, 7).Format("2006-01-02")
+		for _, ev := range sorted {
+			if ev.DateYMD >= today && ev.DateYMD <= cutoff {
 				matched = append(matched, ev)
 			}
 		}
@@ -355,8 +789,21 @@ func readCalendarURI(vaultRoot, hostPart, pathPart string, vals url.Values, quer
 				matched = append(matched, ev)
 			}
 		}
-	case "all":
+	case "all", "events":
 		matched = sorted
+		if dateExpr := vals.Get("date"); dateExpr != "" {
+			if parsed, perr := host.ParseWorkspaceURI("calendar://events?date=" + dateExpr); perr == nil {
+				if fe, ok := parsed.Filters["date"]; ok {
+					var dateMatched []schedule.Event
+					for _, ev := range matched {
+						if host.MatchStringFilter(ev.DateYMD, fe) {
+							dateMatched = append(dateMatched, ev)
+						}
+					}
+					matched = dateMatched
+				}
+			}
+		}
 	default:
 		return "", fmt.Errorf("unsupported calendar:// view %q", hostPart)
 	}

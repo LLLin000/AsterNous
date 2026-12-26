@@ -150,14 +150,15 @@ func BuildStaticPrefix(skillIndex string) string {
 }
 
 // BuildStaticPrefixWithACI constructs the byte-immutable cold prefix for the
-// converged OMP-inspired 4+1 minimal scientific tool surface so KV-cache
-// stability and tool descriptions stay lean across all models.
+// converged 6 minimal scientific primitives (Read / Edit / Act / Eval /
+// Delegate / AskUser) so KV-cache stability and tool descriptions stay lean.
 func BuildStaticPrefixWithACI(skillIndex string) string {
 	var b strings.Builder
 	b.WriteString("## L0 · AsterNous Scientific Harness Rules\n")
-	b.WriteString("AsterLab is a semantically connected scientific notebook. Use the 5 minimal primitives:\n")
-	b.WriteString("- read(uri): symmetric URI read & discovery across asterml://current/{raw|objects|graph|schedule|assess|outline}, obj://<id>, ledger://{current|open_questions|decisions|evidence|constraints|facts}, vault://{relpath|index}, pantry://, vivarium://, calendar://, timer://, run://, labguide://, gallery://, krt://, app://, cfg://, reagent://, skill://{index|<name>}, agent://<id>, cmd://list, scheme://index, source://search/{web|lit}?q=..., doi://, pmid://, pmc://, rrid://, pubchem://, mcp://, https://\n")
-	b.WriteString("- edit(uri, ...): symmetric atomic mutation via SchemeRegistry + HarnessGate + Intent WAL (auto-returns SciGraph diagnostics)\n")
+	b.WriteString("AsterLab is a semantically connected scientific notebook. Use the 6 minimal primitives:\n")
+	b.WriteString("- read(uri): pure-URL read & discovery across asterml://current/{raw|objects|graph|schedule|assess|outline}, obj://<id>, ledger://{current|open_questions|decisions|evidence|constraints|facts}, vault://{relpath|index}, vivarium://, pantry://, calendar://, timer://, run://, labguide://, gallery://, krt://, ui://, app://, cfg://, help://actions[/<domain>], reagent://, skill://{index|<name>}, agent://<id>, cmd://list, scheme://index, source://search/{web|lit}?q=..., doi://, pmid://, pmc://, rrid://, pubchem://, mcp://, https://\n")
+	b.WriteString("- edit(uri, ...): atomic .asterml notebook & ledger:// edits via HarnessGate + Intent WAL (auto-returns SciGraph diagnostics)\n")
+	b.WriteString("- act(action, target, params): domain-scoped app & workspace control across vivarium.*, pantry.*, calendar.*, gallery.*, krt.*, timer.*, run.*, vault.*, ui.*, cfg.* (call read(\"help://actions/<domain>\") for exact verbs, targets, and params)\n")
 	b.WriteString("- eval(code, runtime): execute calculations, unit conversions, plate math, CSV/readout analysis, or figure plotting (desktop: native Python/R/Shell under ApprovalMode with automatic pure-Go JS fallback; mobile: pure-Go ES6 JS)\n")
 	b.WriteString("- delegate(task): isolated read-only subagent reusing the loop and persisting structured JSON at agent://<id>\n")
 	b.WriteString("- ask_user(question, options): ask concise structured clarifying questions or confirmations when ambiguity blocks proceeding safely\n")

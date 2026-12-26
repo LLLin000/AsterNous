@@ -18,6 +18,7 @@ import (
 	"github.com/LLLin000/AsterNous/pkg/aci"
 	"github.com/LLLin000/AsterNous/pkg/compaction"
 	"github.com/LLLin000/AsterNous/pkg/control"
+	"github.com/LLLin000/AsterNous/pkg/host"
 	modelpkg "github.com/LLLin000/AsterNous/pkg/model"
 	"github.com/LLLin000/AsterNous/pkg/tx"
 )
@@ -47,18 +48,20 @@ type LoopTool struct {
 
 // PendingWrite is the gob-free pure-JSON state for any suspended mutating tool call.
 type PendingWrite struct {
-	ToolName       string          `json:"tool_name"`
-	CallID         string          `json:"call_id"`
-	ArgsJSON       string          `json:"args_json"`
-	URI            string          `json:"uri"`
-	ExpectedHash   string          `json:"expected_hash"`
-	IdempotencyKey string          `json:"idempotency_key"`
-	DiffPreview    string          `json:"diff_preview"`
-	OpsJSON        json.RawMessage `json:"ops_json,omitempty"`
-	IsComputeDraft bool            `json:"is_compute_draft,omitempty"`
-	IsACI          bool            `json:"is_aci,omitempty"`
-	SkipApproval   bool            `json:"-"`
-	BlockedOutput  string          `json:"-"`
+	ToolName       string                      `json:"tool_name"`
+	CallID         string                      `json:"call_id"`
+	ArgsJSON       string                      `json:"args_json"`
+	URI            string                      `json:"uri"`
+	ExpectedHash   string                      `json:"expected_hash"`
+	IdempotencyKey string                      `json:"idempotency_key"`
+	DiffPreview    string                      `json:"diff_preview"`
+	OpsJSON        json.RawMessage             `json:"ops_json,omitempty"`
+	PreparedAction *host.WorkspaceEditPrepared `json:"prepared_action,omitempty"`
+	ForceApproval  bool                        `json:"force_approval,omitempty"`
+	IsComputeDraft bool                        `json:"is_compute_draft,omitempty"`
+	IsACI          bool                        `json:"is_aci,omitempty"`
+	SkipApproval   bool                        `json:"-"`
+	BlockedOutput  string                      `json:"-"`
 }
 
 // QueuedToolCall persists a single tool call inside a LoopCheckpoint.
@@ -472,7 +475,7 @@ func executeSingleTool(
 		}
 	}
 	if !ok {
-		err := codedErr("UNKNOWN_TOOL", fmt.Sprintf("unknown tool %q", toolName), `use one of the 5 primitives: read, edit, eval, delegate, ask_user (call read("scheme://index") to inspect available URI schemes)`)
+		err := codedErr("UNKNOWN_TOOL", fmt.Sprintf("unknown tool %q", toolName), `use one of the 6 primitives: read, edit, act, eval, delegate, ask_user (call read("scheme://index") or read("help://actions") to discover URIs & actions)`)
 		txt, _ := recordToolOutcome(cfg, toolName, callID, argsJSON, time.Now(), "", false, err)
 		return batchToolResult{callID: callID, toolName: toolName, content: txt}, nil, true
 	}
@@ -539,6 +542,9 @@ func executeSingleTool(
 					}
 				}
 			case ApprovalAskEveryTime:
+				skipApproval = false
+			}
+			if pw.ForceApproval {
 				skipApproval = false
 			}
 			if !skipApproval {

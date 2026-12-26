@@ -149,10 +149,89 @@ func (wl *WorkspaceLedger) save() error {
 	return os.Rename(tmp, wl.path)
 }
 
+// MaxVaultInstructionsBytes caps <VaultRoot>/.asterlab/instructions.md loaded
+// into the frozen L0 static prefix so KV-cache prefixes remain lean and bounded.
+const MaxVaultInstructionsBytes = 8 * 1024
+
+// ActivePageContext captures the user's currently active AsterLab page/view
+// state. It is injected strictly via append-only <system-reminder> when its
+// SHA-256 fingerprint changes — never mutating the L0 cold prefix.
+type ActivePageContext struct {
+	PageKind        string   `json:"page_kind,omitempty"`
+	PageTitle       string   `json:"page_title,omitempty"`
+	DocPath         string   `json:"doc_path,omitempty"`
+	ModeLab         bool     `json:"mode_lab,omitempty"`
+	SelectedURIs    []string `json:"selected_uris,omitempty"`
+	SelectedSummary string   `json:"selected_summary,omitempty"`
+	FocusStep       string   `json:"focus_step,omitempty"`
+}
+
+func (c ActivePageContext) IsZero() bool {
+	return strings.TrimSpace(c.PageKind) == "" &&
+		strings.TrimSpace(c.PageTitle) == "" &&
+		strings.TrimSpace(c.DocPath) == "" &&
+		!c.ModeLab &&
+		len(c.SelectedURIs) == 0 &&
+		strings.TrimSpace(c.SelectedSummary) == "" &&
+		strings.TrimSpace(c.FocusStep) == ""
+}
+
+func (c ActivePageContext) clone() ActivePageContext {
+	cp := c
+	if len(c.SelectedURIs) > 0 {
+		cp.SelectedURIs = append([]string(nil), c.SelectedURIs...)
+	}
+	return cp
+}
+
+// LoadVaultInstructions loads optional <vaultRoot>/.asterlab/instructions.md
+// capped safely at MaxVaultInstructionsBytes (8 KB) on a valid UTF-8 boundary.
+func LoadVaultInstructions(vaultRoot string) string {
+	if strings.TrimSpace(vaultRoot) == "" {
+		return ""
+	}
+	p := filepath.Join(vaultRoot, ".asterlab", "instructions.md")
+	data, err := os.ReadFile(p)
+	if err != nil || len(data) == 0 {
+		return ""
+	}
+	txt := strings.TrimSpace(string(data))
+	if txt == "" {
+		return ""
+	}
+	if len(txt) > MaxVaultInstructionsBytes {
+		cut := MaxVaultInstructionsBytes
+		for cut > 0 && (txt[cut]&0xC0) == 0x80 {
+			cut--
+		}
+		txt = strings.TrimRight(txt[:cut], " \t\r\n") + "\n... [instructions.md truncated at 8 KB]"
+	}
+	return txt
+}
+
 // BuildStaticPrefix constructs the byte-immutable cold system prefix for
 // KV-cache stability. Unified 5-primitive guidance is now the sole prefix path.
 func BuildStaticPrefix(skillIndex string) string {
 	return BuildStaticPrefixWithACI(skillIndex)
+}
+
+// BuildStaticPrefixWithInstructions constructs the byte-immutable cold L0
+// prefix with optional vault-scoped .asterlab/instructions.md appended.
+func BuildStaticPrefixWithInstructions(skillIndex, vaultInstructions string) string {
+	base := BuildStaticPrefixWithACI(skillIndex)
+	vi := strings.TrimSpace(vaultInstructions)
+	if vi == "" {
+		return base
+	}
+	var b strings.Builder
+	b.WriteString(base)
+	if !strings.HasSuffix(base, "\n") {
+		b.WriteByte('\n')
+	}
+	b.WriteString("\n## L0 · Vault Instructions (.asterlab/instructions.md)\n")
+	b.WriteString(vi)
+	b.WriteByte('\n')
+	return b.String()
 }
 
 // BuildStaticPrefixWithACI constructs the byte-immutable cold prefix for the
@@ -183,6 +262,12 @@ func BuildStaticPrefixWithACI(skillIndex string) string {
 // latest user turn so KV-cache prefixes remain intact while keeping L1 invariants
 // and L2 LiveDocument status salient.
 func BuildTailReminder(wl *WorkspaceLedger, doc *tx.LiveDocument, focusStep string) (string, tx.ContextNotice, error) {
+	return BuildTailReminderWithPage(wl, doc, focusStep, ActivePageContext{})
+}
+
+// BuildTailReminderWithPage constructs the hot tail <system-reminder> including
+// L1 WorkspaceLedger, L2 LiveDocument status, and L3 ActivePageContext / focus.
+func BuildTailReminderWithPage(wl *WorkspaceLedger, doc *tx.LiveDocument, focusStep string, page ActivePageContext) (string, tx.ContextNotice, error) {
 	var notice tx.ContextNotice
 	if doc != nil {
 		var err error
@@ -223,6 +308,34 @@ func BuildTailReminder(wl *WorkspaceLedger, doc *tx.LiveDocument, focusStep stri
 			b.WriteString(fmt.Sprintf("- Notice: %s\n", notice.Message))
 		}
 	}
+	if !page.IsZero() {
+		b.WriteString("## L3 · Active Page Context\n")
+		if v := strings.TrimSpace(page.PageKind); v != "" {
+			b.WriteString("- PageKind: " + v + "\n")
+		}
+		if v := strings.TrimSpace(page.PageTitle); v != "" {
+			b.WriteString("- PageTitle: " + v + "\n")
+		}
+		if v := strings.TrimSpace(page.DocPath); v != "" {
+			b.WriteString("- DocPath: " + v + "\n")
+		}
+		if page.ModeLab {
+			b.WriteString("- ModeLab: true\n")
+		}
+		if len(page.SelectedURIs) > 0 {
+			uris := page.SelectedURIs
+			if len(uris) > 12 {
+				uris = uris[:12]
+			}
+			b.WriteString("- SelectedURIs: " + strings.Join(uris, ", ") + "\n")
+		}
+		if v := strings.TrimSpace(page.SelectedSummary); v != "" {
+			b.WriteString("- SelectedSummary: " + truncateRunes(strings.ReplaceAll(v, "\n", " "), 500) + "\n")
+		}
+		if v := strings.TrimSpace(page.FocusStep); v != "" && strings.TrimSpace(focusStep) == "" {
+			b.WriteString("- FocusStep: " + v + "\n")
+		}
+	}
 	if focusStep != "" {
 		b.WriteString("## L3 · Focus\n")
 		b.WriteString(focusStep + "\n")
@@ -245,6 +358,12 @@ const (
 	systemReminderOpenTag  = "<system-reminder>"
 	systemReminderCloseTag = "</system-reminder>"
 )
+
+// StripSystemReminders removes <system-reminder>, <semantic-assist>, and
+// <referenced_objects> blocks for clean user bubble display on reload.
+func StripSystemReminders(s string) string {
+	return tx.StripSystemReminders(s)
+}
 
 // StripSystemReminderBlocks removes all <system-reminder>...</system-reminder>
 // spans from s while preserving surrounding user text cleanly.

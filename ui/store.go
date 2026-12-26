@@ -7,7 +7,17 @@
 package ui
 
 import (
+	"bytes"
+	"encoding/json"
 	"fmt"
+	"image"
+	_ "image/gif"
+	_ "image/jpeg"
+	_ "image/png"
+	"mime"
+	"os"
+	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -20,6 +30,8 @@ import (
 	asternous "github.com/LLLin000/AsterNous"
 	"github.com/LLLin000/AsterNous/pkg/auth"
 	"github.com/LLLin000/AsterNous/pkg/model"
+	"github.com/LLLin000/AsterNous/pkg/runtime"
+	"github.com/LLLin000/AsterNous/pkg/tx"
 )
 
 const (
@@ -75,13 +87,67 @@ type ToolCallMeta struct {
 	Error         string
 }
 
+// ReferenceCandidate describes a URI-backed @ reference item returned by
+// OnQueryReferences for the composer's @ picker (aligned with read URIs).
+type ReferenceCandidate struct {
+	Kind     string // "vault" | "pantry" | "vivarium" | "calendar" | "gallery" | "run" | "krt" | "ledger" | "role"
+	Label    string
+	Subtitle string
+	URI      string
+}
+
+// TurnTelemetry captures per-turn model usage, latency, throughput, and cost.
+type TurnTelemetry struct {
+	ModelID          string
+	InputTokens      int
+	OutputTokens     int
+	CacheReadTokens  int
+	CacheWriteTokens int
+	CostUSD          float64
+	FirstTokenMs     int64
+	DurationMs       int64
+	TPS              float64
+}
+
+// SubagentToolStep captures a single tool invocation inside a subagent run.
+type SubagentToolStep struct {
+	ToolName string
+	Label    string
+	Status   string // "running" | "done" | "error"
+	Output   string
+}
+
+// SubagentRun tracks live streaming state & reloadable transcript of one subagent.
+type SubagentRun struct {
+	AgentID       string
+	ParentTurnID  string
+	TaskTitle     string
+	StepLabel     string
+	Thinking      string
+	Text          string
+	Tools         []SubagentToolStep
+	ToolStepsUsed int
+	InputTokens   int
+	OutputTokens  int
+	ElapsedMs     int64
+	StartedAt     time.Time
+	UpdatedAt     time.Time
+	Done             bool
+	Cancelled        bool
+	IsError          bool
+	Error            string
+	TranscriptLoaded bool
+}
+
 // SubagentStatus tracks live progress of a delegated subagent run.
 type SubagentStatus struct {
 	AgentID      string
 	ParentTurnID string
+	TaskTitle    string
 	Text         string
 	UpdatedAt    time.Time
 	Done         bool
+	Cancelled    bool
 	IsError      bool
 }
 
@@ -107,18 +173,21 @@ type AskUserEcho struct {
 // TurnExt stores AsterNous-specific reactive extensions keyed per TurnModel.ID
 // without modifying AsterUI/agent.TurnModel.
 type TurnExt struct {
-	EntryID     string
-	ToolMeta    map[string]ToolCallMeta // keyed by CallID / ToolCallID
-	Subagents   *ui.Signal[[]SubagentStatus]
-	Compactions *ui.Signal[[]CompactionDivider]
-	Artifacts   *ui.Signal[[]chatfence.MediaArtifact]
-	AskAnswers  *ui.Signal[[]AskUserEcho]
-	Cancelled   *ui.Signal[bool]
-	StartedAt   time.Time
-	FinishedAt  time.Time
-	ThinkingMs  *ui.Signal[int64]
-	TxSummary   *ui.Signal[string]
-	TxDiff      *ui.Signal[string]
+	EntryID       string
+	EntryIDSig    *ui.Signal[string]
+	ToolMeta      map[string]ToolCallMeta // keyed by CallID / ToolCallID
+	Subagents     *ui.Signal[[]SubagentStatus]
+	Compactions   *ui.Signal[[]CompactionDivider]
+	Artifacts     *ui.Signal[[]chatfence.MediaArtifact]
+	AskAnswers    *ui.Signal[[]AskUserEcho]
+	Cancelled     *ui.Signal[bool]
+	StartedAt     time.Time
+	FinishedAt    time.Time
+	ThinkingMs    *ui.Signal[int64]
+	TxSummary     *ui.Signal[string]
+	TxDiff        *ui.Signal[string]
+	Telemetry     *ui.Signal[TurnTelemetry]
+	usageRecorded bool
 }
 
 // UIError powers the docked non-focus-stealing error banner above the composer.
@@ -148,21 +217,31 @@ type MCPServerEntry struct {
 // SessionHooks allows overlays, composer commands, and transcript actions to
 // invoke live session operations cleanly in both live and test setups.
 type SessionHooks struct {
-	OnBranch            func(fromEntryID, label string) (string, error)
-	OnRewind            func(toEntryID string) error
-	OnCompact           func() error
-	OnHandoff           func(localOnly bool) (string, string, error)
-	OnQueueFollowUp     func(msg string)
-	OnRemoveSteering    func(idx int)
-	OnRemoveFollowUp    func(idx int)
-	OnApproveSession    func(interruptID string)
-	OnAnswerAskUser     func(interruptID, answer string)
-	OnDenyAndSteer      func(interruptID, feedback string)
-	OnRetryLast         func(prompt string)
-	OnRefreshList       func() ([]SessionMeta, error)
-	OnSwitchSession     func(sessionID string) error
-	OnNewSession        func()
-	OnOpenMediaArtifact func(path string)
+	OnBranch                 func(fromEntryID, label string) (string, error)
+	OnRewind                 func(toEntryID string) error
+	OnCompact                func() error
+	OnCompactWithFocus       func(focus string) error
+	OnClearHistory           func() error
+	OnHandoff                func(localOnly bool) (string, string, error)
+	OnQueueFollowUp          func(msg string)
+	OnRemoveSteering         func(idx int)
+	OnRemoveFollowUp         func(idx int)
+	OnApproveSession         func(interruptID string)
+	OnAnswerAskUser          func(interruptID, answer string)
+	OnDenyAndSteer           func(interruptID, feedback string)
+	OnRetryLast              func(prompt string)
+	OnRefreshList            func() ([]SessionMeta, error)
+	OnSwitchSession          func(sessionID string) error
+	OnNewSession             func()
+	OnDeleteSession          func(sessionID string) error
+	OnRenameSession          func(sessionID, title string) error
+	OnSearchSessions         func(query string) ([]SessionMeta, error)
+	OnListBranches           func() []tx.BranchLeaf
+	OnSwitchBranch           func(entryID string) error
+	OnCancelSubagent         func(agentID string) bool
+	OnLoadSubagentTranscript func(agentID string) ([]runtime.SubagentTraceEvent, error)
+	OnQueryReferences        func(scope, query string) []ReferenceCandidate
+	OnOpenMediaArtifact      func(path string)
 }
 
 // TraceSnapshot summarizes session telemetry for SectionTrace.
@@ -176,78 +255,107 @@ type TraceSnapshot struct {
 // ChatStore is the headless Signal-backed ViewModel connecting
 // control.EventBus, auth.Store, and asternous.Session to the Tern-OMP UI.
 type ChatStore struct {
-	mu              sync.Mutex
-	turns           map[string]*agent.TurnModel
-	turnExt         map[string]*TurnExt
-	turnOrd         []string
-	sceneCards      map[string]*vizui.SceneCardState
-	draftCards      map[string]*DraftWidgetCardState
-	settingsDraft   *SettingsDraft
-	nextSeq         int
-	apiKey          string
-	exaKey          string
-	authStore       *auth.Store
-	skillsReg       *asternous.SkillsRegistry
-	mcpReg          *asternous.MCPRegistry
-	approvalMetaMu  sync.Mutex
-	approvalArmedAt map[string]time.Time
-	approvalForced  map[string]bool
-	lastPrompt      string
-	activeModelProv string
+	mu                sync.Mutex
+	turns             map[string]*agent.TurnModel
+	turnExt           map[string]*TurnExt
+	turnOrd           []string
+	sceneCards        map[string]*vizui.SceneCardState
+	draftCards        map[string]*DraftWidgetCardState
+	settingsDraft     *SettingsDraft
+	nextSeq           int
+	apiKey            string
+	exaKey            string
+	authStore         *auth.Store
+	skillsReg         *asternous.SkillsRegistry
+	mcpReg            *asternous.MCPRegistry
+	approvalMetaMu    sync.Mutex
+	approvalArmedAt   map[string]time.Time
+	approvalForced    map[string]bool
+	lastPrompt        string
+	activeModelProv   string
+	draftRefs         map[string]ReferenceCandidate
+	promptHistory     []string
+	historyIdx        int
+	historySavedDraft string
+	sessionDrafts      map[string]string
+	lastPageIdentity   string
+	recordedUsageTurns map[string]bool
+	onAttentionChange  func()
 
-	Turns                *ui.Signal[[]*agent.TurnModel]
-	Input                *ui.Signal[string]
-	Streaming            *ui.Signal[bool]
-	Effort               *ui.Signal[agent.EffortLevel]
-	Usage                *ui.Signal[agent.UsageSnapshot]
-	Settings             *ui.Signal[SettingsState]
-	Trace                *ui.Signal[TraceSnapshot]
-	ActiveTab            *ui.Signal[int] // 0 = Chat, 1 = Settings
-	MobilePreview        *ui.Signal[bool]
-	DebugMode            *ui.Signal[bool]
-	ModeLab              *ui.Signal[bool]
-	SettingsPage         *ui.Signal[SettingsSection]
-	MobileInDetail       *ui.Signal[bool]
-	Sessions             *ui.Signal[[]SessionMeta]
-	ActiveSessionID      *ui.Signal[string]
-	ActiveBranch         *ui.Signal[string]
-	Branches             *ui.Signal[[]BranchOption]
-	Ledger               *ui.Signal[[]asternous.WorkspaceEntry]
-	LedgerExpanded       *ui.Signal[bool]
-	Attachments          *ui.Signal[[]PendingAttachment]
-	AttachmentChips      *ui.Signal[[]agent.AttachmentChip]
-	SelectedModel        *ui.Signal[string]
-	ModelPickerOpen      *ui.Signal[bool]
-	AdvancedSettingsOpen *ui.Signal[bool]
-	ProbedModels         *ui.Signal[[]model.CatalogEntry]
-	RecentModels         *ui.Signal[[]string]
-	AuthVersion          *ui.Signal[int]
-	Overlay              *ui.Signal[OverlayKind]
-	OverlayHost          *ui.Signal[string]
-	LoginTargetID        *ui.Signal[string]
-	OverlayQuery         *ui.Signal[string]
-	PendingSteerings     *ui.Signal[[]string]
-	PendingFollowUps     *ui.Signal[[]string]
-	LastError            *ui.Signal[*UIError]
-	ErrorExpanded        *ui.Signal[bool]
-	SlashOpen            *ui.Signal[bool]
-	SlashMode            *ui.Signal[string] // "/" | "@"
-	SlashQuery           *ui.Signal[string]
-	LearnedHints         *ui.Signal[map[string]int]
-	Compactions          *ui.Signal[[]CompactionDivider]
-	GlobalStatus         *ui.Signal[string]
-	MCPConfigs           *ui.Signal[[]MCPServerEntry]
-	ConnStatus           *ui.Signal[string]
-	ConnLatencyMs        *ui.Signal[int64]
-	ConnError            *ui.Signal[string]
+	Turns                 *ui.Signal[[]*agent.TurnModel]
+	Input                 *ui.Signal[string]
+	Streaming             *ui.Signal[bool]
+	Effort                *ui.Signal[agent.EffortLevel]
+	Usage                 *ui.Signal[agent.UsageSnapshot]
+	CacheWriteTokens      *ui.Signal[int]
+	Settings              *ui.Signal[SettingsState]
+	Trace                 *ui.Signal[TraceSnapshot]
+	ActiveTab             *ui.Signal[int] // 0 = Chat, 1 = Settings
+	MobilePreview         *ui.Signal[bool]
+	DebugMode             *ui.Signal[bool]
+	ModeLab               *ui.Signal[bool]
+	SettingsPage          *ui.Signal[SettingsSection]
+	MobileInDetail        *ui.Signal[bool]
+	Sessions              *ui.Signal[[]SessionMeta]
+	ActiveSessionID       *ui.Signal[string]
+	ActiveBranch          *ui.Signal[string]
+	Branches              *ui.Signal[[]BranchOption]
+	BranchLeaves          *ui.Signal[[]tx.BranchLeaf]
+	Ledger                *ui.Signal[[]asternous.WorkspaceEntry]
+	LedgerExpanded        *ui.Signal[bool]
+	Attachments           *ui.Signal[[]PendingAttachment]
+	AttachmentChips       *ui.Signal[[]agent.AttachmentChip]
+	DraftRefTokens        *ui.Signal[[]ReferenceCandidate]
+	SelectedModel         *ui.Signal[string]
+	ModelPickerOpen       *ui.Signal[bool]
+	AdvancedSettingsOpen  *ui.Signal[bool]
+	ProbedModels          *ui.Signal[[]model.CatalogEntry]
+	RecentModels          *ui.Signal[[]string]
+	AuthVersion           *ui.Signal[int]
+	Overlay               *ui.Signal[OverlayKind]
+	OverlayHost           *ui.Signal[string]
+	LoginTargetID         *ui.Signal[string]
+	OverlayQuery          *ui.Signal[string]
+	PendingSteerings      *ui.Signal[[]string]
+	PendingFollowUps      *ui.Signal[[]string]
+	LastError             *ui.Signal[*UIError]
+	ErrorExpanded         *ui.Signal[bool]
+	SlashOpen             *ui.Signal[bool]
+	SlashMode             *ui.Signal[string] // "/" | "@"
+	SlashQuery            *ui.Signal[string]
+	LearnedHints          *ui.Signal[map[string]int]
+	Compactions           *ui.Signal[[]CompactionDivider]
+	GlobalStatus          *ui.Signal[string]
+	MCPConfigs            *ui.Signal[[]MCPServerEntry]
+	ConnStatus            *ui.Signal[string]
+	ConnLatencyMs         *ui.Signal[int64]
+	ConnError             *ui.Signal[string]
+	ActivePageContext     *ui.Signal[runtime.ActivePageContext]
+	ContextDetached       *ui.Signal[bool]
+	ContextPopoverOpen    *ui.Signal[bool]
+	Subagents             *ui.Signal[[]SubagentRun]
+	ActiveSubagentID      *ui.Signal[string]
+	SubagentPanelExpanded *ui.Signal[bool]
 
 	// RootOverlayMounted is set by host apps (e.g. AsterLab) that mount
 	// RenderRootOverlays at the root window layer so RenderChat and
 	// RenderSettings do not render duplicate or nested overlays.
 	RootOverlayMounted bool
+	// HideSessionHeader allows hosts rendering RenderSessionTabBar in their
+	// drawer chrome to suppress the duplicate single-session header inside RenderChat.
+	HideSessionHeader bool
 	// OnRequestCloseHostSettings is invoked before opening a root overlay from
 	// Settings so modals like /login float standalone without Settings behind them.
 	OnRequestCloseHostSettings func()
+
+	// PostFn optionally marshals async Signal mutations (e.g. from /compact or /handoff)
+	// back onto the UI goroutine.
+	PostFn func(func())
+
+	// OnSaveDraft optionally persists per-session draft changes to host storage.
+	OnSaveDraft func(sessionID, draft string)
+	// DraftStoragePath optionally specifies a JSON file path for automatic draft persistence.
+	DraftStoragePath string
 
 	// VaultRoot optionally supplies the workspace root directory so local
 	// relative image paths in Markdown resolve safely inside chatfence.
@@ -270,57 +378,69 @@ type ChatStore struct {
 func NewChatStore() *ChatStore {
 	def := DefaultSettings()
 	s := &ChatStore{
-		turns:                make(map[string]*agent.TurnModel),
-		turnExt:              make(map[string]*TurnExt),
-		sceneCards:           make(map[string]*vizui.SceneCardState),
-		draftCards:           make(map[string]*DraftWidgetCardState),
-		approvalArmedAt:      make(map[string]time.Time),
-		approvalForced:       make(map[string]bool),
-		Turns:                ui.NewSignalFunc[[]*agent.TurnModel](nil, nil),
-		Input:                ui.NewSignal(""),
-		Streaming:            ui.NewSignal(false),
-		Effort:               ui.NewSignal(def.Effort),
-		Usage:                ui.NewSignal(agent.UsageSnapshot{MaxToolSteps: def.MaxToolSteps}),
-		Settings:             ui.NewSignal(def),
-		Trace:                ui.NewSignal(TraceSnapshot{}),
-		ActiveTab:            ui.NewSignal(0),
-		MobilePreview:        ui.NewSignal(false),
-		DebugMode:            ui.NewSignal(false),
-		ModeLab:              ui.NewSignal(def.ModeLabShield),
-		SettingsPage:         ui.NewSignal(SectionModels),
-		MobileInDetail:       ui.NewSignal(false),
-		Sessions:             ui.NewSignalFunc[[]SessionMeta](nil, nil),
-		ActiveSessionID:      ui.NewSignal("default"),
-		ActiveBranch:         ui.NewSignal(""),
-		Branches:             ui.NewSignalFunc[[]BranchOption](nil, nil),
-		Ledger:               ui.NewSignalFunc[[]asternous.WorkspaceEntry](nil, nil),
-		LedgerExpanded:       ui.NewSignal(false),
-		Attachments:          ui.NewSignalFunc[[]PendingAttachment](nil, nil),
-		AttachmentChips:      ui.NewSignalFunc[[]agent.AttachmentChip](nil, nil),
-		SelectedModel:        ui.NewSignal(def.ModelID),
-		ModelPickerOpen:      ui.NewSignal(false),
-		AdvancedSettingsOpen: ui.NewSignal(false),
-		ProbedModels:         ui.NewSignalFunc[[]model.CatalogEntry](nil, nil),
-		RecentModels:         ui.NewSignalFunc[[]string]([]string{def.ModelID}, nil),
-		AuthVersion:          ui.NewSignal(0),
-		Overlay:              ui.NewSignal(OverlayNone),
-		OverlayHost:          ui.NewSignal(""),
-		LoginTargetID:        ui.NewSignal(""),
-		OverlayQuery:         ui.NewSignal(""),
-		PendingSteerings:     ui.NewSignalFunc[[]string](nil, nil),
-		PendingFollowUps:     ui.NewSignalFunc[[]string](nil, nil),
-		LastError:            ui.NewSignal[*UIError](nil),
-		ErrorExpanded:        ui.NewSignal(false),
-		SlashOpen:            ui.NewSignal(false),
-		SlashMode:            ui.NewSignal(""),
-		SlashQuery:           ui.NewSignal(""),
-		LearnedHints:         ui.NewSignalFunc[map[string]int](map[string]int{}, nil),
-		Compactions:          ui.NewSignalFunc[[]CompactionDivider](nil, nil),
-		GlobalStatus:         ui.NewSignal(""),
-		MCPConfigs:           ui.NewSignalFunc[[]MCPServerEntry](nil, nil),
-		ConnStatus:           ui.NewSignal(""),
-		ConnLatencyMs:        ui.NewSignal[int64](0),
-		ConnError:            ui.NewSignal(""),
+		turns:                 make(map[string]*agent.TurnModel),
+		turnExt:               make(map[string]*TurnExt),
+		sceneCards:            make(map[string]*vizui.SceneCardState),
+		draftCards:            make(map[string]*DraftWidgetCardState),
+		approvalArmedAt:       make(map[string]time.Time),
+		approvalForced:        make(map[string]bool),
+		draftRefs:             make(map[string]ReferenceCandidate),
+		historyIdx:            -1,
+		sessionDrafts:         make(map[string]string),
+		Turns:                 ui.NewSignalFunc[[]*agent.TurnModel](nil, nil),
+		Input:                 ui.NewSignal(""),
+		Streaming:             ui.NewSignal(false),
+		Effort:                ui.NewSignal(def.Effort),
+		Usage:                 ui.NewSignal(agent.UsageSnapshot{MaxToolSteps: def.MaxToolSteps}),
+		CacheWriteTokens:      ui.NewSignal(0),
+		Settings:              ui.NewSignal(def),
+		Trace:                 ui.NewSignal(TraceSnapshot{}),
+		ActiveTab:             ui.NewSignal(0),
+		MobilePreview:         ui.NewSignal(false),
+		DebugMode:             ui.NewSignal(false),
+		ModeLab:               ui.NewSignal(def.ModeLabShield),
+		SettingsPage:          ui.NewSignal(SectionModels),
+		MobileInDetail:        ui.NewSignal(false),
+		Sessions:              ui.NewSignalFunc[[]SessionMeta](nil, nil),
+		ActiveSessionID:       ui.NewSignal("default"),
+		ActiveBranch:          ui.NewSignal(""),
+		Branches:              ui.NewSignalFunc[[]BranchOption](nil, nil),
+		BranchLeaves:          ui.NewSignalFunc[[]tx.BranchLeaf](nil, nil),
+		Ledger:                ui.NewSignalFunc[[]asternous.WorkspaceEntry](nil, nil),
+		LedgerExpanded:        ui.NewSignal(false),
+		Attachments:           ui.NewSignalFunc[[]PendingAttachment](nil, nil),
+		AttachmentChips:       ui.NewSignalFunc[[]agent.AttachmentChip](nil, nil),
+		DraftRefTokens:        ui.NewSignalFunc[[]ReferenceCandidate](nil, nil),
+		SelectedModel:         ui.NewSignal(def.ModelID),
+		ModelPickerOpen:       ui.NewSignal(false),
+		AdvancedSettingsOpen:  ui.NewSignal(false),
+		ProbedModels:          ui.NewSignalFunc[[]model.CatalogEntry](nil, nil),
+		RecentModels:          ui.NewSignalFunc[[]string]([]string{def.ModelID}, nil),
+		AuthVersion:           ui.NewSignal(0),
+		Overlay:               ui.NewSignal(OverlayNone),
+		OverlayHost:           ui.NewSignal(""),
+		LoginTargetID:         ui.NewSignal(""),
+		OverlayQuery:          ui.NewSignal(""),
+		PendingSteerings:      ui.NewSignalFunc[[]string](nil, nil),
+		PendingFollowUps:      ui.NewSignalFunc[[]string](nil, nil),
+		LastError:             ui.NewSignal[*UIError](nil),
+		ErrorExpanded:         ui.NewSignal(false),
+		SlashOpen:             ui.NewSignal(false),
+		SlashMode:             ui.NewSignal(""),
+		SlashQuery:            ui.NewSignal(""),
+		LearnedHints:          ui.NewSignalFunc[map[string]int](map[string]int{}, nil),
+		Compactions:           ui.NewSignalFunc[[]CompactionDivider](nil, nil),
+		GlobalStatus:          ui.NewSignal(""),
+		MCPConfigs:            ui.NewSignalFunc[[]MCPServerEntry](nil, nil),
+		ConnStatus:            ui.NewSignal(""),
+		ConnLatencyMs:         ui.NewSignal[int64](0),
+		ConnError:             ui.NewSignal(""),
+		ActivePageContext:     ui.NewSignalFunc(runtime.ActivePageContext{}, nil),
+		ContextDetached:       ui.NewSignal(false),
+		ContextPopoverOpen:    ui.NewSignal(false),
+		Subagents:             ui.NewSignalFunc[[]SubagentRun](nil, nil),
+		ActiveSubagentID:      ui.NewSignal(""),
+		SubagentPanelExpanded: ui.NewSignal(false),
 	}
 	return s
 }
@@ -333,6 +453,7 @@ func (s *ChatStore) ensureTurnExtLocked(turnID string) *TurnExt {
 		return ext
 	}
 	ext := &TurnExt{
+		EntryIDSig:  ui.NewSignal(""),
 		ToolMeta:    make(map[string]ToolCallMeta),
 		Subagents:   ui.NewSignalFunc[[]SubagentStatus](nil, nil),
 		Compactions: ui.NewSignalFunc[[]CompactionDivider](nil, nil),
@@ -343,9 +464,21 @@ func (s *ChatStore) ensureTurnExtLocked(turnID string) *TurnExt {
 		ThinkingMs:  ui.NewSignal[int64](0),
 		TxSummary:   ui.NewSignal(""),
 		TxDiff:      ui.NewSignal(""),
+		Telemetry:   ui.NewSignalFunc(TurnTelemetry{}, nil),
 	}
 	s.turnExt[turnID] = ext
 	return ext
+}
+
+// setTurnEntryIDLocked keeps both EntryID and its reactive signal in sync.
+func setTurnEntryIDLocked(ext *TurnExt, entryID string) {
+	if ext == nil || strings.TrimSpace(entryID) == "" {
+		return
+	}
+	ext.EntryID = entryID
+	if ext.EntryIDSig != nil {
+		ext.EntryIDSig.Set(entryID)
+	}
 }
 
 // isPendingAskUser reports whether interruptID (or the latest pending approval
@@ -791,6 +924,12 @@ func (s *ChatStore) HydratePendingForTurn(turnID string, req *asternous.Approval
 	if req.ForceApproval {
 		s.SetApprovalForced(req.InterruptID, true)
 	}
+	var needAttention bool
+	defer func() {
+		if needAttention {
+			s.notifyAttention()
+		}
+	}()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	modeLab := (s.ModeLab.Peek() || s.Settings.Peek().ModeLabShield) && isProtocolDocWriteURI(req.URI)
@@ -813,6 +952,7 @@ func (s *ChatStore) HydratePendingForTurn(turnID string, req *asternous.Approval
 			tm.Status.Set(agent.StatusWaiting)
 			tm.Approval.Set(spec)
 			s.Streaming.Set(false)
+			needAttention = true
 			return
 		}
 	}
@@ -825,6 +965,7 @@ func (s *ChatStore) HydratePendingForTurn(turnID string, req *asternous.Approval
 			tm.Status.Set(agent.StatusWaiting)
 			tm.Approval.Set(spec)
 			s.Streaming.Set(false)
+			needAttention = true
 			return
 		}
 	}
@@ -835,13 +976,13 @@ func (s *ChatStore) HydratePendingForTurn(turnID string, req *asternous.Approval
 	tm.Status.Set(agent.StatusWaiting)
 	tm.Approval.Set(spec)
 	s.Streaming.Set(false)
+	needAttention = true
 }
 
 // ClearApproval removes the pending approval card on a turn after user decision.
 func (s *ChatStore) ClearApproval(interruptID string) {
 	s.clearApprovalMeta(interruptID)
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	for _, id := range s.turnOrd {
 		tm := s.turns[id]
 		if tm == nil {
@@ -851,6 +992,11 @@ func (s *ChatStore) ClearApproval(interruptID string) {
 			tm.Approval.Set(nil)
 			tm.Status.Set(agent.StatusCompleted)
 		}
+	}
+	fn := s.onAttentionChange
+	s.mu.Unlock()
+	if fn != nil {
+		fn()
 	}
 }
 
@@ -865,6 +1011,94 @@ func (s *ChatStore) AddAttachment(att PendingAttachment) {
 	list := append([]PendingAttachment(nil), s.Attachments.Peek()...)
 	list = append(list, att)
 	s.syncAttachmentsLocked(list)
+}
+
+const maxComposerFileBytes = 20 << 20 // 20 MiB guard for dropped/attached files
+
+// AddFileAttachment reads a local file (image, PDF, CSV, AsterML, text) and
+// stages it as a PendingAttachment with image dimensions when applicable.
+func (s *ChatStore) AddFileAttachment(path string) error {
+	p := strings.TrimSpace(path)
+	if p == "" {
+		return fmt.Errorf("文件路径为空")
+	}
+	info, err := os.Stat(p)
+	if err != nil {
+		return err
+	}
+	if info.IsDir() {
+		return fmt.Errorf("暂不支持直接附加文件夹")
+	}
+	if info.Size() > maxComposerFileBytes {
+		return fmt.Errorf("附件超过 20 MB 上限")
+	}
+	data, err := os.ReadFile(p)
+	if err != nil {
+		return err
+	}
+	ext := strings.ToLower(filepath.Ext(p))
+	mimeType := mime.TypeByExtension(ext)
+	kind := "file"
+	var w, h int
+	switch ext {
+	case ".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp":
+		kind = "image"
+		if mimeType == "" {
+			mimeType = "image/" + strings.TrimPrefix(ext, ".")
+			if ext == ".jpg" {
+				mimeType = "image/jpeg"
+			}
+		}
+		if cfg, _, derr := image.DecodeConfig(bytes.NewReader(data)); derr == nil {
+			w, h = cfg.Width, cfg.Height
+		}
+	case ".pdf":
+		kind = "pdf"
+		if mimeType == "" {
+			mimeType = "application/pdf"
+		}
+	default:
+		if mimeType == "" {
+			mimeType = "text/plain"
+		}
+	}
+	s.AddAttachment(PendingAttachment{
+		Name:     filepath.Base(p),
+		Path:     p,
+		Kind:     kind,
+		MIMEType: mimeType,
+		Data:     data,
+		Width:    w,
+		Height:   h,
+	})
+	return nil
+}
+
+// AddImageAttachment stages an in-memory image (e.g. clipboard screenshot paste)
+// with auto-detected dimensions when w or h <= 0.
+func (s *ChatStore) AddImageAttachment(name, mimeType string, data []byte, w, h int) {
+	if len(data) == 0 {
+		return
+	}
+	if strings.TrimSpace(name) == "" {
+		name = fmt.Sprintf("剪贴板图片-%s.png", time.Now().Format("150405"))
+	}
+	if strings.TrimSpace(mimeType) == "" {
+		mimeType = "image/png"
+	}
+	if w <= 0 || h <= 0 {
+		if cfg, _, err := image.DecodeConfig(bytes.NewReader(data)); err == nil {
+			w, h = cfg.Width, cfg.Height
+		}
+	}
+	s.AddAttachment(PendingAttachment{
+		Name:     name,
+		Kind:     "image",
+		MIMEType: mimeType,
+		Data:     append([]byte(nil), data...),
+		Width:    w,
+		Height:   h,
+	})
 }
 
 // RemoveAttachment removes a staged attachment by ID.
@@ -924,4 +1158,863 @@ func (s *ChatStore) syncAttachmentsLocked(list []PendingAttachment) {
 		})
 	}
 	s.AttachmentChips.Set(chips)
+}
+
+// MarshalUI executes fn on the UI goroutine via PostFn or ui.Current().Post
+// when available, falling back to direct execution in headless tests.
+func (s *ChatStore) MarshalUI(fn func()) {
+	if fn == nil {
+		return
+	}
+	if s != nil && s.PostFn != nil {
+		s.PostFn(fn)
+		return
+	}
+	if c := tryCurrentUIContext(); c != nil {
+		c.Post(fn)
+		return
+	}
+	fn()
+}
+
+func (s *ChatStore) notifyAttention() {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	fn := s.onAttentionChange
+	s.mu.Unlock()
+	if fn != nil {
+		fn()
+	}
+}
+
+// HasPendingApproval reports whether any turn currently awaits user confirmation or ask_user.
+func (s *ChatStore) HasPendingApproval() bool {
+	if s == nil || s.Turns == nil {
+		return false
+	}
+	for _, tm := range s.Turns.Peek() {
+		if tm != nil && tm.Approval != nil && tm.Approval.Peek() != nil {
+			return true
+		}
+	}
+	return false
+}
+
+// HasActiveSubagents reports whether any delegated subagent is still running.
+func (s *ChatStore) HasActiveSubagents() bool {
+	if s == nil || s.Subagents == nil {
+		return false
+	}
+	for _, sub := range s.Subagents.Peek() {
+		if !sub.Done {
+			return true
+		}
+	}
+	return false
+}
+
+// AutoCompactThresholdTokens returns the active model's real auto-compaction
+// token threshold from pkg/model.DefaultModelProfile (defaults to 80% of window).
+func (s *ChatStore) AutoCompactThresholdTokens() int {
+	if s == nil {
+		return 0
+	}
+	st := s.Settings.Peek()
+	modelID := s.SelectedModel.Peek()
+	if modelID == "" {
+		modelID = st.ModelID
+	}
+	cw := s.ContextWindow()
+	prof := asternous.DefaultModelProfile(st.Dialect, modelID)
+	if prof.CompactThresholdTokens > 0 && prof.CompactThresholdTokens <= cw {
+		return prof.CompactThresholdTokens
+	}
+	if cw <= 0 {
+		return 0
+	}
+	return int(float64(cw) * 0.80)
+}
+
+// RecordTurnTelemetry records full per-turn telemetry (including CostUSD,
+// FirstTokenMs, DurationMs, CacheWriteTokens, and computed TPS) and updates
+// session-level usage without double counting.
+func (s *ChatStore) RecordTurnTelemetry(turnID string, tel TurnTelemetry) {
+	if s == nil {
+		return
+	}
+	if tel.OutputTokens > 0 {
+		genMs := tel.DurationMs - tel.FirstTokenMs
+		if genMs <= 0 {
+			genMs = tel.DurationMs
+		}
+		if genMs > 0 {
+			tel.TPS = float64(tel.OutputTokens) / (float64(genMs) / 1000.0)
+		}
+	}
+	s.mu.Lock()
+	var ext *TurnExt
+	if turnID != "" {
+		ext = s.ensureTurnExtLocked(turnID)
+	} else {
+		for i := len(s.turnOrd) - 1; i >= 0; i-- {
+			if tm := s.turns[s.turnOrd[i]]; tm != nil && !tm.Mine {
+				ext = s.ensureTurnExtLocked(tm.ID)
+				break
+			}
+		}
+	}
+	alreadyRecorded := false
+	if s.recordedUsageTurns == nil {
+		s.recordedUsageTurns = make(map[string]bool)
+	}
+	if turnID != "" && s.recordedUsageTurns[turnID] {
+		alreadyRecorded = true
+	}
+	if ext != nil {
+		if ext.usageRecorded {
+			alreadyRecorded = true
+		}
+		if tel.InputTokens > 0 || tel.OutputTokens > 0 || tel.CostUSD > 0 || tel.CacheReadTokens > 0 || tel.CacheWriteTokens > 0 {
+			ext.usageRecorded = true
+			if turnID != "" {
+				s.recordedUsageTurns[turnID] = true
+			}
+		}
+		if ext.Telemetry != nil {
+			prev := ext.Telemetry.Peek()
+			merged := tel
+			if merged.ModelID == "" {
+				merged.ModelID = prev.ModelID
+			}
+			if merged.InputTokens == 0 {
+				merged.InputTokens = prev.InputTokens
+			}
+			if merged.OutputTokens == 0 {
+				merged.OutputTokens = prev.OutputTokens
+			}
+			if merged.CacheReadTokens == 0 {
+				merged.CacheReadTokens = prev.CacheReadTokens
+			}
+			if merged.CacheWriteTokens == 0 {
+				merged.CacheWriteTokens = prev.CacheWriteTokens
+			}
+			if merged.CostUSD == 0 {
+				merged.CostUSD = prev.CostUSD
+			}
+			if merged.FirstTokenMs == 0 {
+				merged.FirstTokenMs = prev.FirstTokenMs
+			}
+			if merged.DurationMs == 0 {
+				merged.DurationMs = prev.DurationMs
+			}
+			if merged.OutputTokens > 0 {
+				genMs := merged.DurationMs - merged.FirstTokenMs
+				if genMs <= 0 {
+					genMs = merged.DurationMs
+				}
+				if genMs > 0 {
+					merged.TPS = float64(merged.OutputTokens) / (float64(genMs) / 1000.0)
+				}
+			}
+			ext.Telemetry.Set(merged)
+		}
+	}
+	s.mu.Unlock()
+
+	if !alreadyRecorded && (tel.InputTokens > 0 || tel.CacheReadTokens > 0 || tel.OutputTokens > 0 || tel.CostUSD > 0 || tel.CacheWriteTokens > 0) {
+		u := s.Usage.Peek()
+		u.InputTokens += tel.InputTokens
+		u.CachedTokens += tel.CacheReadTokens
+		u.OutputTokens += tel.OutputTokens
+		u.EstimatedCostUSD += tel.CostUSD
+		s.Usage.Set(u)
+		if s.CacheWriteTokens != nil && tel.CacheWriteTokens > 0 {
+			s.CacheWriteTokens.Set(s.CacheWriteTokens.Peek() + tel.CacheWriteTokens)
+		}
+	}
+}
+
+func pageContextIdentity(page runtime.ActivePageContext) string {
+	return strings.TrimSpace(page.PageKind) + "|" + strings.TrimSpace(page.PageTitle) + "|" + strings.TrimSpace(page.DocPath)
+}
+
+// SetActivePageContext updates the active AsterLab page context shown in the
+// calm Context Pill above the composer. Switching to a different page
+// automatically re-attaches context if the user previously clicked ×.
+func (s *ChatStore) SetActivePageContext(page runtime.ActivePageContext) {
+	if s == nil || s.ActivePageContext == nil {
+		return
+	}
+	ident := pageContextIdentity(page)
+	s.mu.Lock()
+	changed := ident != s.lastPageIdentity
+	s.lastPageIdentity = ident
+	s.mu.Unlock()
+
+	s.ActivePageContext.Set(page)
+	if changed && s.ContextDetached != nil {
+		s.ContextDetached.Set(false)
+	}
+}
+
+// DetachPageContext detaches the active page context for subsequent turns until
+// the user switches pages or re-attaches manually.
+func (s *ChatStore) DetachPageContext() {
+	if s != nil && s.ContextDetached != nil {
+		s.ContextDetached.Set(true)
+	}
+}
+
+// ReattachPageContext re-enables active page context injection.
+func (s *ChatStore) ReattachPageContext() {
+	if s != nil && s.ContextDetached != nil {
+		s.ContextDetached.Set(false)
+	}
+}
+
+// EffectiveActivePageContext returns the active page context if attached, or
+// a zero ActivePageContext when detached.
+func (s *ChatStore) EffectiveActivePageContext() runtime.ActivePageContext {
+	if s == nil || s.ActivePageContext == nil {
+		return runtime.ActivePageContext{}
+	}
+	if s.ContextDetached != nil && s.ContextDetached.Peek() {
+		return runtime.ActivePageContext{}
+	}
+	return s.ActivePageContext.Peek()
+}
+
+// InsertAtReference inserts a calm inline @Label reference token into Input
+// and registers its canonical URI in the per-draft reference map so Send
+// materializes @[Label](uri) for backend ResolveInlineURIReferences.
+func (s *ChatStore) InsertAtReference(cand ReferenceCandidate) {
+	if s == nil || strings.TrimSpace(cand.Label) == "" {
+		return
+	}
+	label := strings.TrimSpace(cand.Label)
+	uri := strings.TrimSpace(cand.URI)
+	token := "@" + label
+
+	cur := s.Input.Peek()
+	if idx := strings.LastIndex(cur, "@"); idx >= 0 {
+		s.Input.Set(cur[:idx] + token + " ")
+	} else if cur == "" || strings.HasSuffix(cur, " ") || strings.HasSuffix(cur, "\n") {
+		s.Input.Set(cur + token + " ")
+	} else {
+		s.Input.Set(cur + " " + token + " ")
+	}
+
+	if uri != "" {
+		s.mu.Lock()
+		if s.draftRefs == nil {
+			s.draftRefs = make(map[string]ReferenceCandidate)
+		}
+		cand.Label = label
+		cand.URI = uri
+		s.draftRefs[token] = cand
+		s.syncDraftRefsLocked()
+		s.mu.Unlock()
+	}
+}
+
+// RemoveDraftRef removes an @Label reference token from the draft map and text.
+func (s *ChatStore) RemoveDraftRef(label string) {
+	if s == nil {
+		return
+	}
+	token := "@" + strings.TrimSpace(strings.TrimPrefix(label, "@"))
+	s.mu.Lock()
+	delete(s.draftRefs, token)
+	s.syncDraftRefsLocked()
+	s.mu.Unlock()
+
+	cur := s.Input.Peek()
+	cleaned := strings.ReplaceAll(cur, token+" ", "")
+	cleaned = strings.ReplaceAll(cleaned, token, "")
+	if cleaned != cur {
+		s.Input.Set(cleaned)
+	}
+}
+
+// ClearDraftRefs clears all staged @ reference tokens for the active draft.
+func (s *ChatStore) ClearDraftRefs() {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.draftRefs = make(map[string]ReferenceCandidate)
+	s.syncDraftRefsLocked()
+	s.mu.Unlock()
+}
+
+func (s *ChatStore) syncDraftRefsLocked() {
+	if s.DraftRefTokens == nil {
+		return
+	}
+	if len(s.draftRefs) == 0 {
+		s.DraftRefTokens.Set(nil)
+		return
+	}
+	list := make([]ReferenceCandidate, 0, len(s.draftRefs))
+	for _, rc := range s.draftRefs {
+		list = append(list, rc)
+	}
+	sort.Slice(list, func(i, j int) bool { return list[i].Label < list[j].Label })
+	s.DraftRefTokens.Set(list)
+}
+
+// MaterializePromptWithRefs rewrites inline @Label tokens backed by the
+// per-draft reference map into canonical @[Label](uri) tokens so backend
+// runtime.ResolveInlineURIReferences resolves them natively via ReadWorkspace.
+func (s *ChatStore) MaterializePromptWithRefs(raw string) string {
+	if s == nil || raw == "" {
+		return raw
+	}
+	s.mu.Lock()
+	if len(s.draftRefs) == 0 {
+		s.mu.Unlock()
+		return raw
+	}
+	refs := make([]ReferenceCandidate, 0, len(s.draftRefs))
+	for _, rc := range s.draftRefs {
+		if rc.Label != "" && rc.URI != "" {
+			refs = append(refs, rc)
+		}
+	}
+	s.mu.Unlock()
+
+	// Longest labels first so "@MTT-Assay-2" is replaced before "@MTT".
+	sort.Slice(refs, func(i, j int) bool {
+		return len([]rune(refs[i].Label)) > len([]rune(refs[j].Label))
+	})
+	out := raw
+	for _, rc := range refs {
+		needle := "@" + rc.Label
+		canonical := fmt.Sprintf("@[%s](%s)", rc.Label, rc.URI)
+		if strings.Contains(out, canonical) {
+			continue
+		}
+		out = replaceAtTokenOutsideCanonical(out, needle, canonical)
+	}
+	return out
+}
+
+func replaceAtTokenOutsideCanonical(text, needle, replacement string) string {
+	if needle == "" || !strings.Contains(text, needle) {
+		return text
+	}
+	var b strings.Builder
+	i := 0
+	for i < len(text) {
+		idx := strings.Index(text[i:], needle)
+		if idx < 0 {
+			b.WriteString(text[i:])
+			break
+		}
+		pos := i + idx
+		// Avoid rewriting if already inside @[...](...).
+		if pos > 0 && text[pos-1] == '[' {
+			b.WriteString(text[i : pos+len(needle)])
+			i = pos + len(needle)
+			continue
+		}
+		// Ensure left boundary is start-of-string or whitespace/punctuation.
+		leftOK := pos == 0 || strings.ContainsRune(" \t\n\r,，。；;：:（(【[", rune(text[pos-1]))
+		endPos := pos + len(needle)
+		rightOK := endPos >= len(text) || strings.ContainsRune(" \t\n\r,，。；;：:）)】]?!？！", rune(text[endPos]))
+		if leftOK && rightOK {
+			b.WriteString(text[i:pos])
+			b.WriteString(replacement)
+			i = endPos
+			continue
+		}
+		b.WriteString(text[i : pos+1])
+		i = pos + 1
+	}
+	return b.String()
+}
+
+// RecordPromptHistory records a submitted user prompt for ↑/↓ recall.
+func (s *ChatStore) RecordPromptHistory(prompt string) {
+	if s == nil {
+		return
+	}
+	p := strings.TrimSpace(prompt)
+	if p == "" {
+		return
+	}
+	s.mu.Lock()
+	if len(s.promptHistory) == 0 || s.promptHistory[len(s.promptHistory)-1] != p {
+		s.promptHistory = append(s.promptHistory, p)
+		const maxHistory = 100
+		if len(s.promptHistory) > maxHistory {
+			s.promptHistory = append([]string(nil), s.promptHistory[len(s.promptHistory)-maxHistory:]...)
+		}
+	}
+	s.historyIdx = -1
+	s.historySavedDraft = ""
+	s.mu.Unlock()
+}
+
+// ResetPromptHistoryNav exits ↑/↓ history browsing mode when the user edits text.
+func (s *ChatStore) ResetPromptHistoryNav() {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.historyIdx = -1
+	s.mu.Unlock()
+}
+
+// IsNavigatingHistory reports whether the composer is currently stepping through prompt history.
+func (s *ChatStore) IsNavigatingHistory() bool {
+	if s == nil {
+		return false
+	}
+	s.mu.Lock()
+	active := s.historyIdx >= 0
+	s.mu.Unlock()
+	return active
+}
+
+// NavigatePromptHistory steps backward (delta < 0, ↑) or forward (delta > 0, ↓)
+// through previously submitted prompts and updates Input.
+func (s *ChatStore) NavigatePromptHistory(delta int) (string, bool) {
+	if s == nil || delta == 0 {
+		return "", false
+	}
+	s.mu.Lock()
+	n := len(s.promptHistory)
+	if n == 0 {
+		s.mu.Unlock()
+		return "", false
+	}
+	var nextText string
+	if delta < 0 {
+		if s.historyIdx == -1 {
+			s.historySavedDraft = s.Input.Peek()
+			s.historyIdx = n - 1
+		} else if s.historyIdx > 0 {
+			s.historyIdx--
+		}
+		nextText = s.promptHistory[s.historyIdx]
+	} else {
+		if s.historyIdx == -1 {
+			s.mu.Unlock()
+			return "", false
+		}
+		if s.historyIdx >= n-1 {
+			s.historyIdx = -1
+			nextText = s.historySavedDraft
+			s.historySavedDraft = ""
+		} else {
+			s.historyIdx++
+			nextText = s.promptHistory[s.historyIdx]
+		}
+	}
+	s.mu.Unlock()
+	s.Input.Set(nextText)
+	return nextText, true
+}
+
+var draftStorageMu sync.Mutex
+
+// SaveSessionDraft persists the current draft for sessionID in memory (and
+// optionally via OnSaveDraft or DraftStoragePath using an atomic read-merge-write
+// so concurrent multi-session tabs never clobber other sessions' drafts).
+func (s *ChatStore) SaveSessionDraft(sessionID, draft string) {
+	if s == nil {
+		return
+	}
+	sid := strings.TrimSpace(sessionID)
+	if sid == "" && s.ActiveSessionID != nil {
+		sid = s.ActiveSessionID.Peek()
+	}
+	if sid == "" {
+		sid = "default"
+	}
+	s.mu.Lock()
+	if s.sessionDrafts == nil {
+		s.sessionDrafts = make(map[string]string)
+	}
+	if draft == "" {
+		delete(s.sessionDrafts, sid)
+	} else {
+		s.sessionDrafts[sid] = draft
+	}
+	onSave := s.OnSaveDraft
+	diskPath := strings.TrimSpace(s.DraftStoragePath)
+	s.mu.Unlock()
+
+	if onSave != nil {
+		onSave(sid, draft)
+	}
+	if diskPath != "" {
+		draftStorageMu.Lock()
+		defer draftStorageMu.Unlock()
+		merged := make(map[string]string)
+		if b, err := os.ReadFile(diskPath); err == nil {
+			var existing map[string]string
+			if json.Unmarshal(b, &existing) == nil && existing != nil {
+				for k, v := range existing {
+					merged[k] = v
+				}
+			}
+		}
+		if draft == "" {
+			delete(merged, sid)
+		} else {
+			merged[sid] = draft
+		}
+		dir := filepath.Dir(diskPath)
+		if err := os.MkdirAll(dir, 0o755); err == nil {
+			if b, err := json.MarshalIndent(merged, "", "  "); err == nil {
+				tmp, err := os.CreateTemp(dir, ".nous_drafts_*.tmp")
+				if err == nil {
+					tmpName := tmp.Name()
+					_, werr := tmp.Write(b)
+					cerr := tmp.Close()
+					if werr == nil && cerr == nil {
+						_ = os.Chmod(tmpName, 0o600)
+						if rerr := os.Rename(tmpName, diskPath); rerr != nil {
+							_ = os.Remove(tmpName)
+							_ = os.WriteFile(diskPath, b, 0o600)
+						}
+					} else {
+						_ = os.Remove(tmpName)
+					}
+				} else {
+					_ = os.WriteFile(diskPath, b, 0o600)
+				}
+			}
+		}
+	}
+}
+
+// LoadSessionDraft returns the saved draft for sessionID (loading from
+// DraftStoragePath lazily if configured).
+func (s *ChatStore) LoadSessionDraft(sessionID string) string {
+	if s == nil {
+		return ""
+	}
+	sid := strings.TrimSpace(sessionID)
+	if sid == "" {
+		sid = "default"
+	}
+	s.mu.Lock()
+	diskPath := strings.TrimSpace(s.DraftStoragePath)
+	draft, ok := s.sessionDrafts[sid]
+	s.mu.Unlock()
+	if !ok && diskPath != "" {
+		draftStorageMu.Lock()
+		b, err := os.ReadFile(diskPath)
+		draftStorageMu.Unlock()
+		if err == nil {
+			var loaded map[string]string
+			if json.Unmarshal(b, &loaded) == nil && loaded != nil {
+				if d, found := loaded[sid]; found {
+					draft = d
+					s.mu.Lock()
+					if s.sessionDrafts == nil {
+						s.sessionDrafts = make(map[string]string)
+					}
+					s.sessionDrafts[sid] = d
+					s.mu.Unlock()
+				}
+			}
+		}
+	}
+	return draft
+}
+
+// OpenSubagentDrillDown switches the chat pane in-place to inspect agentID's
+// live thinking + tool timeline, lazily loading persisted transcripts if needed.
+func (s *ChatStore) OpenSubagentDrillDown(agentID string) {
+	if s == nil || s.ActiveSubagentID == nil {
+		return
+	}
+	aid := strings.TrimSpace(agentID)
+	if aid == "" {
+		return
+	}
+	s.ActiveSubagentID.Set(aid)
+	// Hydrate persisted transcript whenever this run's full trace has not been loaded yet.
+	var needLoad bool
+	found := false
+	if s.Subagents != nil {
+		for _, r := range s.Subagents.Peek() {
+			if r.AgentID == aid {
+				found = true
+				if !r.TranscriptLoaded {
+					needLoad = true
+				}
+				break
+			}
+		}
+	}
+	if !found {
+		needLoad = true
+	}
+	if needLoad && s.Hooks.OnLoadSubagentTranscript != nil {
+		loader := s.Hooks.OnLoadSubagentTranscript
+		go func() {
+			if evs, err := loader(aid); err == nil && len(evs) > 0 {
+				s.MarshalUI(func() {
+					s.HydrateSubagentTranscript(aid, evs)
+				})
+			}
+		}()
+	}
+}
+
+// ExitSubagentDrillDown returns to the main conversation without aborting any subagent.
+func (s *ChatStore) ExitSubagentDrillDown() {
+	if s != nil && s.ActiveSubagentID != nil {
+		s.ActiveSubagentID.Set("")
+	}
+}
+
+// CancelSubagent requests cancellation of an active delegated subagent.
+func (s *ChatStore) CancelSubagent(agentID string) bool {
+	if s == nil || strings.TrimSpace(agentID) == "" {
+		return false
+	}
+	ok := false
+	if s.Hooks.OnCancelSubagent != nil {
+		ok = s.Hooks.OnCancelSubagent(agentID)
+	}
+	if s.Subagents != nil {
+		cur := append([]SubagentRun(nil), s.Subagents.Peek()...)
+		changed := false
+		for i := range cur {
+			if cur[i].AgentID == agentID && !cur[i].Done {
+				cur[i].Done = true
+				cur[i].Cancelled = true
+				cur[i].StepLabel = "已停止"
+				cur[i].UpdatedAt = time.Now()
+				changed = true
+			}
+		}
+		if changed {
+			s.Subagents.Set(cur)
+			s.notifyAttention()
+		}
+	}
+	return ok
+}
+
+// HydrateSubagents populates Subagents from persisted runtime.SubagentSummary records.
+func (s *ChatStore) HydrateSubagents(summaries []runtime.SubagentSummary) {
+	if s == nil || s.Subagents == nil {
+		return
+	}
+	if len(summaries) == 0 {
+		s.Subagents.Set(nil)
+		return
+	}
+	runs := make([]SubagentRun, 0, len(summaries))
+	for _, sm := range summaries {
+		step := "已完成"
+		switch {
+		case sm.Cancelled:
+			step = "已停止"
+		case sm.IsError:
+			step = "执行失败"
+		case !sm.Done:
+			step = "后台分析中"
+		}
+		runs = append(runs, SubagentRun{
+			AgentID:          sm.AgentID,
+			ParentTurnID:     sm.ParentTurnID,
+			TaskTitle:        sm.TaskTitle,
+			StepLabel:        step,
+			Text:             sm.Summary,
+			ToolStepsUsed:    sm.ToolStepsUsed,
+			InputTokens:      sm.InputTokens,
+			OutputTokens:     sm.OutputTokens,
+			ElapsedMs:        sm.ElapsedMs,
+			StartedAt:        sm.StartedAt,
+			UpdatedAt:        sm.UpdatedAt,
+			Done:             sm.Done,
+			Cancelled:        sm.Cancelled,
+			IsError:          sm.IsError,
+			Error:            sm.Error,
+			TranscriptLoaded: false,
+		})
+	}
+	s.Subagents.Set(runs)
+}
+
+// HydrateSubagentTranscript replays persisted SubagentTraceEvent records into
+// the matching SubagentRun for post-reload drill-down inspection.
+func (s *ChatStore) HydrateSubagentTranscript(agentID string, events []runtime.SubagentTraceEvent) {
+	if s == nil || s.Subagents == nil || len(events) == 0 {
+		return
+	}
+	cur := append([]SubagentRun(nil), s.Subagents.Peek()...)
+	idx := -1
+	for i := range cur {
+		if cur[i].AgentID == agentID {
+			idx = i
+			break
+		}
+	}
+	var run SubagentRun
+	if idx >= 0 {
+		run = cur[idx]
+	} else {
+		run = SubagentRun{AgentID: agentID}
+	}
+	var thinkBuf, textBuf strings.Builder
+	var tools []SubagentToolStep
+	for _, ev := range events {
+		if ev.TaskTitle != "" && run.TaskTitle == "" {
+			run.TaskTitle = ev.TaskTitle
+		}
+		if ev.ParentTurnID != "" && run.ParentTurnID == "" {
+			run.ParentTurnID = ev.ParentTurnID
+		}
+		if ev.ToolStepsUsed > run.ToolStepsUsed {
+			run.ToolStepsUsed = ev.ToolStepsUsed
+		}
+		if ev.InputTokens > run.InputTokens {
+			run.InputTokens = ev.InputTokens
+		}
+		if ev.OutputTokens > run.OutputTokens {
+			run.OutputTokens = ev.OutputTokens
+		}
+		if ev.ElapsedMs > run.ElapsedMs {
+			run.ElapsedMs = ev.ElapsedMs
+		}
+		switch ev.Kind {
+		case "thinking":
+			thinkBuf.WriteString(ev.Reasoning)
+		case "text":
+			textBuf.WriteString(ev.Text)
+		case "tool_started":
+			lbl := humanToolLabelZH(ev.ToolName, false)
+			if strings.TrimSpace(ev.ToolName) == "" {
+				lbl = formatSubagentStepZH(ev.StepLabel, "")
+			}
+			tools = append(tools, SubagentToolStep{
+				ToolName: ev.ToolName,
+				Label:    lbl,
+				Status:   "running",
+			})
+		case "tool_result":
+			st := "done"
+			if ev.IsError {
+				st = "error"
+			}
+			updated := false
+			for j := len(tools) - 1; j >= 0; j-- {
+				if tools[j].ToolName == ev.ToolName && tools[j].Status == "running" {
+					tools[j].Status = st
+					tools[j].Output = ev.ToolOutput
+					updated = true
+					break
+				}
+			}
+			if !updated {
+				lbl := humanToolLabelZH(ev.ToolName, false)
+				if strings.TrimSpace(ev.ToolName) == "" {
+					lbl = formatSubagentStepZH(ev.StepLabel, "")
+				}
+				tools = append(tools, SubagentToolStep{
+					ToolName: ev.ToolName,
+					Label:    lbl,
+					Status:   st,
+					Output:   ev.ToolOutput,
+				})
+			}
+		case "completed":
+			run.Done = true
+			run.StepLabel = "已完成"
+			if strings.TrimSpace(ev.Text) != "" && textBuf.Len() == 0 {
+				textBuf.WriteString(ev.Text)
+			}
+		case "cancelled":
+			run.Done = true
+			run.Cancelled = true
+			run.StepLabel = "已停止"
+			run.Error = ev.Error
+		case "error":
+			run.Done = true
+			run.IsError = true
+			run.StepLabel = "执行失败"
+			run.Error = ev.Error
+		}
+	}
+	if thinkBuf.Len() > 0 {
+		run.Thinking = thinkBuf.String()
+	}
+	if textBuf.Len() > 0 {
+		run.Text = textBuf.String()
+	}
+	if len(tools) > 0 {
+		run.Tools = tools
+	}
+	run.TranscriptLoaded = true
+	if idx >= 0 {
+		cur[idx] = run
+	} else {
+		cur = append(cur, run)
+	}
+	s.Subagents.Set(cur)
+}
+
+// ExportConversationMarkdown formats the active conversation in store as clean
+// researcher-friendly Markdown (for /copy, /export, and the session menu).
+func ExportConversationMarkdown(store *ChatStore) string {
+	if store == nil {
+		return ""
+	}
+	title := "AsterNous 对话记录"
+	activeID := ""
+	if store.ActiveSessionID != nil {
+		activeID = store.ActiveSessionID.Peek()
+	}
+	if store.Sessions != nil && activeID != "" {
+		for _, sm := range store.Sessions.Peek() {
+			if sm.ID == activeID && strings.TrimSpace(sm.Title) != "" {
+				title = sm.Title
+				break
+			}
+		}
+	}
+	var b strings.Builder
+	b.WriteString("# ")
+	b.WriteString(title)
+	b.WriteString("\n\n")
+
+	turns := store.Turns.Peek()
+	for _, tm := range turns {
+		if tm == nil {
+			continue
+		}
+		text := strings.TrimSpace(tm.Text.Peek())
+		thinking := strings.TrimSpace(tm.Thinking.Peek())
+		if text == "" && thinking == "" {
+			continue
+		}
+		if tm.Mine {
+			b.WriteString("## 研究者\n\n")
+			b.WriteString(runtime.FormatDisplayTextWithRefs(text))
+			b.WriteString("\n\n")
+		} else {
+			b.WriteString("## AsterNous\n\n")
+			if thinking != "" {
+				b.WriteString("<details>\n<summary>思考过程</summary>\n\n")
+				b.WriteString(thinking)
+				b.WriteString("\n\n</details>\n\n")
+			}
+			if text != "" {
+				b.WriteString(text)
+				b.WriteString("\n\n")
+			}
+		}
+	}
+	return strings.TrimRight(b.String(), "\n")
 }

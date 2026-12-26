@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/url"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -874,7 +875,11 @@ func buildDelegateTool(h *ScientificHarness, cfg HarnessConfig, rt *ReadTool, re
 				maxSteps = 12
 			}
 			parentSID, parentTID := h.telemetry.activeTurn()
+			if parentSID == "" {
+				parentSID = cfg.SessionID
+			}
 			res, err := RunDelegateSubagent(ctx, DelegateConfig{
+				VaultRoot:       cfg.VaultRoot,
 				ParentSessionID: parentSID,
 				ParentTurnID:    parentTID,
 				Model:           cfg.Model,
@@ -891,6 +896,8 @@ func buildDelegateTool(h *ScientificHarness, cfg HarnessConfig, rt *ReadTool, re
 				Trace:           h.Trace,
 				MaxToolSteps:    maxSteps,
 				Query:           req.Task,
+				TaskTitle:       truncateRunes(strings.TrimSpace(req.Task), 80),
+				RegisterCancel:  h.registerSubagentCancel,
 			})
 			if err != nil {
 				return "", err
@@ -903,8 +910,11 @@ func buildDelegateTool(h *ScientificHarness, cfg HarnessConfig, rt *ReadTool, re
 
 // DelegateConfig configures an isolated read-only subagent running on runLoop.
 type DelegateConfig struct {
+	VaultRoot       string
+	SessionsDir     string
 	ParentSessionID string
 	ParentTurnID    string
+	TaskTitle       string
 	Model           einomodel.ToolCallingChatModel
 	ModelProfile    *modelpkg.ModelProfile
 	Router          *source.Router
@@ -919,11 +929,15 @@ type DelegateConfig struct {
 	Trace           *tx.TraceLogger
 	MaxToolSteps    int
 	Query           string
+	// RegisterCancel optionally registers the per-subagent cancel function so
+	// callers (e.g. Session.CancelSubagent) can abort a specific subagent.
+	RegisterCancel func(agentID string, cancel context.CancelFunc) (unregister func())
 }
 
 // RunDelegateSubagent executes an isolated read-only subagent using the exact
-// same runLoop engine with inherited child budget, EventBus parent/child
-// attribution, TraceLogger logging, and structured JSON output yield.
+// same runLoop engine with inherited child budget, live streaming progress
+// events, per-subagent cancellation, JSONL transcript persistence, EventBus
+// parent/child attribution, TraceLogger logging, and structured JSON yield.
 func RunDelegateSubagent(ctx context.Context, cfg DelegateConfig) (*DelegateOutput, error) {
 	if cfg.Model == nil {
 		return nil, fmt.Errorf("delegate subagent requires a model")
@@ -933,6 +947,35 @@ func RunDelegateSubagent(ctx context.Context, cfg DelegateConfig) (*DelegateOutp
 	if maxSteps <= 0 {
 		maxSteps = 6
 	}
+	taskTitle := strings.TrimSpace(cfg.TaskTitle)
+	if taskTitle == "" {
+		taskTitle = truncateRunes(strings.TrimSpace(cfg.Query), 80)
+	}
+	startedAt := time.Now()
+	elapsedMs := func() int64 {
+		ms := time.Since(startedAt).Milliseconds()
+		if ms < 0 {
+			return 0
+		}
+		return ms
+	}
+
+	subCtx, subCancel := context.WithCancel(ctx)
+	defer subCancel()
+	if cfg.RegisterCancel != nil {
+		unregister := cfg.RegisterCancel(agentID, subCancel)
+		if unregister != nil {
+			defer unregister()
+		}
+	}
+
+	sessionsBase := strings.TrimSpace(cfg.SessionsDir)
+	if sessionsBase == "" && strings.TrimSpace(cfg.VaultRoot) != "" {
+		sessionsBase = filepath.Join(cfg.VaultRoot, ".asterlab", "sessions")
+	}
+	transcript := newSubagentTranscriptWriter(sessionsBase, cfg.ParentSessionID, agentID)
+	defer transcript.Close()
+
 	childBudget := control.NewBudgetGuard(control.BudgetConfig{
 		MaxToolSteps:     maxSteps,
 		MaxSessionTokens: 0,
@@ -961,17 +1004,137 @@ func RunDelegateSubagent(ctx context.Context, cfg DelegateConfig) (*DelegateOutp
 			},
 		},
 	}
-	if cfg.Bus != nil {
-		cfg.Bus.Publish(control.HarnessEvent{
-			Kind:         control.EventSubagentProgress,
-			SessionID:    cfg.ParentSessionID,
-			ParentTurnID: cfg.ParentTurnID,
-			AgentID:      agentID,
-			Text:         "started: " + cfg.Query,
-		})
+
+	publishProgress := func(ev control.HarnessEvent) {
+		ev.Kind = control.EventSubagentProgress
+		ev.SessionID = cfg.ParentSessionID
+		ev.ParentTurnID = cfg.ParentTurnID
+		ev.AgentID = agentID
+		ev.TaskTitle = taskTitle
+		if ev.ElapsedMs == 0 {
+			ev.ElapsedMs = elapsedMs()
+		}
+		if cfg.Bus != nil {
+			cfg.Bus.Publish(ev)
+		}
 	}
 
-	out, err := runLoop(ctx, LoopConfig{
+	publishProgress(control.HarnessEvent{
+		StepLabel: "starting",
+		Text:      "started: " + cfg.Query,
+	})
+	transcript.Write(SubagentTraceEvent{
+		Kind:         "started",
+		AgentID:      agentID,
+		ParentTurnID: cfg.ParentTurnID,
+		TaskTitle:    taskTitle,
+		StepLabel:    "starting",
+		Text:         cfg.Query,
+		ElapsedMs:    0,
+	})
+
+	subBus := control.NewEventBus()
+	subCh, subUnsub := subBus.Subscribe(128)
+	var bridgeWG sync.WaitGroup
+	bridgeWG.Add(1)
+	go func() {
+		defer bridgeWG.Done()
+		steps := 0
+		for ev := range subCh {
+			el := elapsedMs()
+			switch ev.Kind {
+			case control.EventThinkingDelta:
+				if ev.Text == "" {
+					continue
+				}
+				publishProgress(control.HarnessEvent{
+					StepLabel:      "thinking",
+					ToolStepsUsed:  steps,
+					ElapsedMs:      el,
+					DeltaReasoning: ev.Text,
+				})
+				transcript.Write(SubagentTraceEvent{
+					Kind:          "thinking",
+					AgentID:       agentID,
+					ParentTurnID:  cfg.ParentTurnID,
+					TaskTitle:     taskTitle,
+					StepLabel:     "thinking",
+					ToolStepsUsed: steps,
+					Reasoning:     ev.Text,
+					ElapsedMs:     el,
+				})
+			case control.EventTextDelta:
+				if ev.Text == "" {
+					continue
+				}
+				publishProgress(control.HarnessEvent{
+					StepLabel:     "responding",
+					ToolStepsUsed: steps,
+					ElapsedMs:     el,
+					DeltaText:     ev.Text,
+				})
+				transcript.Write(SubagentTraceEvent{
+					Kind:          "text",
+					AgentID:       agentID,
+					ParentTurnID:  cfg.ParentTurnID,
+					TaskTitle:     taskTitle,
+					StepLabel:     "responding",
+					ToolStepsUsed: steps,
+					Text:          ev.Text,
+					ElapsedMs:     el,
+				})
+			case control.EventToolStarted:
+				lbl := "tool:" + ev.ToolName
+				publishProgress(control.HarnessEvent{
+					StepLabel:     lbl,
+					ToolName:      ev.ToolName,
+					ToolArgsJSON:  ev.ToolArgsJSON,
+					ToolStepsUsed: steps,
+					ElapsedMs:     el,
+				})
+				transcript.Write(SubagentTraceEvent{
+					Kind:          "tool_started",
+					AgentID:       agentID,
+					ParentTurnID:  cfg.ParentTurnID,
+					TaskTitle:     taskTitle,
+					StepLabel:     lbl,
+					ToolName:      ev.ToolName,
+					ToolArgsJSON:  ev.ToolArgsJSON,
+					ToolStepsUsed: steps,
+					ElapsedMs:     el,
+				})
+			case control.EventToolResult:
+				steps++
+				lbl := "tool_done:" + ev.ToolName
+				publishProgress(control.HarnessEvent{
+					StepLabel:     lbl,
+					ToolName:      ev.ToolName,
+					ToolArgsJSON:  ev.ToolArgsJSON,
+					ToolOutput:    ev.ToolOutput,
+					ToolStepsUsed: steps,
+					ElapsedMs:     el,
+					IsError:       ev.IsError,
+					Error:         ev.Error,
+				})
+				transcript.Write(SubagentTraceEvent{
+					Kind:          "tool_result",
+					AgentID:       agentID,
+					ParentTurnID:  cfg.ParentTurnID,
+					TaskTitle:     taskTitle,
+					StepLabel:     lbl,
+					ToolName:      ev.ToolName,
+					ToolArgsJSON:  ev.ToolArgsJSON,
+					ToolOutput:    ev.ToolOutput,
+					ToolStepsUsed: steps,
+					ElapsedMs:     el,
+					IsError:       ev.IsError,
+					Error:         ev.Error,
+				})
+			}
+		}
+	}()
+
+	out, err := runLoop(subCtx, LoopConfig{
 		SessionID:       cfg.ParentSessionID,
 		TurnID:          agentID,
 		ParentTurnID:    cfg.ParentTurnID,
@@ -980,48 +1143,119 @@ func RunDelegateSubagent(ctx context.Context, cfg DelegateConfig) (*DelegateOutp
 		ModelProfile:    cfg.ModelProfile,
 		Instruction:     "Read-only research/audit subagent. Use read to verify evidence with verbatim quotes. Never fabricate citations or numbers. Respond concisely with JSON {\"summary\":\"...\",\"findings\":[...],\"citations\":[...]} when possible.",
 		Tools:           subTools,
-		EnableStreaming: false,
+		EnableStreaming: true,
 		MaxIterations:   maxSteps + 2,
-		Bus:             cfg.Bus,
+		Bus:             subBus,
 		Doom:            childDoom,
 		Budget:          childBudget,
 		Trace:           cfg.Trace,
-	}, []*schema.Message{schema.UserMessage(cfg.Query)}, nil, nil, time.Now())
+	}, []*schema.Message{schema.UserMessage(cfg.Query)}, nil, nil, startedAt)
+
+	subBus.Close()
+	bridgeWG.Wait()
+	subUnsub()
+
+	finalElapsed := elapsedMs()
+	finalSteps := childBudget.Stats().ToolSteps
+	inTok, outTok := 0, 0
+	if out != nil {
+		inTok = out.InputTokens
+		outTok = out.OutputTokens
+	}
+
 	if err != nil {
-		if cfg.Bus != nil {
-			cfg.Bus.Publish(control.HarnessEvent{
-				Kind:         control.EventSubagentProgress,
-				SessionID:    cfg.ParentSessionID,
-				ParentTurnID: cfg.ParentTurnID,
-				AgentID:      agentID,
-				IsError:      true,
-				Error:        err.Error(),
+		cancelled := subCtx.Err() == context.Canceled || ctx.Err() == context.Canceled || strings.Contains(err.Error(), context.Canceled.Error())
+		if cancelled {
+			publishProgress(control.HarnessEvent{
+				StepLabel:     "cancelled",
+				ToolStepsUsed: finalSteps,
+				InputTokens:   inTok,
+				OutputTokens:  outTok,
+				ElapsedMs:     finalElapsed,
+				Text:          "cancelled",
+				Error:         err.Error(),
+				Done:          true,
+				Cancelled:     true,
 			})
+			transcript.Write(SubagentTraceEvent{
+				Kind:          "cancelled",
+				AgentID:       agentID,
+				ParentTurnID:  cfg.ParentTurnID,
+				TaskTitle:     taskTitle,
+				StepLabel:     "cancelled",
+				ToolStepsUsed: finalSteps,
+				InputTokens:   inTok,
+				OutputTokens:  outTok,
+				ElapsedMs:     finalElapsed,
+				Error:         err.Error(),
+				Done:          true,
+				Cancelled:     true,
+			})
+			return nil, err
 		}
+		publishProgress(control.HarnessEvent{
+			StepLabel:     "error",
+			ToolStepsUsed: finalSteps,
+			InputTokens:   inTok,
+			OutputTokens:  outTok,
+			ElapsedMs:     finalElapsed,
+			IsError:       true,
+			Error:         err.Error(),
+			Text:          err.Error(),
+			Done:          true,
+		})
+		transcript.Write(SubagentTraceEvent{
+			Kind:          "error",
+			AgentID:       agentID,
+			ParentTurnID:  cfg.ParentTurnID,
+			TaskTitle:     taskTitle,
+			StepLabel:     "error",
+			ToolStepsUsed: finalSteps,
+			InputTokens:   inTok,
+			OutputTokens:  outTok,
+			ElapsedMs:     finalElapsed,
+			IsError:       true,
+			Error:         err.Error(),
+			Done:          true,
+		})
 		return nil, err
 	}
 	if strings.TrimSpace(out.Text) == "" {
 		emptyErr := fmt.Errorf("research sub-context produced empty output")
-		if cfg.Bus != nil {
-			cfg.Bus.Publish(control.HarnessEvent{
-				Kind:         control.EventSubagentProgress,
-				SessionID:    cfg.ParentSessionID,
-				ParentTurnID: cfg.ParentTurnID,
-				AgentID:      agentID,
-				IsError:      true,
-				Error:        emptyErr.Error(),
-				Text:         emptyErr.Error(),
-			})
-		}
+		publishProgress(control.HarnessEvent{
+			StepLabel:     "error",
+			ToolStepsUsed: finalSteps,
+			InputTokens:   inTok,
+			OutputTokens:  outTok,
+			ElapsedMs:     finalElapsed,
+			IsError:       true,
+			Error:         emptyErr.Error(),
+			Text:          emptyErr.Error(),
+			Done:          true,
+		})
+		transcript.Write(SubagentTraceEvent{
+			Kind:          "error",
+			AgentID:       agentID,
+			ParentTurnID:  cfg.ParentTurnID,
+			TaskTitle:     taskTitle,
+			StepLabel:     "error",
+			ToolStepsUsed: finalSteps,
+			InputTokens:   inTok,
+			OutputTokens:  outTok,
+			ElapsedMs:     finalElapsed,
+			IsError:       true,
+			Error:         emptyErr.Error(),
+			Done:          true,
+		})
 		return nil, emptyErr
 	}
 
 	result := &DelegateOutput{
 		AgentID:       agentID,
 		Summary:       strings.TrimSpace(out.Text),
-		InputTokens:   out.InputTokens,
-		OutputTokens:  out.OutputTokens,
-		ToolStepsUsed: childBudget.Stats().ToolSteps,
+		InputTokens:   inTok,
+		OutputTokens:  outTok,
+		ToolStepsUsed: finalSteps,
 		URI:           "agent://" + agentID,
 	}
 	// If the subagent yielded structured JSON, promote its fields cleanly.
@@ -1040,14 +1274,27 @@ func RunDelegateSubagent(ctx context.Context, cfg DelegateConfig) (*DelegateOutp
 		b, _ := json.Marshal(result)
 		cfg.Agents.Put(agentID, string(b))
 	}
-	if cfg.Bus != nil {
-		cfg.Bus.Publish(control.HarnessEvent{
-			Kind:         control.EventSubagentProgress,
-			SessionID:    cfg.ParentSessionID,
-			ParentTurnID: cfg.ParentTurnID,
-			AgentID:      agentID,
-			Text:         "completed",
-		})
-	}
+	transcript.Write(SubagentTraceEvent{
+		Kind:          "completed",
+		AgentID:       agentID,
+		ParentTurnID:  cfg.ParentTurnID,
+		TaskTitle:     taskTitle,
+		StepLabel:     "completed",
+		ToolStepsUsed: result.ToolStepsUsed,
+		InputTokens:   result.InputTokens,
+		OutputTokens:  result.OutputTokens,
+		ElapsedMs:     finalElapsed,
+		Text:          result.Summary,
+		Done:          true,
+	})
+	publishProgress(control.HarnessEvent{
+		StepLabel:     "completed",
+		ToolStepsUsed: result.ToolStepsUsed,
+		InputTokens:   result.InputTokens,
+		OutputTokens:  result.OutputTokens,
+		ElapsedMs:     finalElapsed,
+		Text:          "completed",
+		Done:          true,
+	})
 	return result, nil
 }

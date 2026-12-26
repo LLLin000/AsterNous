@@ -23,17 +23,17 @@ type SlashCommandSpec struct {
 	Icon        func() *ui.SVG
 }
 
-// CuratedSlashCommands returns the exact 12 researcher-facing slash commands.
+// CuratedSlashCommands returns the exact 12 core researcher-facing slash commands.
 func CuratedSlashCommands() []SlashCommandSpec {
 	return []SlashCommandSpec{
 		{Name: "/login", Description: "登录或配置模型服务商", Hint: "账号", Icon: lucide.LogIn},
 		{Name: "/logout", Description: "断开已保存的模型服务", Hint: "退出", Icon: lucide.LogOut},
 		{Name: "/model", Description: "切换模型、用途与推理深度", Hint: "模型", Icon: lucide.Cpu},
-		{Name: "/effort", Description: "切换推理深度（standard / high）", Hint: "深度", Icon: lucide.Sparkles},
+		{Name: "/effort", Description: "切换推理深度（关闭 / 轻量 / 标准 / 深度）", Hint: "深度", Icon: lucide.Sparkles},
 		{Name: "/handoff", Description: "交接关键约束并开启新会话", Hint: "--local", Icon: lucide.CornerDownLeft},
-		{Name: "/compact", Description: "立即精简并锚定上下文约束", Hint: "压缩", Icon: lucide.RotateCcw},
+		{Name: "/compact", Description: "立即精简并锚定上下文约束（可附重点）", Hint: "压缩", Icon: lucide.RotateCcw},
 		{Name: "/new", Description: "新建空白实验对话", Hint: "会话", Icon: lucide.Plus},
-		{Name: "/clear", Description: "清空当前会话消息", Hint: "清空", Icon: lucide.X},
+		{Name: "/clear", Description: "清空当前会话与模型历史", Hint: "清空", Icon: lucide.X},
 		{Name: "/usage", Description: "查看上下文窗口与缓存用量", Hint: "统计", Icon: lucide.Activity},
 		{Name: "/mcp", Description: "查看或添加远程 MCP 工具服务", Hint: "扩展", Icon: lucide.Server},
 		{Name: "/skills", Description: "浏览内置与工作区实验 SOP", Hint: "SOP", Icon: lucide.BookOpen},
@@ -41,10 +41,23 @@ func CuratedSlashCommands() []SlashCommandSpec {
 	}
 }
 
-// FilterSlashCommands filters the 12 curated slash commands by prefix or fuzzy match.
+// AllSlashCommands returns the 12 core commands plus session/export utilities
+// (/rename, /delete, /copy, /export).
+func AllSlashCommands() []SlashCommandSpec {
+	base := CuratedSlashCommands()
+	extra := []SlashCommandSpec{
+		{Name: "/rename", Description: "重命名当前会话并锁定标题", Hint: "重命名", Icon: lucide.Pencil},
+		{Name: "/delete", Description: "删除当前会话及历史记录", Hint: "删除", Icon: lucide.Trash},
+		{Name: "/copy", Description: "复制整段对话为 Markdown", Hint: "复制", Icon: lucide.Copy},
+		{Name: "/export", Description: "导出当前对话为 Markdown", Hint: "导出", Icon: lucide.Download},
+	}
+	return append(base, extra...)
+}
+
+// FilterSlashCommands filters all slash commands by prefix or fuzzy match.
 func FilterSlashCommands(query string) []SlashCommandSpec {
 	q := strings.ToLower(strings.TrimSpace(strings.TrimPrefix(query, "/")))
-	all := CuratedSlashCommands()
+	all := AllSlashCommands()
 	if q == "" {
 		return all
 	}
@@ -76,22 +89,56 @@ func ScientificRoleMentions() []RoleMentionItem {
 	}
 }
 
-// FilterAtMentions filters @ scientific role hints and active ledger items.
-func FilterAtMentions(store *ChatStore, query string) []RoleMentionItem {
-	q := strings.ToLower(strings.TrimSpace(strings.TrimPrefix(query, "@")))
-	var out []RoleMentionItem
-	for _, r := range ScientificRoleMentions() {
-		if q == "" || fuzzyMatch(r.Token+" "+r.Label+" "+r.Description, q) {
-			out = append(out, r)
+// ParseAtMentionQuery parses a trailing `@...` token into a normalized read-URI
+// scope ("" for global search, or "vault"|"pantry"|"vivarium"|"calendar"|"gallery"|"run"|"krt"|"ledger")
+// and the inner query string.
+func ParseAtMentionQuery(raw string) (scope, query string) {
+	trimmed := strings.TrimSpace(strings.TrimPrefix(raw, "@"))
+	colon := strings.IndexByte(trimmed, ':')
+	if colon > 0 {
+		prefix := strings.ToLower(strings.TrimSpace(trimmed[:colon]))
+		rest := strings.TrimSpace(trimmed[colon+1:])
+		switch prefix {
+		case "vault", "file":
+			return "vault", rest
+		case "pantry":
+			return "pantry", rest
+		case "vivarium", "cage":
+			return "vivarium", rest
+		case "cal", "calendar":
+			return "calendar", rest
+		case "gallery", "photo":
+			return "gallery", rest
+		case "run":
+			return "run", rest
+		case "krt":
+			return "krt", rest
+		case "ledger":
+			return "ledger", rest
 		}
 	}
-	if store != nil && store.Ledger != nil {
+	return "", trimmed
+}
+
+// FilterAtMentions filters @ scientific role hints and active ledger items.
+func FilterAtMentions(store *ChatStore, query string) []RoleMentionItem {
+	scope, q := ParseAtMentionQuery(query)
+	qLower := strings.ToLower(q)
+	var out []RoleMentionItem
+	if scope == "" {
+		for _, r := range ScientificRoleMentions() {
+			if qLower == "" || fuzzyMatch(r.Token+" "+r.Label+" "+r.Description, qLower) {
+				out = append(out, r)
+			}
+		}
+	}
+	if store != nil && store.Ledger != nil && (scope == "" || scope == "ledger") {
 		for _, e := range store.Ledger.Peek() {
 			if len(out) >= 8 {
 				break
 			}
 			tok := "@" + e.ID
-			if q == "" || fuzzyMatch(tok+" "+e.Summary, q) {
+			if qLower == "" || fuzzyMatch(tok+" "+e.Summary, qLower) {
 				out = append(out, RoleMentionItem{
 					Token:       tok,
 					Label:       string(e.Kind),
@@ -101,6 +148,107 @@ func FilterAtMentions(store *ChatStore, query string) []RoleMentionItem {
 		}
 	}
 	return out
+}
+
+// QueryAtReferences resolves both scientific role mentions and URI-backed
+// ReferenceCandidates from cb.OnQueryReferences / store.Hooks.OnQueryReferences.
+func QueryAtReferences(store *ChatStore, cb ChatCallbacks, rawQuery string) ([]RoleMentionItem, []ReferenceCandidate) {
+	scope, q := ParseAtMentionQuery(rawQuery)
+	qLower := strings.ToLower(q)
+
+	var roles []RoleMentionItem
+	if scope == "" {
+		for _, r := range ScientificRoleMentions() {
+			if qLower == "" || fuzzyMatch(r.Token+" "+r.Label+" "+r.Description, qLower) {
+				roles = append(roles, r)
+			}
+		}
+	}
+
+	var refs []ReferenceCandidate
+	queryFn := cb.OnQueryReferences
+	if queryFn == nil && store != nil {
+		queryFn = store.Hooks.OnQueryReferences
+	}
+	if queryFn != nil {
+		for _, c := range queryFn(scope, q) {
+			if strings.TrimSpace(c.Label) == "" || strings.TrimSpace(c.URI) == "" {
+				continue
+			}
+			refs = append(refs, c)
+		}
+	}
+
+	// Include matching active workspace ledger entries as ledger:// references.
+	if store != nil && store.Ledger != nil && (scope == "" || scope == "ledger") {
+		for _, e := range store.Ledger.Peek() {
+			if len(refs) >= 16 {
+				break
+			}
+			if qLower == "" || fuzzyMatch(e.ID+" "+e.Summary, qLower) {
+				lbl := strings.TrimSpace(e.Summary)
+				if r := []rune(lbl); len(r) > 20 {
+					lbl = string(r[:19]) + "…"
+				}
+				if lbl == "" {
+					lbl = e.ID
+				}
+				refs = append(refs, ReferenceCandidate{
+					Kind:     "ledger",
+					Label:    lbl,
+					Subtitle: string(e.Kind),
+					URI:      "ledger://" + e.ID,
+				})
+			}
+		}
+	}
+	return roles, refs
+}
+
+func refKindGroupTitleZH(kind string) string {
+	switch strings.ToLower(strings.TrimSpace(kind)) {
+	case "vault", "file":
+		return "实验文档"
+	case "pantry":
+		return "试剂与库存"
+	case "vivarium", "cage":
+		return "动物笼位"
+	case "calendar", "cal":
+		return "实验日程"
+	case "gallery", "photo":
+		return "实验图库"
+	case "run":
+		return "台面执行"
+	case "krt":
+		return "关键资源表"
+	case "ledger":
+		return "本次设计摘要"
+	default:
+		return "工作区对象"
+	}
+}
+
+func refKindIcon(kind string) *ui.SVG {
+	switch strings.ToLower(strings.TrimSpace(kind)) {
+	case "vault", "file":
+		return lucide.FileText()
+	case "pantry":
+		return lucide.FlaskConical()
+	case "vivarium", "cage":
+		return lucide.Box()
+	case "calendar", "cal":
+		return lucide.Calendar()
+	case "gallery", "photo":
+		return lucide.Image()
+	case "run":
+		return lucide.Play()
+	case "krt":
+		return lucide.Table2()
+	case "ledger":
+		return lucide.Bookmark()
+	default:
+		return lucide.AtSign()
+	}
 }
 
 // syncSlashAutocomplete updates SlashOpen/SlashMode/SlashQuery reactively when
@@ -132,7 +280,20 @@ func syncSlashAutocomplete(store *ChatStore, input string) {
 	store.SlashOpen.Set(false)
 }
 
-// ExecuteSlashCommand parses and runs any of the 12 curated slash commands.
+func nextEffortLevel(cur agent.EffortLevel) agent.EffortLevel {
+	switch cur {
+	case agent.EffortOff:
+		return agent.EffortLow
+	case agent.EffortLow:
+		return agent.EffortMedium
+	case agent.EffortMedium:
+		return agent.EffortHigh
+	default:
+		return agent.EffortOff
+	}
+}
+
+// ExecuteSlashCommand parses and runs any AsterNous slash command.
 // Returns true if raw was handled as a slash command (so caller must not send to LLM).
 func ExecuteSlashCommand(store *ChatStore, cb ChatCallbacks, raw string) bool {
 	trimmed := strings.TrimSpace(raw)
@@ -184,16 +345,16 @@ func ExecuteSlashCommand(store *ChatStore, cb ChatCallbacks, raw string) bool {
 	case "/effort":
 		store.RecordLearnedHint("slash")
 		switch strings.ToLower(arg) {
+		case "off", "none", "关闭":
+			store.Effort.Set(agent.EffortOff)
+		case "low", "light", "轻量":
+			store.Effort.Set(agent.EffortLow)
+		case "medium", "standard", "标准":
+			store.Effort.Set(agent.EffortMedium)
 		case "high", "deep", "深度":
 			store.Effort.Set(agent.EffortHigh)
-		case "low", "off", "medium", "standard", "标准":
-			store.Effort.Set(agent.EffortMedium)
 		default:
-			if store.Effort.Peek() == agent.EffortHigh {
-				store.Effort.Set(agent.EffortMedium)
-			} else {
-				store.Effort.Set(agent.EffortHigh)
-			}
+			store.Effort.Set(nextEffortLevel(store.Effort.Peek()))
 		}
 		store.GlobalStatus.Set("推理深度已切换：" + effortLabelZH(store.Effort.Peek()))
 		return true
@@ -204,15 +365,17 @@ func ExecuteSlashCommand(store *ChatStore, cb ChatCallbacks, raw string) bool {
 		if store.Hooks.OnHandoff != nil {
 			go func() {
 				newID, _, err := store.Hooks.OnHandoff(localOnly)
-				if err != nil {
-					store.SetLastError("HANDOFF", err.Error())
-					return
-				}
-				mode := "智能交接"
-				if localOnly {
-					mode = "离线交接"
-				}
-				store.GlobalStatus.Set(fmt.Sprintf("已完成%s → %s", mode, newID))
+				store.MarshalUI(func() {
+					if err != nil {
+						store.SetLastError("HANDOFF", err.Error())
+						return
+					}
+					mode := "智能交接"
+					if localOnly {
+						mode = "离线交接"
+					}
+					store.GlobalStatus.Set(fmt.Sprintf("已完成%s → %s", mode, newID))
+				})
 			}()
 		} else {
 			store.GlobalStatus.Set("当前未连接活跃会话，已创建新会话草稿")
@@ -222,13 +385,32 @@ func ExecuteSlashCommand(store *ChatStore, cb ChatCallbacks, raw string) bool {
 
 	case "/compact":
 		store.RecordLearnedHint("slash")
-		if store.Hooks.OnCompact != nil {
+		focus := arg
+		if store.Hooks.OnCompactWithFocus != nil {
 			go func() {
-				if err := store.Hooks.OnCompact(); err != nil {
-					store.SetLastError("COMPACT", err.Error())
-					return
-				}
-				store.GlobalStatus.Set("上下文已精简")
+				err := store.Hooks.OnCompactWithFocus(focus)
+				store.MarshalUI(func() {
+					if err != nil {
+						store.SetLastError("COMPACT", err.Error())
+						return
+					}
+					if focus != "" {
+						store.GlobalStatus.Set("已按重点精简上下文")
+					} else {
+						store.GlobalStatus.Set("上下文已精简")
+					}
+				})
+			}()
+		} else if store.Hooks.OnCompact != nil {
+			go func() {
+				err := store.Hooks.OnCompact()
+				store.MarshalUI(func() {
+					if err != nil {
+						store.SetLastError("COMPACT", err.Error())
+						return
+					}
+					store.GlobalStatus.Set("上下文已精简")
+				})
 			}()
 		} else {
 			store.SetLastError("COMPACT", "当前无活跃会话，无法压缩上下文")
@@ -248,8 +430,116 @@ func ExecuteSlashCommand(store *ChatStore, cb ChatCallbacks, raw string) bool {
 
 	case "/clear":
 		store.RecordLearnedHint("slash")
-		store.ClearTurns()
-		store.GlobalStatus.Set("已清空当前会话显示")
+		if store.Hooks.OnClearHistory != nil {
+			go func() {
+				err := store.Hooks.OnClearHistory()
+				store.MarshalUI(func() {
+					if err != nil {
+						store.SetLastError("CLEAR", err.Error())
+						return
+					}
+					store.GlobalStatus.Set("已清空当前会话及上下文历史")
+				})
+			}()
+		} else {
+			store.ClearTurns()
+			store.GlobalStatus.Set("已清空当前会话显示")
+		}
+		return true
+
+	case "/rename":
+		store.RecordLearnedHint("slash")
+		newTitle := strings.TrimSpace(arg)
+		if newTitle == "" {
+			store.OpenOverlay(OverlaySessions)
+			store.GlobalStatus.Set("请在会话列表中编辑标题，或输入 /rename 新标题")
+			return true
+		}
+		sid := store.ActiveSessionID.Peek()
+		if store.Hooks.OnRenameSession != nil {
+			go func() {
+				err := store.Hooks.OnRenameSession(sid, newTitle)
+				store.MarshalUI(func() {
+					if err != nil {
+						store.SetLastError("RENAME", err.Error())
+						return
+					}
+					store.GlobalStatus.Set("已重命名会话：" + newTitle)
+				})
+			}()
+		} else {
+			cur := append([]SessionMeta(nil), store.Sessions.Peek()...)
+			updated := false
+			for i := range cur {
+				if cur[i].ID == sid {
+					cur[i].Title = newTitle
+					cur[i].TitleSource = "user"
+					updated = true
+					break
+				}
+			}
+			if !updated {
+				cur = append([]SessionMeta{{ID: sid, Title: newTitle, TitleSource: "user"}}, cur...)
+			}
+			store.Sessions.Set(cur)
+			store.GlobalStatus.Set("已重命名会话：" + newTitle)
+		}
+		return true
+
+	case "/delete":
+		store.RecordLearnedHint("slash")
+		sid := store.ActiveSessionID.Peek()
+		if arg != "" {
+			sid = arg
+		}
+		if store.Hooks.OnDeleteSession != nil {
+			go func() {
+				err := store.Hooks.OnDeleteSession(sid)
+				store.MarshalUI(func() {
+					if err != nil {
+						store.SetLastError("DELETE", err.Error())
+						return
+					}
+					store.GlobalStatus.Set("已删除会话")
+				})
+			}()
+		} else {
+			cur := store.Sessions.Peek()
+			next := make([]SessionMeta, 0, len(cur))
+			for _, sm := range cur {
+				if sm.ID != sid {
+					next = append(next, sm)
+				}
+			}
+			store.Sessions.Set(next)
+			if sid == store.ActiveSessionID.Peek() {
+				store.ClearTurns()
+			}
+			store.GlobalStatus.Set("已删除会话")
+		}
+		return true
+
+	case "/copy":
+		store.RecordLearnedHint("slash")
+		md := ExportConversationMarkdown(store)
+		if ctx := tryCurrentUIContext(); ctx != nil {
+			ctx.WriteClipboard(md)
+		}
+		store.GlobalStatus.Set("已复制整段对话为 Markdown")
+		return true
+
+	case "/export":
+		store.RecordLearnedHint("slash")
+		md := ExportConversationMarkdown(store)
+		if cb.OnExportMarkdown != nil {
+			cb.OnExportMarkdown(md)
+			store.GlobalStatus.Set("已触发导出当前对话")
+			return true
+		}
+		if ctx := tryCurrentUIContext(); ctx != nil {
+			ctx.WriteClipboard(md)
+		}
+		store.GlobalStatus.Set("已导出整段对话为 Markdown（已复制到剪贴板）")
 		return true
 
 	case "/usage":
@@ -276,7 +566,7 @@ func ExecuteSlashCommand(store *ChatStore, cb ChatCallbacks, raw string) bool {
 	return false
 }
 
-// renderSlashPopover renders the drop-up `/` command or `@` role popover
+// renderSlashPopover renders the drop-up `/` command or URI-native `@` picker
 // directly above the floating composer card.
 func renderSlashPopover(tok tokens.Tokens, store *ChatStore, cb ChatCallbacks, isMobile func() bool) {
 	if store == nil || store.SlashOpen == nil {
@@ -301,42 +591,84 @@ func renderSlashPopover(tok tokens.Tokens, store *ChatStore, cb ChatCallbacks, i
 				s.Overflow(s.Clip),
 			).Children(func() {
 				if mode == "@" {
-					items := FilterAtMentions(store, query)
-					if len(items) == 0 {
-						ui.Text("无匹配用途或文档项").Style(
+					roles, refs := QueryAtReferences(store, cb, query)
+					if len(roles) == 0 && len(refs) == 0 {
+						ui.Text("无匹配用途或工作区对象（支持 @file: @pantry: @cage: @cal: @photo: @run: @krt:）").Style(
 							s.FontSize(float32(tok.TextMeta)),
 							s.TextColor(tok.TextPlaceholder),
 							s.Padding(float32(tok.Spacing8), float32(tok.Spacing12)),
 						)
 						return
 					}
-					for _, it := range items {
-						item := it
-						renderSheetRow(tok, SheetRowOptions{
-							Key:      "at:" + item.Token,
-							Icon:     lucide.Sparkles(),
-							Title:    item.Token,
-							Subtitle: item.Description,
-							Badge:    item.Label,
-							Mobile:   isMobile(),
-							OnClick: func() {
-								store.RecordLearnedHint("at")
-								if item.Role != "" {
-									if entry := model.NewDefaultRegistry().ResolveRole(item.Role, store.SelectedModel.Peek()); entry.ID != "" {
-										store.SelectModel(entry.ID)
-										if cb.OnSelectModel != nil {
-											cb.OnSelectModel(entry.ID)
-										}
+					ui.ScrollView().Style(
+						s.Width(s.Fill),
+						s.MaxHeight(float32(tok.Spacing48*5)),
+					).Children(func() {
+						ui.Column().Style(s.Width(s.Fill), s.Gap(2)).Children(func() {
+							// URI-backed workspace references grouped by Kind.
+							if len(refs) > 0 {
+								groupOrder := make([]string, 0)
+								grouped := make(map[string][]ReferenceCandidate)
+								for _, r := range refs {
+									g := refKindGroupTitleZH(r.Kind)
+									if _, ok := grouped[g]; !ok {
+										groupOrder = append(groupOrder, g)
+									}
+									grouped[g] = append(grouped[g], r)
+								}
+								for _, g := range groupOrder {
+									renderOverlayGroupHeader(tok, g, len(grouped[g]))
+									for _, rawCand := range grouped[g] {
+										cand := rawCand
+										renderSheetRow(tok, SheetRowOptions{
+											Key:      "at-ref:" + cand.URI,
+											Icon:     refKindIcon(cand.Kind),
+											Title:    "@" + cand.Label,
+											Subtitle: cand.Subtitle,
+											Mobile:   isMobile(),
+											OnClick: func() {
+												store.RecordLearnedHint("at")
+												store.InsertAtReference(cand)
+												store.SlashOpen.Set(false)
+											},
+										})
 									}
 								}
-								cur := store.Input.Peek()
-								if idx := strings.LastIndex(cur, "@"); idx >= 0 {
-									store.Input.Set(cur[:idx] + item.Token + " ")
+							}
+
+							// Scientific model role mentions (@default/@fast/@deep/@research).
+							if len(roles) > 0 {
+								renderOverlayGroupHeader(tok, "推理用途", len(roles))
+								for _, it := range roles {
+									item := it
+									renderSheetRow(tok, SheetRowOptions{
+										Key:      "at:" + item.Token,
+										Icon:     lucide.Sparkles(),
+										Title:    item.Token,
+										Subtitle: item.Description,
+										Badge:    item.Label,
+										Mobile:   isMobile(),
+										OnClick: func() {
+											store.RecordLearnedHint("at")
+											if item.Role != "" {
+												if entry := model.NewDefaultRegistry().ResolveRole(item.Role, store.SelectedModel.Peek()); entry.ID != "" {
+													store.SelectModel(entry.ID)
+													if cb.OnSelectModel != nil {
+														cb.OnSelectModel(entry.ID)
+													}
+												}
+											}
+											cur := store.Input.Peek()
+											if idx := strings.LastIndex(cur, "@"); idx >= 0 {
+												store.Input.Set(cur[:idx] + item.Token + " ")
+											}
+											store.SlashOpen.Set(false)
+										},
+									})
 								}
-								store.SlashOpen.Set(false)
-							},
+							}
 						})
-					}
+					})
 					return
 				}
 
@@ -349,25 +681,32 @@ func renderSlashPopover(tok tokens.Tokens, store *ChatStore, cb ChatCallbacks, i
 					)
 					return
 				}
-				limit := len(cmds)
-				if limit > 6 {
-					limit = 6
-				}
-				for i := 0; i < limit; i++ {
-					cmd := cmds[i]
-					renderSheetRow(tok, SheetRowOptions{
-						Key:      "slash:" + cmd.Name,
-						Icon:     cmd.Icon(),
-						Title:    cmd.Name,
-						Subtitle: cmd.Description,
-						Badge:    cmd.Hint,
-						Mobile:   isMobile(),
-						OnClick: func() {
-							store.Input.Set("")
-							ExecuteSlashCommand(store, cb, cmd.Name)
-						},
+				ui.ScrollView().Style(
+					s.Width(s.Fill),
+					s.MaxHeight(float32(tok.Spacing48*5)),
+				).Children(func() {
+					ui.Column().Style(s.Width(s.Fill), s.Gap(2)).Children(func() {
+						limit := len(cmds)
+						if limit > 8 {
+							limit = 8
+						}
+						for i := 0; i < limit; i++ {
+							cmd := cmds[i]
+							renderSheetRow(tok, SheetRowOptions{
+								Key:      "slash:" + cmd.Name,
+								Icon:     cmd.Icon(),
+								Title:    cmd.Name,
+								Subtitle: cmd.Description,
+								Badge:    cmd.Hint,
+								Mobile:   isMobile(),
+								OnClick: func() {
+									store.Input.Set("")
+									ExecuteSlashCommand(store, cb, cmd.Name)
+								},
+							})
+						}
 					})
-				}
+				})
 			})
 		})
 	})

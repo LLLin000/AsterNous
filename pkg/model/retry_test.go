@@ -306,3 +306,85 @@ func TestIsContextOverflowError(t *testing.T) {
 		t.Fatal("429 must not match overflow")
 	}
 }
+
+func TestRetryOnRetryCallbackAndFailover(t *testing.T) {
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if calls.Add(1) == 1 {
+			w.Header().Set("retry-after-ms", "5")
+			w.WriteHeader(429)
+			_, _ = w.Write([]byte("rate limited"))
+			return
+		}
+		_, _ = io.WriteString(w, `{"choices":[{"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}`)
+	}))
+	defer srv.Close()
+
+	a, err := NewAdapter(Config{Dialect: DialectOpenAI, BaseURL: srv.URL + "/v1", Model: "test"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	type retryEvt struct {
+		attempt int
+		max     int
+		wait    time.Duration
+		reason  string
+	}
+	var cfgEvents []retryEvt
+	var ctxEvents []retryEvt
+	m := NewRetryingModel(a, RetryConfig{
+		MaxAttempts:    3,
+		InitialBackoff: time.Millisecond,
+		MaxBackoff:     10 * time.Millisecond,
+		OnRetry: func(attempt, maxAttempts int, wait time.Duration, reason string) {
+			cfgEvents = append(cfgEvents, retryEvt{attempt, maxAttempts, wait, reason})
+		},
+	})
+	ctx := WithRetryObserver(context.Background(), func(attempt, maxAttempts int, wait time.Duration, reason string) {
+		ctxEvents = append(ctxEvents, retryEvt{attempt, maxAttempts, wait, reason})
+	})
+	msg, err := m.Generate(ctx, []*schema.Message{schema.UserMessage("hi")})
+	if err != nil || msg.Content != "ok" {
+		t.Fatalf("msg=%+v err=%v", msg, err)
+	}
+	if len(cfgEvents) != 1 || cfgEvents[0].attempt != 1 || cfgEvents[0].max != 3 || cfgEvents[0].wait != 5*time.Millisecond {
+		t.Fatalf("unexpected cfg OnRetry events: %+v", cfgEvents)
+	}
+	if len(ctxEvents) != 1 || ctxEvents[0].attempt != 1 {
+		t.Fatalf("unexpected ctx OnRetry events: %+v", ctxEvents)
+	}
+
+	// Verify failover invokes OnRetry when switching from primary to fallback.
+	primary := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(503)
+		_, _ = w.Write([]byte("down"))
+	}))
+	defer primary.Close()
+	secondary := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, `{"choices":[{"message":{"role":"assistant","content":"backup"},"finish_reason":"stop"}]}`)
+	}))
+	defer secondary.Close()
+
+	pa, _ := NewAdapter(Config{Dialect: DialectOpenAI, BaseURL: primary.URL + "/v1", Model: "p"})
+	sa, _ := NewAdapter(Config{Dialect: DialectOpenAI, BaseURL: secondary.URL + "/v1", Model: "s"})
+
+	var failovers []retryEvt
+	fm := NewFailoverModel(
+		NewRetryingModel(pa, RetryConfig{
+			MaxAttempts: 1,
+			OnRetry: func(attempt, maxAttempts int, wait time.Duration, reason string) {
+				failovers = append(failovers, retryEvt{attempt, maxAttempts, wait, reason})
+			},
+		}),
+		sa,
+	)
+	msg, err = fm.Generate(context.Background(), []*schema.Message{schema.UserMessage("hi")})
+	if err != nil || msg.Content != "backup" {
+		t.Fatalf("failover msg=%+v err=%v", msg, err)
+	}
+	if len(failovers) != 1 || failovers[0].attempt != 1 || failovers[0].max != 2 {
+		t.Fatalf("expected 1 failover callback, got %+v", failovers)
+	}
+}
+

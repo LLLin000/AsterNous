@@ -8,12 +8,15 @@ import (
 
 	"github.com/LLLin000/AsterUI/agent"
 	"github.com/LLLin000/AsterUI/components"
+	"github.com/LLLin000/AsterUI/craft"
 	"github.com/LLLin000/AsterUI/geo"
 	"github.com/LLLin000/AsterUI/icons/lucide"
 	"github.com/LLLin000/AsterUI/motion"
 	"github.com/LLLin000/AsterUI/tokens"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
+
+	"github.com/LLLin000/AsterNous/pkg/runtime"
 )
 
 // renderComposer builds the complete Tern-OMP floating composer stack:
@@ -112,9 +115,10 @@ func renderComposer(tok tokens.Tokens, store *ChatStore, cb ChatCallbacks, mobil
 		if txt == "" && !hasAtts {
 			return
 		}
-		// Intercept curated 12 slash commands before sending to LLM.
+		// Intercept slash commands before sending to LLM.
 		if ExecuteSlashCommand(store, cb, txt) {
 			store.Input.Set("")
+			store.SaveSessionDraft(store.ActiveSessionID.Peek(), "")
 			return
 		}
 		// Answer ask_user directly or deny-and-steer when an approval is pending.
@@ -133,6 +137,7 @@ func renderComposer(tok tokens.Tokens, store *ChatStore, cb ChatCallbacks, mobil
 					store.ClearApproval(ap.InterruptID)
 				}
 				store.Input.Set("")
+				store.SaveSessionDraft(store.ActiveSessionID.Peek(), "")
 				return
 			}
 			if store.Hooks.OnDenyAndSteer != nil {
@@ -147,6 +152,7 @@ func renderComposer(tok tokens.Tokens, store *ChatStore, cb ChatCallbacks, mobil
 				}
 			}
 			store.Input.Set("")
+			store.SaveSessionDraft(store.ActiveSessionID.Peek(), "")
 			return
 		}
 		if store.Streaming.Peek() {
@@ -157,13 +163,18 @@ func renderComposer(tok tokens.Tokens, store *ChatStore, cb ChatCallbacks, mobil
 					store.PushSteering(txt)
 				}
 				store.Input.Set("")
+				store.SaveSessionDraft(store.ActiveSessionID.Peek(), "")
 			}
 			return
 		}
+		store.RecordPromptHistory(txt)
+		materialized := store.MaterializePromptWithRefs(txt)
+		store.ClearDraftRefs()
 		if cb.OnSend != nil {
-			cb.OnSend(txt)
+			cb.OnSend(materialized)
 		}
 		store.Input.Set("")
+		store.SaveSessionDraft(store.ActiveSessionID.Peek(), "")
 		if store.SlashOpen != nil {
 			store.SlashOpen.Set(false)
 		}
@@ -179,19 +190,28 @@ func renderComposer(tok tokens.Tokens, store *ChatStore, cb ChatCallbacks, mobil
 		s.Gap(float32(tok.Spacing4)),
 		s.NoShrink(true),
 	).Children(func() {
-		// 1. Activity HUD line (subtle 1-line status while running or brief feedback).
+		// 0. Alma single-shimmer Subagent Capsule (when delegated subagents exist).
+		renderSubagentCapsuleAboveComposer(tok, store)
+
+		// 1. Activity HUD line (subtle 1-line status while running / retry / brief feedback).
 		renderComposerHUDLine(tok, store)
 
-		// 2. Dual Queue Pills (steering & follow-up).
+		// 2. Dual Queue Pills (steering & follow-up; clicking recalls into composer).
 		renderComposerQueuePills(tok, store)
 
 		// 3. Docked Non-Focus-Stealing Error Banner.
 		renderComposerErrorBanner(tok, store, cb)
 
-		// 4. Drop-up `/` command & `@` role autocomplete popover.
+		// 4. KV-Cache-Safe Active Page Context Pill (visible on BOTH desktop AND mobile).
+		renderActivePageContextPill(tok, store)
+
+		// 5. Alma Context Ring Popover (~234px right-aligned breakdown + real threshold tick).
+		renderContextRingPopover(tok, store, cb)
+
+		// 6. Drop-up `/` command & URI-native `@` reference picker popover.
 		renderSlashPopover(tok, store, cb, isMobile)
 
-		// 5. Floating Composer Card with 1px->2px real-window top-edge context meter
+		// 7. Floating Composer Card with 1px->2px real-window top-edge context meter
 		//    and integrated Obsidian-calm Action Dock (Approval / ask_user).
 		composerBox := tokens.ApplyComposerFrost(ui.Column(), tok).Style(
 			s.Position(s.Relative),
@@ -203,13 +223,36 @@ func renderComposer(tok tokens.Tokens, store *ChatStore, cb ChatCallbacks, mobil
 			s.Gap(0),
 			s.Overflow(s.Clip),
 		)
+		composerBox.OnFileDrop(func(files []string) {
+			for _, f := range files {
+				if err := store.AddFileAttachment(f); err != nil {
+					store.GlobalStatus.Set("附件读取失败：" + err.Error())
+				}
+			}
+		})
 		composerBox.OnShortcut(0, ui.KeyEscape, func() {
 			if store.SlashOpen != nil && store.SlashOpen.Peek() {
 				store.SlashOpen.Set(false)
 				return
 			}
+			if store.ContextPopoverOpen != nil && store.ContextPopoverOpen.Peek() {
+				store.ContextPopoverOpen.Set(false)
+				return
+			}
+			if store.ActiveSubagentID != nil && store.ActiveSubagentID.Peek() != "" {
+				store.ExitSubagentDrillDown()
+				return
+			}
 			if ap := pendingApprovalPeek(); ap != nil && ap.URI == askUserPromptURI {
 				skipAskUser(ap)
+				return
+			}
+			if store.Overlay != nil && store.Overlay.Peek() != OverlayNone {
+				store.CloseOverlay()
+				return
+			}
+			if store.Streaming.Peek() && cb.OnStop != nil {
+				cb.OnStop()
 			}
 		})
 
@@ -226,8 +269,11 @@ func renderComposer(tok tokens.Tokens, store *ChatStore, cb ChatCallbacks, mobil
 				s.Padding(float32(tok.Spacing8), float32(tok.Spacing12)),
 				s.Gap(float32(tok.Spacing4)),
 			).Children(func() {
-				ui.Show(func() bool { return len(store.AttachmentChips.Get()) > 0 }, func() {
-					renderComposerAttachments(tok, store)
+				ui.Show(func() bool { return len(store.Attachments.Get()) > 0 }, func() {
+					renderComposerAttachments(tok, store, cb)
+				})
+				ui.Show(func() bool { return store.DraftRefTokens != nil && len(store.DraftRefTokens.Get()) > 0 }, func() {
+					renderComposerDraftRefs(tok, store)
 				})
 
 				ui.Show(func() bool { return !askFreeformHidden.Get() }, func() {
@@ -242,7 +288,7 @@ func renderComposer(tok tokens.Tokens, store *ChatStore, cb ChatCallbacks, mobil
 								return "输入修改意见将拒绝并引导重写…"
 							}
 							if store.LearnedHints != nil && store.LearnedHints.Get()["slash"] < 3 {
-								return "输入实验指令，或键入 / 使用命令、@ 切换用途…"
+								return "输入实验指令，或键入 / 使用命令、@ 引用对象…"
 							}
 							if isMobile() {
 								return "输入实验设计、配液或分析问题…"
@@ -250,7 +296,10 @@ func renderComposer(tok tokens.Tokens, store *ChatStore, cb ChatCallbacks, mobil
 							return "输入实验设计、配液或文献指令…"
 						}).
 						OnChange(func() {
-							syncSlashAutocomplete(store, store.Input.Peek())
+							cur := store.Input.Peek()
+							syncSlashAutocomplete(store, cur)
+							store.ResetPromptHistoryNav()
+							store.SaveSessionDraft(store.ActiveSessionID.Peek(), cur)
 						}).
 						OnPaste(func(text string) bool {
 							collapsed, _ := store.PasteMaybeCollapse(text)
@@ -263,9 +312,58 @@ func renderComposer(tok tokens.Tokens, store *ChatStore, cb ChatCallbacks, mobil
 									store.SlashOpen.Set(false)
 									return true
 								}
+								if store.ContextPopoverOpen != nil && store.ContextPopoverOpen.Peek() {
+									store.ContextPopoverOpen.Set(false)
+									return true
+								}
+								if store.ActiveSubagentID != nil && store.ActiveSubagentID.Peek() != "" {
+									store.ExitSubagentDrillDown()
+									return true
+								}
 								if ap := pendingApprovalPeek(); ap != nil && ap.URI == askUserPromptURI {
 									skipAskUser(ap)
 									return true
+								}
+								if store.Overlay != nil && store.Overlay.Peek() != OverlayNone {
+									store.CloseOverlay()
+									return true
+								}
+								if store.Streaming.Peek() && cb.OnStop != nil {
+									cb.OnStop()
+									return true
+								}
+								return false
+							}
+							// ↑ / ↓ prompt history navigation when input is empty or on first/last line.
+							if k.Mods == 0 && (k.Key == ui.KeyUp || k.Key == ui.KeyDown) {
+								if (ta != nil && ta.Composing()) || (store.SlashOpen != nil && store.SlashOpen.Peek()) {
+									return false
+								}
+								cur := store.Input.Peek()
+								if k.Key == ui.KeyUp {
+									atFirstLine := cur == "" || !strings.Contains(cur, "\n")
+									if !atFirstLine && ta != nil {
+										start, _ := ta.TextSelection()
+										if start <= len(cur) {
+											atFirstLine = !strings.Contains(cur[:start], "\n")
+										}
+									}
+									if atFirstLine {
+										_, ok := store.NavigatePromptHistory(-1)
+										return ok
+									}
+								} else if k.Key == ui.KeyDown && store.IsNavigatingHistory() {
+									atLastLine := cur == "" || !strings.Contains(cur, "\n")
+									if !atLastLine && ta != nil {
+										_, end := ta.TextSelection()
+										if end <= len(cur) {
+											atLastLine = !strings.Contains(cur[end:], "\n")
+										}
+									}
+									if atLastLine {
+										_, ok := store.NavigatePromptHistory(1)
+										return ok
+									}
 								}
 								return false
 							}
@@ -330,8 +428,8 @@ func renderComposer(tok tokens.Tokens, store *ChatStore, cb ChatCallbacks, mobil
 								).
 								OnClick(cb.OnAttach)
 						}
-						renderModelChip(tok, store, minHeightAttr, isMobile)
-						renderEffortRingChip(tok, store.Effort, minHeightAttr, isMobile)
+						// Tern combined [深度环 | 模型名 ▾] chip.
+						renderCombinedEffortModelChip(tok, store, minHeightAttr, isMobile)
 					})
 
 					ui.Row().Style(
@@ -340,8 +438,8 @@ func renderComposer(tok tokens.Tokens, store *ChatStore, cb ChatCallbacks, mobil
 						s.Gap(float32(tok.Spacing4)),
 						s.NoShrink(true),
 					).Children(func() {
-						// Compact clickable context % chip (remains visible & tappable on mobile!).
-						renderCompactContextChip(tok, store, minHeightAttr)
+						// Alma calm muted-earth Context Ring chip (toggles compact ~234px popover).
+						renderAlmaContextRingChip(tok, store, minHeightAttr)
 
 						ui.Show(store.Streaming, func() {
 							ui.Row().Style(
@@ -356,14 +454,13 @@ func renderComposer(tok tokens.Tokens, store *ChatStore, cb ChatCallbacks, mobil
 										minHeightAttr,
 										s.Radius(float32(tok.ControlRadius)),
 									).OnClick(send)
-									if !isMobile() {
-										components.ButtonWith("排队", components.ButtonOptions{
-											Variant: components.ButtonGhost,
-										}).Style(
-											minHeightAttr,
-											s.Radius(float32(tok.ControlRadius)),
-										).OnClick(queueFollowUp)
-									}
+									// "排队" visible on BOTH desktop AND mobile!
+									components.ButtonWith("排队", components.ButtonOptions{
+										Variant: components.ButtonGhost,
+									}).Style(
+										minHeightAttr,
+										s.Radius(float32(tok.ControlRadius)),
+									).OnClick(queueFollowUp)
 								})
 								composerCircleAction(tok, lucide.Square(), "停止生成", tok.DangerBg, tok.DangerText, hitMin, func() bool { return false }, func() {
 									if cb.OnStop != nil {
@@ -942,30 +1039,38 @@ func renderComposerQueuePills(tok tokens.Tokens, store *ChatStore) {
 			ui.Dynamic(func() {
 				for i, msg := range store.PendingSteerings.Get() {
 					idx, txt := i, msg
-					renderQueueChipRow(tok, "立即插话", txt, lucide.CornerDownLeft(), func() {
+					remove := func() {
 						if store.Hooks.OnRemoveSteering != nil {
 							store.Hooks.OnRemoveSteering(idx)
 						} else {
 							store.RemoveSteering(idx)
 						}
-					})
+					}
+					renderQueueChipRow(tok, "立即插话", txt, lucide.CornerDownLeft(), func() {
+						remove()
+						store.Input.Set(txt)
+					}, remove)
 				}
 				for i, msg := range store.PendingFollowUps.Get() {
 					idx, txt := i, msg
-					renderQueueChipRow(tok, "回合后执行", txt, lucide.Clock(), func() {
+					remove := func() {
 						if store.Hooks.OnRemoveFollowUp != nil {
 							store.Hooks.OnRemoveFollowUp(idx)
 						} else {
 							store.RemoveFollowUp(idx)
 						}
-					})
+					}
+					renderQueueChipRow(tok, "回合后执行", txt, lucide.Clock(), func() {
+						remove()
+						store.Input.Set(txt)
+					}, remove)
 				}
 			})
 		})
 	})
 }
 
-func renderQueueChipRow(tok tokens.Tokens, kindLabel, text string, icon *ui.SVG, onRemove func()) {
+func renderQueueChipRow(tok tokens.Tokens, kindLabel, text string, icon *ui.SVG, onRecall, onRemove func()) {
 	ui.Row().Style(
 		s.Width(s.Fill),
 		s.MinHeight(float32(tok.Spacing24+tok.Spacing4)),
@@ -976,23 +1081,38 @@ func renderQueueChipRow(tok tokens.Tokens, kindLabel, text string, icon *ui.SVG,
 		s.Radius(float32(tok.ControlRadius)),
 		s.Background(tok.Fill2),
 	).Children(func() {
-		ui.Row().Style(s.Align(s.Center), s.Gap(float32(tok.Spacing8)), s.Grow(1), s.MinWidth(0)).Children(func() {
-			components.IconBoxSized(icon, tok.IconSm, tok.TextMuted)
-			ui.Text(kindLabel).Style(
-				s.FontSize(float32(tok.TextMeta)),
-				s.FontWeight(s.Medium),
-				s.TextColor(tok.TextMuted),
-				s.SingleLine(true),
-				s.NoShrink(true),
-			)
-			ui.Text(text).Style(
-				s.FontSize(float32(tok.TextMeta)),
-				s.TextColor(tok.Text),
-				s.SingleLine(true),
-				s.Ellipsis("…"),
+		ui.ButtonBase().
+			Label("编辑排队消息 " + text).
+			Style(
+				s.Direction(s.Horizontal),
+				s.Align(s.Center),
+				s.Gap(float32(tok.Spacing8)),
+				s.Grow(1),
 				s.MinWidth(0),
-			)
-		})
+				s.Background(s.Transparent),
+				s.BorderWidth(0),
+				s.Padding(0),
+				s.Cursor(s.CursorPointer),
+			).
+			Children(func() {
+				components.IconBoxSized(icon, tok.IconSm, tok.TextMuted)
+				ui.Text(kindLabel).Style(
+					s.FontSize(float32(tok.TextMeta)),
+					s.FontWeight(s.Medium),
+					s.TextColor(tok.TextMuted),
+					s.SingleLine(true),
+					s.NoShrink(true),
+				)
+				ui.Text(text).Style(
+					s.FontSize(float32(tok.TextMeta)),
+					s.TextColor(tok.Text),
+					s.SingleLine(true),
+					s.Ellipsis("…"),
+					s.MinWidth(0),
+				)
+			}).
+			OnClick(onRecall)
+
 		ui.ButtonBase().
 			Label("移除排队消息").
 			Style(
@@ -1002,6 +1122,7 @@ func renderQueueChipRow(tok tokens.Tokens, kindLabel, text string, icon *ui.SVG,
 				s.BorderWidth(0),
 				s.Hover(s.Background(tok.ElementHover)),
 				s.Cursor(s.CursorPointer),
+				s.NoShrink(true),
 			).
 			Children(func() {
 				components.IconBoxSized(lucide.X(), tok.IconSm, tok.TextMuted)
@@ -1138,13 +1259,290 @@ func renderTopEdgeContextMeter(tok tokens.Tokens, store *ChatStore) {
 	})
 }
 
-func renderCompactContextChip(tok tokens.Tokens, store *ChatStore, minHAttr s.Attr) {
-	pctMemo := ui.NewMemo(func() int {
+// FormatActivePageContextLabel builds a concise, pure Chinese researcher label
+// for the KV-cache-safe Active Page Context Pill above the composer.
+func FormatActivePageContextLabel(page runtime.ActivePageContext) string {
+	if page.IsZero() {
+		return ""
+	}
+	base := strings.TrimSpace(page.PageTitle)
+	if base == "" && strings.TrimSpace(page.DocPath) != "" {
+		p := strings.ReplaceAll(strings.TrimSpace(page.DocPath), "\\", "/")
+		if idx := strings.LastIndexByte(p, '/'); idx >= 0 {
+			base = p[idx+1:]
+		} else {
+			base = p
+		}
+	}
+	if base == "" {
+		switch strings.ToLower(strings.TrimSpace(page.PageKind)) {
+		case "vivarium", "cage":
+			base = "动物房"
+		case "pantry":
+			base = "试剂库"
+		case "calendar":
+			base = "实验日程"
+		case "gallery":
+			base = "实验图库"
+		case "krt":
+			base = "关键资源表"
+		case "run":
+			base = "台面执行"
+		default:
+			base = "当前页面"
+		}
+	}
+	var parts []string
+	parts = append(parts, base)
+	if sum := strings.TrimSpace(page.SelectedSummary); sum != "" {
+		parts = append(parts, sum)
+	} else if len(page.SelectedURIs) > 0 {
+		parts = append(parts, fmt.Sprintf("已选 %d 项", len(page.SelectedURIs)))
+	}
+	if step := strings.TrimSpace(page.FocusStep); step != "" {
+		parts = append(parts, step)
+	}
+	return strings.Join(parts, " · ")
+}
+
+func activePageContextIcon(page runtime.ActivePageContext) *ui.SVG {
+	switch strings.ToLower(strings.TrimSpace(page.PageKind)) {
+	case "pantry":
+		return lucide.FlaskConical()
+	case "vivarium", "cage":
+		return lucide.Box()
+	case "calendar":
+		return lucide.Calendar()
+	case "gallery":
+		return lucide.Image()
+	case "krt":
+		return lucide.Table2()
+	case "run":
+		return lucide.Play()
+	default:
+		return lucide.FileText()
+	}
+}
+
+func renderActivePageContextPill(tok tokens.Tokens, store *ChatStore) {
+	if store == nil || store.ActivePageContext == nil {
+		return
+	}
+	showPill := ui.NewMemo(func() bool {
+		if store.ContextDetached != nil && store.ContextDetached.Get() {
+			return false
+		}
+		return !store.ActivePageContext.Get().IsZero()
+	})
+	ui.Show(showPill, func() {
+		ui.Dynamic(func() {
+			page := store.ActivePageContext.Get()
+			lbl := FormatActivePageContextLabel(page)
+			if lbl == "" {
+				return
+			}
+			ui.Row().Style(
+				s.Width(s.Fill),
+				s.Align(s.Center),
+				s.Justify(s.Start),
+				s.NoShrink(true),
+			).Children(func() {
+				ui.Row().Style(
+					s.Align(s.Center),
+					s.Gap(float32(tok.Spacing4)),
+					s.MinHeight(float32(tok.Spacing24)),
+					s.Padding(0, float32(tok.Spacing4), 0, float32(tok.Spacing8)),
+					s.Radius(float32(tok.ControlRadius)),
+					s.Background(tok.Fill1),
+					s.BorderWidth(1),
+					s.BorderColor(tok.Line1),
+					s.Shrink(1),
+					s.MinWidth(0),
+				).Children(func() {
+					components.IconBoxSized(activePageContextIcon(page), tok.IconSm, tok.TextMuted)
+					ui.Text(lbl).Style(
+						s.FontSize(float32(tok.TextMeta)),
+						s.FontWeight(s.Medium),
+						s.TextColor(tok.TextMuted),
+						s.SingleLine(true),
+						s.Ellipsis("…"),
+						s.MinWidth(0),
+					)
+					ui.ButtonBase().
+						Label("本次不附带当前页面上下文").
+						Style(
+							s.Padding(float32(tok.Spacing4)*0.5),
+							s.Radius(float32(tok.ControlRadius)),
+							s.Background(s.Transparent),
+							s.BorderWidth(0),
+							s.Hover(s.Background(tok.ElementHover)),
+							s.Cursor(s.CursorPointer),
+							s.NoShrink(true),
+						).
+						Children(func() {
+							components.IconBoxSized(lucide.X(), tok.IconSm, tok.TextPlaceholder)
+						}).
+						OnClick(func() {
+							store.DetachPageContext()
+						})
+				})
+			})
+		})
+	})
+}
+
+func renderContextRingPopover(tok tokens.Tokens, store *ChatStore, cb ChatCallbacks) {
+	if store == nil || store.ContextPopoverOpen == nil {
+		return
+	}
+	ui.Show(store.ContextPopoverOpen, func() {
+		ui.Dynamic(func() {
+			u := store.Usage.Get()
+			cw := store.ContextWindow()
+			used := store.EstimateSessionTokens()
+			frac := store.ContextFraction()
+			pct := int(frac * 100)
+			thresh := store.AutoCompactThresholdTokens()
+			threshPct := float32(80)
+			if cw > 0 && thresh > 0 {
+				threshPct = float32(thresh) / float32(cw) * 100
+				if threshPct < 5 {
+					threshPct = 5
+				}
+				if threshPct > 98 {
+					threshPct = 98
+				}
+			}
+			cacheWrite := 0
+			if store.CacheWriteTokens != nil {
+				cacheWrite = store.CacheWriteTokens.Get()
+			}
+
+			barCol := tok.TextMuted
+			if frac >= 0.85 {
+				barCol = tok.Danger
+			} else if frac >= 0.65 {
+				barCol = tok.Warning
+			}
+
+			ui.Row().Style(
+				s.Width(s.Fill),
+				s.Justify(s.End),
+				s.NoShrink(true),
+			).Children(func() {
+				ui.Column().Style(
+					craft.ElevationStyle(tok, craft.LevelFloating),
+					motion.DialogSurfaceTransition(),
+					s.Width(234),
+					s.Padding(float32(tok.Spacing12)),
+					s.Gap(float32(tok.Spacing8)),
+					s.Radius(float32(tok.PanelRadius)),
+					s.Background(tok.Surface),
+					s.BorderWidth(1),
+					s.BorderColor(tok.Line2),
+				).Children(func() {
+					ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
+						ui.Text("上下文容量").Style(
+							s.FontSize(float32(tok.TextMeta)),
+							s.FontWeight(s.Semibold),
+							s.TextColor(tok.Text),
+						)
+						ui.Text(fmt.Sprintf("%d%%", pct)).Style(
+							s.FontSize(float32(tok.TextMeta)),
+							s.FontWeight(s.Semibold),
+							s.FontFeatures("tnum"),
+							s.TextColor(tok.TextMuted),
+						)
+					})
+
+					// Progress bar with vertical tick at real auto-compact threshold.
+					ui.Box().Style(
+						s.Position(s.Relative),
+						s.Width(s.Fill),
+						s.Height(float32(tok.Spacing8)),
+						s.Radius(float32(tok.ControlRadius)),
+						s.Background(tok.Fill2),
+						s.Overflow(s.Clip),
+					).Children(func() {
+						ui.Box().Style(
+							s.Height(s.Fill),
+							s.Width(s.Percent(frac*100)),
+							s.Background(barCol),
+						)
+						// Real auto-compact threshold vertical tick mark.
+						ui.Box().Style(
+							s.Position(s.Absolute),
+							s.Top(0),
+							s.Bottom(0),
+							s.Left(s.Percent(threshPct)),
+							s.Width(1),
+							s.Background(tok.Text),
+						)
+					})
+
+					contextPopoverStatRow(tok, "已用 / 总容量", fmt.Sprintf("%s / %s", formatTokenCount(used), formatTokenCount(cw)))
+					if thresh > 0 {
+						contextPopoverStatRow(tok, "自动精简阈值", fmt.Sprintf("%s（%.0f%%）", formatTokenCount(thresh), threshPct))
+					}
+					contextPopoverStatRow(tok, "缓存命中率", fmt.Sprintf("%.1f%%", u.CacheHitRatio()*100))
+					contextPopoverStatRow(tok, "输入 / 输出", fmt.Sprintf("%s / %s", formatTokenCount(u.InputTokens), formatTokenCount(u.OutputTokens)))
+					if cacheWrite > 0 {
+						contextPopoverStatRow(tok, "缓存写入", formatTokenCount(cacheWrite))
+					}
+					if u.EstimatedCostUSD > 0 {
+						contextPopoverStatRow(tok, "估算费用", fmt.Sprintf("~$%.4f", u.EstimatedCostUSD))
+					}
+
+					components.HairlineDivider()
+					ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(float32(tok.Spacing4))).Children(func() {
+						components.ButtonWith("立即精简上下文", components.ButtonOptions{
+							Variant: components.ButtonSecondary,
+						}).Style(
+							s.Radius(float32(tok.ControlRadius)),
+							s.Grow(1),
+						).OnClick(func() {
+							store.ContextPopoverOpen.Set(false)
+							ExecuteSlashCommand(store, cb, "/compact")
+						})
+					})
+				})
+			})
+		})
+	})
+}
+
+func contextPopoverStatRow(tok tokens.Tokens, label, val string) {
+	ui.Row().Style(
+		s.Width(s.Fill),
+		s.Align(s.Center),
+		s.Justify(s.SpaceBetween),
+		s.Gap(float32(tok.Spacing8)),
+	).Children(func() {
+		ui.Text(label).Style(
+			s.FontSize(float32(tok.TextMeta)),
+			s.TextColor(tok.TextMuted),
+			s.SingleLine(true),
+		)
+		ui.Text(val).Style(
+			s.FontSize(float32(tok.TextMeta)),
+			s.FontWeight(s.Medium),
+			s.FontFeatures("tnum"),
+			s.TextColor(tok.Text),
+			s.SingleLine(true),
+		)
+	})
+}
+
+func renderAlmaContextRingChip(tok tokens.Tokens, store *ChatStore, minHAttr s.Attr) {
+	fracMemo := ui.NewMemo(func() float32 {
 		_ = store.SelectedModel.Get()
 		_ = store.Usage.Get()
 		_ = store.Settings.Get()
 		_ = store.Turns.Get()
-		return int(store.ContextFraction() * 100)
+		return store.ContextFraction()
+	})
+	pctMemo := ui.NewMemo(func() int {
+		return int(fracMemo.Get() * 100)
 	})
 	warnMemo := ui.NewMemo(func() bool {
 		return pctMemo.Get() >= 85 || store.Usage.Get().BudgetWarning
@@ -1191,6 +1589,27 @@ func renderCompactContextChip(tok tokens.Tokens, store *ChatStore, minHAttr s.At
 				s.Cursor(s.CursorPointer),
 			).
 			Children(func() {
+				ui.Dynamic(func() {
+					f := fracMemo.Get()
+					col := tok.TextMuted
+					if f >= 0.85 {
+						col = tok.Danger
+					} else if f >= 0.65 {
+						col = tok.Warning
+					}
+					ringVal := f
+					if ringVal < 0.06 {
+						ringVal = 0.06
+					}
+					geo.ProgressRing(
+						tok,
+						ringVal,
+						geo.WithProgressStyle(geo.StyleRing),
+						geo.WithProgressSize(float32(tok.Spacing12)),
+						geo.WithProgressColor(col),
+						geo.WithProgressLabel("上下文用量环"),
+					)
+				})
 				ui.Text(func() string {
 					return fmt.Sprintf("%d%%", pctMemo.Get())
 				}).Style(
@@ -1201,7 +1620,7 @@ func renderCompactContextChip(tok tokens.Tokens, store *ChatStore, minHAttr s.At
 						if p >= 85 {
 							return s.TextColor(tok.DangerText)
 						}
-						if p >= 60 {
+						if p >= 65 {
 							return s.TextColor(tok.WarningText)
 						}
 						return s.TextColor(tok.TextMuted)
@@ -1210,6 +1629,10 @@ func renderCompactContextChip(tok tokens.Tokens, store *ChatStore, minHAttr s.At
 				)
 			}).
 			OnClick(func() {
+				if store.ContextPopoverOpen != nil {
+					store.ContextPopoverOpen.Set(!store.ContextPopoverOpen.Peek())
+					return
+				}
 				store.OpenOverlay(OverlayUsage)
 			})
 	})
@@ -1217,6 +1640,10 @@ func renderCompactContextChip(tok tokens.Tokens, store *ChatStore, minHAttr s.At
 
 func effortLabelZH(lv agent.EffortLevel) string {
 	switch lv {
+	case agent.EffortOff:
+		return "关闭"
+	case agent.EffortLow:
+		return "轻量"
 	case agent.EffortHigh:
 		return "深度"
 	default:
@@ -1224,77 +1651,22 @@ func effortLabelZH(lv agent.EffortLevel) string {
 	}
 }
 
-func renderEffortRingChip(tok tokens.Tokens, effort *ui.Signal[agent.EffortLevel], minHAttr s.Attr, isMobile func() bool) {
-	if effort == nil {
-		return
+func effortRingFrac(lv agent.EffortLevel) float32 {
+	switch lv {
+	case agent.EffortOff:
+		return 0.08
+	case agent.EffortLow:
+		return 0.34
+	case agent.EffortHigh:
+		return 0.94
+	default:
+		return 0.62
 	}
-	isDeep := func() bool { return effort.Get() == agent.EffortHigh }
-	ui.ButtonBase().
-		Label("切换推理深度").
-		Style(
-			motion.TactilePress(),
-			ui.Animate(&ui.Transition{Animation: motion.Effective(motion.Micro), Colors: true}),
-			s.Direction(s.Horizontal),
-			s.Align(s.Center),
-			s.Justify(s.Center),
-			minHAttr,
-			s.Gap(float32(tok.Spacing4)),
-			s.Padding(0, float32(tok.Spacing8)),
-			s.Radius(float32(tok.ControlRadius)),
-			s.BorderWidth(0),
-			s.Dynamic(func() s.Attr {
-				if isDeep() {
-					return s.Background(tok.Fill3)
-				}
-				return s.Background(s.Transparent)
-			}),
-			s.Hover(s.Background(tok.GhostHover)),
-			s.Cursor(s.CursorPointer),
-			s.NoShrink(true),
-		).
-		Children(func() {
-			ui.DynamicOn(isDeep, func(deep bool) {
-				frac := float32(0.45)
-				col := tok.TextMuted
-				if deep {
-					frac = 0.92
-					col = tok.Text
-				}
-				geo.ProgressRing(
-					tok,
-					frac,
-					geo.WithProgressStyle(geo.StyleRing),
-					geo.WithProgressSize(float32(tok.Spacing12)),
-					geo.WithProgressColor(col),
-					geo.WithProgressLabel("推理深度"),
-				)
-			})
-			ui.Show(func() bool { return !isMobile() }, func() {
-				ui.Text(func() string {
-					return effortLabelZH(effort.Get())
-				}).Style(
-					s.FontSize(float32(tok.TextMeta)),
-					s.FontWeight(s.Medium),
-					s.Dynamic(func() s.Attr {
-						if isDeep() {
-							return s.TextColor(tok.Text)
-						}
-						return s.TextColor(tok.TextMuted)
-					}),
-					s.SingleLine(true),
-				)
-			})
-		}).
-		OnClick(func() {
-			if effort.Peek() == agent.EffortHigh {
-				effort.Set(agent.EffortMedium)
-			} else {
-				effort.Set(agent.EffortHigh)
-			}
-		})
 }
 
-func renderModelChip(tok tokens.Tokens, store *ChatStore, minHAttr s.Attr, isMobile func() bool) {
+// renderCombinedEffortModelChip renders Tern's combined [深度环 | 模型名 ▾] pill:
+// left ring cycles all 4 effort levels (关闭/轻量/标准/深度); right model name opens /model (or /login).
+func renderCombinedEffortModelChip(tok tokens.Tokens, store *ChatStore, minHAttr s.Attr, isMobile func() bool) {
 	isAuthed := ui.NewMemo(func() bool {
 		_ = store.AuthVersion.Get()
 		_ = store.Settings.Get()
@@ -1320,98 +1692,278 @@ func renderModelChip(tok tokens.Tokens, store *ChatStore, minHAttr s.Attr, isMob
 		return activeLabel
 	}
 
-	ui.ButtonBase().
-		Label("切换模型").
-		Style(
-			motion.TactilePress(),
-			ui.Animate(&ui.Transition{Animation: motion.Effective(motion.Micro), Colors: true}),
-			s.Direction(s.Horizontal),
-			s.Align(s.Center),
-			s.Justify(s.Center),
-			minHAttr,
-			s.Gap(float32(tok.Spacing4)),
-			s.Padding(0, float32(tok.Spacing8)),
-			s.Radius(float32(tok.ControlRadius)),
-			s.BorderWidth(0),
-			s.Dynamic(func() s.Attr {
-				if !isAuthed.Get() {
-					return s.Background(tok.WarningBg)
-				}
-				return s.Background(tok.Fill2)
-			}),
-			s.Hover(s.Background(tok.ElementHover)),
-			s.Cursor(s.CursorPointer),
-			s.Shrink(1),
-			s.MinWidth(0),
-		).
-		Children(func() {
-			ui.Show(func() bool { return !isAuthed.Get() }, func() {
-				components.IconBoxSized(lucide.Lock(), tok.IconSm, tok.WarningText)
-			})
-			ui.Text(activeLabelFn).Style(
-				s.FontSize(float32(tok.TextMeta)),
-				s.FontWeight(s.Medium),
-				s.Dynamic(func() s.Attr {
-					if !isAuthed.Get() {
-						return s.TextColor(tok.WarningText)
-					}
-					return s.TextColor(tok.Text)
-				}),
-				s.SingleLine(true),
-				s.Ellipsis("…"),
-			)
-			components.IconBoxSized(lucide.ChevronDown(), tok.IconSm, tok.TextPlaceholder)
-		}).
-		OnClick(func() {
-			if !isAuthed.Peek() {
-				store.OpenOverlay(OverlayLogin)
-				return
+	ui.Row().Style(
+		s.Align(s.Center),
+		minHAttr,
+		s.Radius(float32(tok.ControlRadius)),
+		s.Dynamic(func() s.Attr {
+			if !isAuthed.Get() {
+				return s.Background(tok.WarningBg)
 			}
-			store.OpenOverlay(OverlayModel)
-		})
+			return s.Background(tok.Fill2)
+		}),
+		s.Overflow(s.Clip),
+		s.Shrink(1),
+		s.MinWidth(0),
+	).Children(func() {
+		// Left half: Effort Ring cycling 关闭 -> 轻量 -> 标准 -> 深度.
+		if store.Effort != nil {
+			ui.ButtonBase().
+				Label("切换推理深度").
+				Style(
+					motion.TactilePress(),
+					ui.Animate(&ui.Transition{Animation: motion.Effective(motion.Micro), Colors: true}),
+					s.Direction(s.Horizontal),
+					s.Align(s.Center),
+					s.Justify(s.Center),
+					minHAttr,
+					s.Gap(float32(tok.Spacing4)),
+					s.Padding(0, float32(tok.Spacing8)),
+					s.Background(s.Transparent),
+					s.BorderWidth(0),
+					s.Hover(s.Background(tok.ElementHover)),
+					s.Cursor(s.CursorPointer),
+					s.NoShrink(true),
+				).
+				Children(func() {
+					ui.Dynamic(func() {
+						lv := store.Effort.Get()
+						col := tok.TextMuted
+						if lv == agent.EffortHigh {
+							col = tok.Text
+						} else if lv == agent.EffortOff {
+							col = tok.TextPlaceholder
+						}
+						geo.ProgressRing(
+							tok,
+							effortRingFrac(lv),
+							geo.WithProgressStyle(geo.StyleRing),
+							geo.WithProgressSize(float32(tok.Spacing12)),
+							geo.WithProgressColor(col),
+							geo.WithProgressLabel("推理深度 "+effortLabelZH(lv)),
+						)
+					})
+					ui.Show(func() bool { return !isMobile() }, func() {
+						ui.Text(func() string {
+							return effortLabelZH(store.Effort.Get())
+						}).Style(
+							s.FontSize(float32(tok.TextMeta)),
+							s.FontWeight(s.Medium),
+							s.Dynamic(func() s.Attr {
+								if store.Effort.Get() == agent.EffortHigh {
+									return s.TextColor(tok.Text)
+								}
+								return s.TextColor(tok.TextMuted)
+							}),
+							s.SingleLine(true),
+						)
+					})
+				}).
+				OnClick(func() {
+					store.Effort.Set(nextEffortLevel(store.Effort.Peek()))
+				})
+
+			ui.Box().Style(
+				s.Width(1),
+				s.Height(float32(tok.Spacing16)),
+				s.Background(tok.Line2),
+				s.NoShrink(true),
+			)
+		}
+
+		// Right half: Model selector opening /model (or /login when unauthed).
+		ui.ButtonBase().
+			Label("切换模型").
+			Style(
+				motion.TactilePress(),
+				ui.Animate(&ui.Transition{Animation: motion.Effective(motion.Micro), Colors: true}),
+				s.Direction(s.Horizontal),
+				s.Align(s.Center),
+				s.Justify(s.Center),
+				minHAttr,
+				s.Gap(float32(tok.Spacing4)),
+				s.Padding(0, float32(tok.Spacing8)),
+				s.Background(s.Transparent),
+				s.BorderWidth(0),
+				s.Hover(s.Background(tok.ElementHover)),
+				s.Cursor(s.CursorPointer),
+				s.Shrink(1),
+				s.MinWidth(0),
+			).
+			Children(func() {
+				ui.Show(func() bool { return !isAuthed.Get() }, func() {
+					components.IconBoxSized(lucide.Lock(), tok.IconSm, tok.WarningText)
+				})
+				ui.Text(activeLabelFn).Style(
+					s.FontSize(float32(tok.TextMeta)),
+					s.FontWeight(s.Medium),
+					s.Dynamic(func() s.Attr {
+						if !isAuthed.Get() {
+							return s.TextColor(tok.WarningText)
+						}
+						return s.TextColor(tok.Text)
+					}),
+					s.SingleLine(true),
+					s.Ellipsis("…"),
+				)
+				components.IconBoxSized(lucide.ChevronDown(), tok.IconSm, tok.TextPlaceholder)
+			}).
+			OnClick(func() {
+				if !isAuthed.Peek() {
+					store.OpenOverlay(OverlayLogin)
+					return
+				}
+				store.OpenOverlay(OverlayModel)
+			})
+	})
 }
 
-func renderComposerAttachments(tok tokens.Tokens, store *ChatStore) {
+func renderComposerDraftRefs(tok tokens.Tokens, store *ChatStore) {
+	if store == nil || store.DraftRefTokens == nil {
+		return
+	}
 	ui.Row().Style(
 		s.Width(s.Fill),
 		s.Wrap(true),
 		s.Gap(float32(tok.Spacing4)),
 	).Children(func() {
-		ui.For(store.AttachmentChips, func(ch agent.AttachmentChip) string { return ch.ID }, func(chip agent.AttachmentChip) {
-			ui.Row().Style(
-				s.Align(s.Center),
-				s.Gap(float32(tok.Spacing4)),
-				s.Padding(float32(tok.Spacing4), float32(tok.Spacing8)),
-				s.Radius(float32(tok.ControlRadius)),
-				s.Background(tok.Fill2),
-			).Children(func() {
-				icon := lucide.FileText()
-				if chip.Kind == "image" {
-					icon = lucide.Image()
-				}
-				components.IconBoxSized(icon, tok.IconSm, tok.TextMuted)
-				ui.Text(chip.Name).Style(
-					s.FontSize(float32(tok.TextMeta)),
-					s.FontWeight(s.Medium),
-					s.TextColor(tok.Text),
-					s.SingleLine(true),
-				)
-				btn := ui.ButtonBase().
-					Label("移除附件 " + chip.Name).
-					Style(
-						motion.TactilePress(),
-						s.Padding(0, float32(tok.Spacing4)),
-						s.Radius(float32(tok.ControlRadius)),
-						s.Background(s.Transparent),
-						s.BorderWidth(0),
-						s.Hover(s.Background(tok.GhostHover)),
-						s.Cursor(s.CursorPointer),
-					).
-					Children(func() {
-						components.IconBoxSized(lucide.X(), tok.IconSm, tok.TextMuted)
-					})
-				btn.OnClick(func() { store.RemoveAttachment(chip.ID) })
-			})
+		ui.Dynamic(func() {
+			for _, rawRef := range store.DraftRefTokens.Get() {
+				ref := rawRef
+				ui.Row().Key("draft-ref:" + ref.URI).Style(
+					s.Align(s.Center),
+					s.Gap(float32(tok.Spacing4)),
+					s.Padding(float32(tok.Spacing4)*0.5, float32(tok.Spacing4), float32(tok.Spacing4)*0.5, float32(tok.Spacing8)),
+					s.Radius(float32(tok.ControlRadius)),
+					s.Background(tok.InfoBg),
+				).Children(func() {
+					components.IconBoxSized(refKindIcon(ref.Kind), tok.IconSm, tok.InfoText)
+					ui.Text("@" + ref.Label).Style(
+						s.FontSize(float32(tok.TextMeta)),
+						s.FontWeight(s.Medium),
+						s.TextColor(tok.InfoText),
+						s.SingleLine(true),
+					)
+					ui.ButtonBase().
+						Label("移除引用 " + ref.Label).
+						Style(
+							s.Padding(0, float32(tok.Spacing4)*0.5),
+							s.Radius(float32(tok.ControlRadius)),
+							s.Background(s.Transparent),
+							s.BorderWidth(0),
+							s.Cursor(s.CursorPointer),
+						).
+						Children(func() {
+							components.IconBoxSized(lucide.X(), tok.IconSm, tok.InfoText)
+						}).
+						OnClick(func() {
+							store.RemoveDraftRef(ref.Label)
+						})
+				})
+			}
+		})
+	})
+}
+
+// renderComposerAttachments renders Tern-style safe attachment chips:
+// images show a miniature thumbnail + W×H dimensions; clicking the image body
+// calls OnOpenMediaArtifact to preview and NEVER deletes; deletion requires
+// clicking the separate × button.
+func renderComposerAttachments(tok tokens.Tokens, store *ChatStore, cb ChatCallbacks) {
+	ui.Row().Style(
+		s.Width(s.Fill),
+		s.Wrap(true),
+		s.Gap(float32(tok.Spacing4)),
+	).Children(func() {
+		ui.Dynamic(func() {
+			for _, rawAtt := range store.Attachments.Get() {
+				att := rawAtt
+				ui.Row().Key("att-chip:" + att.ID).Style(
+					s.Align(s.Center),
+					s.Gap(float32(tok.Spacing4)),
+					s.Padding(float32(tok.Spacing4), float32(tok.Spacing4), float32(tok.Spacing4), float32(tok.Spacing8)),
+					s.Radius(float32(tok.ControlRadius)),
+					s.Background(tok.Fill2),
+				).Children(func() {
+					// Clicking body previews (for images/files with path); NEVER deletes!
+					ui.ButtonBase().
+						Label("预览附件 " + att.Name).
+						Style(
+							s.Direction(s.Horizontal),
+							s.Align(s.Center),
+							s.Gap(float32(tok.Spacing4)),
+							s.Background(s.Transparent),
+							s.BorderWidth(0),
+							s.Padding(0),
+							s.Cursor(s.CursorPointer),
+						).
+						Children(func() {
+							if att.Kind == "image" {
+								var thumb *ui.Bitmap
+								if len(att.Data) > 0 {
+									if bmp, err := ui.DecodeBitmapScaled(att.Data, 64); err == nil {
+										thumb = bmp
+									}
+								}
+								if thumb != nil {
+									ui.Image(thumb).Style(
+										s.Width(float32(tok.Spacing24)),
+										s.Height(float32(tok.Spacing24)),
+										s.Radius(float32(tok.ControlRadius)),
+										s.NoShrink(true),
+									)
+								} else {
+									components.IconBoxSized(lucide.Image(), tok.IconSm, tok.TextMuted)
+								}
+							} else {
+								components.IconBoxSized(lucide.FileText(), tok.IconSm, tok.TextMuted)
+							}
+							ui.Text(att.Name).Style(
+								s.FontSize(float32(tok.TextMeta)),
+								s.FontWeight(s.Medium),
+								s.TextColor(tok.Text),
+								s.SingleLine(true),
+							)
+							if att.Kind == "image" && att.Width > 0 && att.Height > 0 {
+								ui.Text(fmt.Sprintf("%d×%d", att.Width, att.Height)).Style(
+									s.FontSize(float32(tok.TextMeta)),
+									s.FontFeatures("tnum"),
+									s.TextColor(tok.TextPlaceholder),
+									s.SingleLine(true),
+								)
+							}
+						}).
+						OnClick(func() {
+							target := strings.TrimSpace(att.Path)
+							if target == "" {
+								target = att.Name
+							}
+							if cb.OnOpenMediaArtifact != nil {
+								cb.OnOpenMediaArtifact(target)
+							} else if store.Hooks.OnOpenMediaArtifact != nil {
+								store.Hooks.OnOpenMediaArtifact(target)
+							}
+						})
+
+					// Separate × button is the ONLY delete trigger.
+					btn := ui.ButtonBase().
+						Label("移除附件 " + att.Name).
+						Style(
+							motion.TactilePress(),
+							s.Padding(0, float32(tok.Spacing4)),
+							s.Radius(float32(tok.ControlRadius)),
+							s.Background(s.Transparent),
+							s.BorderWidth(0),
+							s.Hover(s.Background(tok.GhostHover)),
+							s.Cursor(s.CursorPointer),
+							s.NoShrink(true),
+						).
+						Children(func() {
+							components.IconBoxSized(lucide.X(), tok.IconSm, tok.TextMuted)
+						})
+					btn.OnClick(func() { store.RemoveAttachment(att.ID) })
+				})
+			}
 		})
 	})
 }

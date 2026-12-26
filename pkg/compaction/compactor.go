@@ -39,6 +39,9 @@ type Config struct {
 	// or identifier fidelity failure. When nil, deterministic compaction runs directly.
 	HandoffModel   HandoffGenerator
 	HandoffTimeout time.Duration
+	// Focus optionally steers manual compaction (/compact <focus>) to retain
+	// extra detail around a user-specified topic or experimental step.
+	Focus string
 }
 
 type CompactionResult struct {
@@ -273,6 +276,9 @@ func (c *Compactor) runCompactionCascade(
 	if err != nil {
 		return "", "", fallbackReason, err
 	}
+	if focus := strings.TrimSpace(c.config.Focus); focus != "" && summary != "" && !strings.Contains(summary, focus) {
+		summary = fmt.Sprintf("Focus: %s\n%s", focus, summary)
+	}
 	if c.config.HandoffModel != nil {
 		return summary, "deterministic_fallback", fallbackReason, nil
 	}
@@ -293,6 +299,9 @@ func (c *Compactor) tryLLMHandoff(
 	defer cancel()
 
 	handoffPrompt := BuildScientificHandoffPrompt(old, anchored)
+	if focus := strings.TrimSpace(c.config.Focus); focus != "" {
+		handoffPrompt += "\nAdditional user focus directive (preserve full detail on this topic): " + focus + "\n"
+	}
 	var transcript strings.Builder
 	for i, m := range old {
 		if m == nil {

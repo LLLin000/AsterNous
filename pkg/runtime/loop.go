@@ -3,6 +3,7 @@ package runtime
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -143,6 +144,7 @@ type LoopConfig struct {
 type LoopOutcome struct {
 	Text               string
 	Reasoning          string
+	LastEntryID        string // SessionTree entry ID of the persisted assistant entry
 	InputTokens        int
 	CachedTokens       int
 	CacheWriteTokens   int
@@ -254,13 +256,13 @@ func runLoop(ctx context.Context, cfg LoopConfig, initialMsgs []*schema.Message,
 			}
 			lastStepHadToolError = true
 		}
-		msgs = appendToolResult(cfg, msgs, resume.Pending.CallID, tl.Name, finalText)
+		msgs = appendToolResult(cfg, msgs, resume.Pending.CallID, tl.Name, finalText, diffPreview)
 
 		if len(resume.RemainingCalls) > 0 {
 			rem := fromQueuedCalls(resume.RemainingCalls)
 			batchResults, paused, hadErr := executeToolBatch(ctx, cfg, toolByName, rem, msgs)
 			for _, br := range batchResults {
-				msgs = appendToolResult(cfg, msgs, br.callID, br.toolName, br.content)
+				msgs = appendToolResult(cfg, msgs, br.callID, br.toolName, br.content, br.diffPreview)
 			}
 			if hadErr {
 				lastStepHadToolError = true
@@ -362,6 +364,16 @@ func runLoop(ctx context.Context, cfg LoopConfig, initialMsgs []*schema.Message,
 				msgs = append(msgs, schema.UserMessage("[System] Your previous generation entered a repetitive loop ("+err.Error()+") and was stopped. Emit a concise, non-repetitive response or corrected tool call now."))
 				continue
 			}
+			if errors.Is(err, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {
+				partialText := strings.TrimPrefix(out.Text, prevOutText)
+				if prevOutText != "" {
+					partialText = strings.TrimLeft(partialText, "\n")
+				}
+				partialReasoning := strings.TrimPrefix(out.Reasoning, prevOutReasoning)
+				if strings.TrimSpace(partialText) != "" || strings.TrimSpace(partialReasoning) != "" {
+					out.LastEntryID = persistCancelledAssistantEntry(cfg, partialText, partialReasoning, out, turnStart)
+				}
+			}
 			if wd != nil {
 				if tripped, reason := wd.Tripped(); tripped {
 					return out, fmt.Errorf("%w: %s", control.ErrWatchdogTimeout, reason)
@@ -417,7 +429,7 @@ func runLoop(ctx context.Context, cfg LoopConfig, initialMsgs []*schema.Message,
 				} else {
 					assistantMsg.Content = note
 				}
-				persistAssistantEntry(cfg, assistantMsg)
+				out.LastEntryID = persistAssistantEntry(cfg, assistantMsg, buildTurnUsageRecord(cfg, out, turnStart), false)
 				return out, nil
 			}
 		}
@@ -432,12 +444,12 @@ func runLoop(ctx context.Context, cfg LoopConfig, initialMsgs []*schema.Message,
 		}
 
 		if len(assistantMsg.ToolCalls) == 0 {
-			persistAssistantEntry(cfg, assistantMsg)
+			out.LastEntryID = persistAssistantEntry(cfg, assistantMsg, buildTurnUsageRecord(cfg, out, turnStart), false)
 			return out, nil
 		}
 
 		// Persist assistant message (with tool_calls & reasoning) and append to live msgs.
-		persistAssistantEntry(cfg, assistantMsg)
+		out.LastEntryID = persistAssistantEntry(cfg, assistantMsg, nil, false)
 		msgs = append(msgs, assistantMsg)
 
 		// Execute tool batch: read-only calls in parallel, mutating calls serially.
@@ -445,7 +457,7 @@ func runLoop(ctx context.Context, cfg LoopConfig, initialMsgs []*schema.Message,
 		batchResults, paused, hadErr := executeToolBatch(ctx, cfg, toolByName, assistantMsg.ToolCalls, msgs)
 		wd.ExitTool()
 		for _, br := range batchResults {
-			msgs = appendToolResult(cfg, msgs, br.callID, br.toolName, br.content)
+			msgs = appendToolResult(cfg, msgs, br.callID, br.toolName, br.content, br.diffPreview)
 		}
 		if hadErr {
 			lastStepHadToolError = true
@@ -514,9 +526,10 @@ func filterValidToolCalls(calls []schema.ToolCall) []schema.ToolCall {
 }
 
 type batchToolResult struct {
-	callID   string
-	toolName string
-	content  string
+	callID      string
+	toolName    string
+	content     string
+	diffPreview string
 }
 
 func executeToolBatch(
@@ -737,7 +750,7 @@ func executeSingleTool(
 				diffPreview = pw.DiffPreview
 			}
 			txt, mErr := recordToolOutcome(cfg, toolName, callID, argsJSON, start, outStr, cErr == nil && tl.MutatesDoc, cErr, diffPreview)
-			return batchToolResult{callID: callID, toolName: toolName, content: txt}, nil, mErr != nil
+			return batchToolResult{callID: callID, toolName: toolName, content: txt, diffPreview: diffPreview}, nil, mErr != nil
 		}
 	}
 
@@ -990,6 +1003,18 @@ func invokeModel(ctx context.Context, m einomodel.ToolCallingChatModel, msgs []*
 	if m == nil {
 		return nil, sample, fmt.Errorf("no model configured")
 	}
+	if cfg.Bus != nil {
+		ctx = modelpkg.WithRetryObserver(ctx, func(attempt, maxAttempts int, wait time.Duration, reason string) {
+			publishLoopEvent(cfg, control.HarnessEvent{
+				Kind:         control.EventRetry,
+				RetryAttempt: attempt,
+				RetryMax:     maxAttempts,
+				RetryWaitMs:  wait.Milliseconds(),
+				Text:         reason,
+				Error:        reason,
+			})
+		})
+	}
 	needSubTurnSep := strings.TrimSpace(out.Text) != ""
 	markFirst := func() {
 		if out.FirstTokenMs == 0 && !turnStart.IsZero() {
@@ -1006,113 +1031,121 @@ func invokeModel(ctx context.Context, m einomodel.ToolCallingChatModel, msgs []*
 		if err != nil {
 			return nil, sample, err
 		}
-		defer sr.Close()
-		var chunks []*schema.Message
-		var streamIn, streamCached, streamCacheWrite, streamOut int
-		var streamCost float64
-		var lastFinish string
-		var runawayGuard control.RunawayArgsDetector
-		var reasoningGuard control.ReasoningLoopDetector
-		for {
-			chunk, rerr := sr.Recv()
-			if rerr == io.EOF {
-				break
-			}
-			if rerr != nil {
-				return nil, sample, rerr
-			}
-			if chunk == nil {
-				continue
-			}
-			hasPayload := chunk.Content != "" || chunk.ReasoningContent != "" || len(chunk.ToolCalls) > 0
-			if hasPayload {
-				markFirst()
-				wd.TouchActivity(true)
-			}
-			if chunk.Content != "" {
-				appendSubTurnText(out, cfg, chunk.Content, &needSubTurnSep)
-			}
-			if chunk.ReasoningContent != "" {
-				out.Reasoning += chunk.ReasoningContent
-				publishLoopEvent(cfg, control.HarnessEvent{Kind: control.EventThinkingDelta, Text: chunk.ReasoningContent})
-				if reasoningGuard.Feed(chunk.ReasoningContent) {
-					return nil, sample, control.ErrReasoningLoop
+		if sr != nil {
+			defer sr.Close()
+			var chunks []*schema.Message
+			var streamIn, streamCached, streamCacheWrite, streamOut int
+			var streamCost float64
+			var lastFinish string
+			var runawayGuard control.RunawayArgsDetector
+			var reasoningGuard control.ReasoningLoopDetector
+			flushStreamUsage := func() {
+				out.InputTokens += streamIn
+				out.CachedTokens += streamCached
+				out.CacheWriteTokens += streamCacheWrite
+				out.OutputTokens += streamOut
+				out.CostUSD += streamCost
+				sample = CacheUsageSample{
+					PromptTokens: streamIn,
+					CachedTokens: streamCached,
+					CacheWrite:   streamCacheWrite,
 				}
 			}
-			for _, tc := range chunk.ToolCalls {
-				if tc.Function.Arguments != "" && runawayGuard.Feed(tc.Function.Arguments) {
-					return nil, sample, control.ErrRunawayToolArgs
+			for {
+				chunk, rerr := sr.Recv()
+				if rerr == io.EOF {
+					break
 				}
-			}
-			if chunk.ResponseMeta != nil {
-				if chunk.ResponseMeta.FinishReason != "" {
-					lastFinish = chunk.ResponseMeta.FinishReason
+				if rerr != nil {
+					flushStreamUsage()
+					return nil, sample, rerr
 				}
-				if u := chunk.ResponseMeta.Usage; u != nil {
-					// Preserve message_start input+cache tokens across Anthropic message_delta
-					// frames where PromptTokens is 0 (only output_tokens is sent on delta).
-					if u.PromptTokens > 0 {
-						streamIn = u.PromptTokens
-					}
-					if u.PromptTokenDetails.CachedTokens > 0 {
-						streamCached = u.PromptTokenDetails.CachedTokens
-					}
-					if u.PromptTokenDetails.CacheWriteTokens > 0 {
-						streamCacheWrite = u.PromptTokenDetails.CacheWriteTokens
-					}
-					if u.CompletionTokens > 0 {
-						streamOut = u.CompletionTokens
+				if chunk == nil {
+					continue
+				}
+				hasPayload := chunk.Content != "" || chunk.ReasoningContent != "" || len(chunk.ToolCalls) > 0
+				if hasPayload {
+					markFirst()
+					wd.TouchActivity(true)
+				}
+				if chunk.Content != "" {
+					appendSubTurnText(out, cfg, chunk.Content, &needSubTurnSep)
+				}
+				if chunk.ReasoningContent != "" {
+					out.Reasoning += chunk.ReasoningContent
+					publishLoopEvent(cfg, control.HarnessEvent{Kind: control.EventThinkingDelta, Text: chunk.ReasoningContent})
+					if reasoningGuard.Feed(chunk.ReasoningContent) {
+						flushStreamUsage()
+						return nil, sample, control.ErrReasoningLoop
 					}
 				}
-			}
-			if chunk.Extra != nil {
-				if c, ok := chunk.Extra["cost_usd"].(float64); ok && c > 0 {
-					streamCost = c
+				for _, tc := range chunk.ToolCalls {
+					if tc.Function.Arguments != "" && runawayGuard.Feed(tc.Function.Arguments) {
+						flushStreamUsage()
+						return nil, sample, control.ErrRunawayToolArgs
+					}
 				}
-				if p, ok := chunk.Extra["provider"].(string); ok && p != "" {
-					out.Provider = p
+				if chunk.ResponseMeta != nil {
+					if chunk.ResponseMeta.FinishReason != "" {
+						lastFinish = chunk.ResponseMeta.FinishReason
+					}
+					if u := chunk.ResponseMeta.Usage; u != nil {
+						// Preserve message_start input+cache tokens across Anthropic message_delta
+						// frames where PromptTokens is 0 (only output_tokens is sent on delta).
+						if u.PromptTokens > 0 {
+							streamIn = u.PromptTokens
+						}
+						if u.PromptTokenDetails.CachedTokens > 0 {
+							streamCached = u.PromptTokenDetails.CachedTokens
+						}
+						if u.PromptTokenDetails.CacheWriteTokens > 0 {
+							streamCacheWrite = u.PromptTokenDetails.CacheWriteTokens
+						}
+						if u.CompletionTokens > 0 {
+							streamOut = u.CompletionTokens
+						}
+					}
 				}
-				if rm, ok := chunk.Extra["resolved_model"].(string); ok && rm != "" {
-					out.ResolvedModel = rm
+				if chunk.Extra != nil {
+					if c, ok := chunk.Extra["cost_usd"].(float64); ok && c > 0 {
+						streamCost = c
+					}
+					if p, ok := chunk.Extra["provider"].(string); ok && p != "" {
+						out.Provider = p
+					}
+					if rm, ok := chunk.Extra["resolved_model"].(string); ok && rm != "" {
+						out.ResolvedModel = rm
+					}
+				}
+				chunks = append(chunks, chunk)
+			}
+			flushStreamUsage()
+			if len(chunks) == 0 {
+				return schema.AssistantMessage("", nil), sample, nil
+			}
+			conc, err := schema.ConcatMessages(chunks)
+			if err != nil {
+				return nil, sample, err
+			}
+			if conc.ResponseMeta == nil {
+				conc.ResponseMeta = &schema.ResponseMeta{}
+			}
+			if lastFinish != "" {
+				conc.ResponseMeta.FinishReason = lastFinish
+			}
+			if streamIn > 0 || streamOut > 0 || streamCached > 0 || streamCacheWrite > 0 {
+				conc.ResponseMeta.Usage = &schema.TokenUsage{
+					PromptTokens:     streamIn,
+					CompletionTokens: streamOut,
+					TotalTokens:      streamIn + streamOut,
+					PromptTokenDetails: schema.PromptTokenDetails{
+						CachedTokens:     streamCached,
+						CacheWriteTokens: streamCacheWrite,
+					},
 				}
 			}
-			chunks = append(chunks, chunk)
+			return conc, sample, nil
 		}
-		out.InputTokens += streamIn
-		out.CachedTokens += streamCached
-		out.CacheWriteTokens += streamCacheWrite
-		out.OutputTokens += streamOut
-		out.CostUSD += streamCost
-		sample = CacheUsageSample{
-			PromptTokens: streamIn,
-			CachedTokens: streamCached,
-			CacheWrite:   streamCacheWrite,
-		}
-		if len(chunks) == 0 {
-			return schema.AssistantMessage("", nil), sample, nil
-		}
-		conc, err := schema.ConcatMessages(chunks)
-		if err != nil {
-			return nil, sample, err
-		}
-		if conc.ResponseMeta == nil {
-			conc.ResponseMeta = &schema.ResponseMeta{}
-		}
-		if lastFinish != "" {
-			conc.ResponseMeta.FinishReason = lastFinish
-		}
-		if streamIn > 0 || streamOut > 0 || streamCached > 0 || streamCacheWrite > 0 {
-			conc.ResponseMeta.Usage = &schema.TokenUsage{
-				PromptTokens:     streamIn,
-				CompletionTokens: streamOut,
-				TotalTokens:      streamIn + streamOut,
-				PromptTokenDetails: schema.PromptTokenDetails{
-					CachedTokens:     streamCached,
-					CacheWriteTokens: streamCacheWrite,
-				},
-			}
-		}
-		return conc, sample, nil
 	}
 
 	msg, err := m.Generate(ctx, msgs)
@@ -1166,11 +1199,13 @@ func drainSteeringIntoTurn(cfg LoopConfig, msgs *[]*schema.Message) {
 	if len(steered) == 0 {
 		return
 	}
+	var drained []string
 	for _, sm := range steered {
 		sm = strings.TrimSpace(sm)
 		if sm == "" {
 			continue
 		}
+		drained = append(drained, sm)
 		text := "[User Steering] " + sm
 		*msgs = append(*msgs, schema.UserMessage(text))
 		if cfg.Tree != nil {
@@ -1179,16 +1214,23 @@ func drainSteeringIntoTurn(cfg LoopConfig, msgs *[]*schema.Message) {
 				docHash = cfg.DocHashFn()
 			}
 			_, _ = cfg.Tree.Append(tx.SessionEntry{
-				Kind:    "user",
-				Role:    "user",
-				Content: text,
-				DocHash: docHash,
+				Kind:        "user",
+				Role:        "user",
+				Content:     text,
+				DisplayText: text,
+				DocHash:     docHash,
 			})
 		}
 	}
+	if len(drained) > 0 {
+		publishLoopEvent(cfg, control.HarnessEvent{
+			Kind: control.EventSteeringDrained,
+			Text: strings.Join(drained, "\n"),
+		})
+	}
 }
 
-func appendToolResult(cfg LoopConfig, msgs []*schema.Message, callID, toolName, content string) []*schema.Message {
+func appendToolResult(cfg LoopConfig, msgs []*schema.Message, callID, toolName, content, diffPreview string) []*schema.Message {
 	msgs = append(msgs, &schema.Message{
 		Role:       schema.Tool,
 		ToolCallID: callID,
@@ -1200,21 +1242,56 @@ func appendToolResult(cfg LoopConfig, msgs []*schema.Message, callID, toolName, 
 		if cfg.DocHashFn != nil {
 			docHash = cfg.DocHashFn()
 		}
+		trimDiff := strings.TrimSpace(diffPreview)
+		if len(trimDiff) > 4096 {
+			trimDiff = trimDiff[:4096] + "\n... [diff truncated]"
+		}
 		_, _ = cfg.Tree.Append(tx.SessionEntry{
-			Kind:       "tool",
-			Role:       "tool",
-			ToolCallID: callID,
-			ToolName:   toolName,
-			Content:    content,
-			DocHash:    docHash,
+			Kind:        "tool",
+			Role:        "tool",
+			ToolCallID:  callID,
+			ToolName:    toolName,
+			Content:     content,
+			DiffPreview: trimDiff,
+			DocHash:     docHash,
 		})
 	}
 	return msgs
 }
 
-func persistAssistantEntry(cfg LoopConfig, msg *schema.Message) {
+func buildTurnUsageRecord(cfg LoopConfig, out *LoopOutcome, turnStart time.Time) *tx.TurnUsageRecord {
+	if out == nil {
+		return nil
+	}
+	durMs := int64(0)
+	if !turnStart.IsZero() {
+		durMs = time.Since(turnStart).Milliseconds()
+		if durMs < 0 {
+			durMs = 0
+		}
+	}
+	modelID := strings.TrimSpace(out.ResolvedModel)
+	if modelID == "" && cfg.ModelProfile != nil {
+		modelID = strings.TrimSpace(cfg.ModelProfile.Name)
+	}
+	if out.InputTokens == 0 && out.OutputTokens == 0 && out.CachedTokens == 0 && out.CacheWriteTokens == 0 && out.CostUSD == 0 && out.FirstTokenMs == 0 && durMs == 0 && modelID == "" {
+		return nil
+	}
+	return &tx.TurnUsageRecord{
+		InputTokens:      out.InputTokens,
+		OutputTokens:     out.OutputTokens,
+		CacheReadTokens:  out.CachedTokens,
+		CacheWriteTokens: out.CacheWriteTokens,
+		CostUSD:          out.CostUSD,
+		FirstTokenMs:     out.FirstTokenMs,
+		DurationMs:       durMs,
+		ModelID:          modelID,
+	}
+}
+
+func persistAssistantEntry(cfg LoopConfig, msg *schema.Message, usage *tx.TurnUsageRecord, cancelled bool) string {
 	if cfg.Tree == nil || msg == nil {
-		return
+		return ""
 	}
 	docHash := ""
 	if cfg.DocHashFn != nil {
@@ -1229,14 +1306,26 @@ func persistAssistantEntry(cfg LoopConfig, msg *schema.Message) {
 			Arguments: tc.Function.Arguments,
 		})
 	}
-	_, _ = cfg.Tree.Append(tx.SessionEntry{
+	id, _ := cfg.Tree.Append(tx.SessionEntry{
 		Kind:      "assistant",
 		Role:      "assistant",
 		Content:   msg.Content,
 		Reasoning: msg.ReasoningContent,
 		ToolCalls: tcs,
+		Cancelled: cancelled,
+		Usage:     usage,
 		DocHash:   docHash,
 	})
+	return id
+}
+
+func persistCancelledAssistantEntry(cfg LoopConfig, text, reasoning string, out *LoopOutcome, turnStart time.Time) string {
+	if cfg.Tree == nil {
+		return ""
+	}
+	msg := schema.AssistantMessage(text, nil)
+	msg.ReasoningContent = reasoning
+	return persistAssistantEntry(cfg, msg, buildTurnUsageRecord(cfg, out, turnStart), true)
 }
 
 func publishLoopEvent(cfg LoopConfig, ev control.HarnessEvent) {

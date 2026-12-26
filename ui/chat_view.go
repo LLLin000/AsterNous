@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/LLLin000/AsterCore/vizui/chatfence"
 	"github.com/LLLin000/AsterUI/agent"
@@ -35,6 +36,9 @@ type ChatCallbacks struct {
 	OnSelectModel          func(modelID string)
 	OnNewSession           func()
 	OnSwitchSession        func(sessionID string)
+	OnExpandSessionTab     func(sessionID string)
+	OnQueryReferences      func(scope, query string) []ReferenceCandidate
+	OnExportMarkdown       func(markdown string)
 	OnInsertAsterML        func(asterml string)
 	OnInsertAsterMLChecked func(asterml string) bool
 	OnZoomSVG              func(svgSource string)
@@ -61,8 +65,9 @@ var defaultStarters = []agent.StarterPrompt{
 // RenderChat renders the calm Tern-OMP Scientific Harness conversation canvas:
 // crisp session header + ModeLab badge, Ledger strip, ScrollView feed with
 // ThinkingPill, Work Fold, GroupedReadRow, ActionReceiptRow, SubagentCard (cap 4),
-// Compaction Divider, DraftWidget cards, inline diff preview figures, Floating
-// Composer Island with 500ms-armed Action Dock, and active Overlay Sheet dispatcher.
+// Compaction Divider, DraftWidget cards, inline diff preview figures, in-place
+// Subagent Drill-Down, Floating Composer Island with 500ms-armed Action Dock,
+// and active Overlay Sheet dispatcher.
 func RenderChat(store *ChatStore, cb ChatCallbacks) ui.Element {
 	tok := components.Tokens()
 	if cb.OnInsertAsterML != nil {
@@ -102,39 +107,64 @@ func RenderChat(store *ChatStore, cb ChatCallbacks) ui.Element {
 		},
 	})
 
-	return ui.Box().Style(
+	inSubagentDrillDown := ui.NewMemo(func() bool {
+		return store.ActiveSubagentID != nil && store.ActiveSubagentID.Get() != ""
+	})
+
+	rootBox := ui.Box().Style(
 		s.Position(s.Relative),
 		s.Width(s.Fill),
 		s.Height(s.Fill),
 		s.Background(tok.Canvas),
-	).Children(func() {
+	)
+	rootBox.OnShortcut(0, ui.KeyEscape, func() {
+		if store.ActiveSubagentID != nil && store.ActiveSubagentID.Peek() != "" {
+			store.ExitSubagentDrillDown()
+			return
+		}
+		if store.ContextPopoverOpen != nil && store.ContextPopoverOpen.Peek() {
+			store.ContextPopoverOpen.Set(false)
+			return
+		}
+		if store.Overlay != nil && store.Overlay.Peek() != OverlayNone {
+			store.CloseOverlay()
+			return
+		}
+		if store.Streaming.Peek() && !store.HasPendingApproval() && cb.OnStop != nil {
+			cb.OnStop()
+		}
+	})
+	return rootBox.Children(func() {
 		ui.Column().Style(
 			s.Width(s.Fill),
 			s.Height(s.Fill),
 		).Children(func() {
 			renderCompactSessionHeader(tok, store, cb)
 
-			ui.Show(func() bool { return len(store.Ledger.Get()) > 0 }, func() {
-				renderDesignLedgerStrip(tok, store)
-			})
+			ui.Show(inSubagentDrillDown, func() {
+				renderSubagentDrillDownView(tok, store, mdOpts)
+			}, func() {
+				ui.Show(func() bool { return len(store.Ledger.Get()) > 0 }, func() {
+					renderDesignLedgerStrip(tok, store)
+				})
 
-			ui.Column().Style(
-				s.Position(s.Relative),
-				s.Width(s.Fill),
-				s.Grow(1),
-				s.MinHeight(0),
-				s.Align(s.Center),
-			).Children(func() {
-				ui.Show(func() bool { return len(store.Turns.Get()) == 0 }, func() {
-					renderWelcomeHeroZH(tok, defaultStarters, cb.StaticOrb, cb.OnSend)
-				}, func() {
-					ui.Column().Style(
-						s.Position(s.Relative),
-						s.Width(s.Fill),
-						s.Grow(1),
-						s.MinHeight(0),
-						s.Align(s.Center),
-					).Children(func() {
+				ui.Column().Style(
+					s.Position(s.Relative),
+					s.Width(s.Fill),
+					s.Grow(1),
+					s.MinHeight(0),
+					s.Align(s.Center),
+				).Children(func() {
+					ui.Show(func() bool { return len(store.Turns.Get()) == 0 }, func() {
+						renderWelcomeHeroZH(tok, defaultStarters, cb.StaticOrb, cb.OnSend)
+					}, func() {
+						ui.Column().Style(
+							s.Position(s.Relative),
+							s.Width(s.Fill),
+							s.Grow(1),
+							s.MinHeight(0),
+							s.Align(s.Center),
+						).Children(func() {
 						list := ui.List(store.Turns, func(t *agent.TurnModel) string {
 							if t == nil {
 								return ""
@@ -218,6 +248,7 @@ func RenderChat(store *ChatStore, cb ChatCallbacks) ui.Element {
 						})
 					})
 				})
+			})
 			})
 
 			ui.Column().Style(
@@ -329,7 +360,7 @@ func renderUserBubbleZH(tok tokens.Tokens, turn *agent.TurnModel, ext *TurnExt, 
 			s.BorderWidth(0),
 			s.MaxWidth(520),
 		).Children(func() {
-			ui.Text(turn.Text).Style(
+			ui.Text(turn.Text).Selectable().Style(
 				s.FontSize(float32(tok.TextBody)),
 				s.TextColor(tok.Text),
 			)
@@ -385,7 +416,7 @@ func renderAssistantTurnZH(tok tokens.Tokens, turn *agent.TurnModel, ext *TurnEx
 			if ext != nil {
 				hasSubs := ui.NewMemo(func() bool { return len(ext.Subagents.Get()) > 0 })
 				ui.Show(hasSubs, func() {
-					renderSubagentCardsZH(tok, ext.Subagents)
+					renderSubagentCardsZH(tok, ext.Subagents, store)
 				})
 				hasTx := ui.NewMemo(func() bool { return strings.TrimSpace(ext.TxSummary.Get()) != "" })
 				ui.Show(hasTx, func() {
@@ -556,36 +587,49 @@ func renderThinkingPillZH(tok tokens.Tokens, turn *agent.TurnModel, ext *TurnExt
 		return "已思考"
 	}
 	ui.Column().Style(s.Width(s.Fill), s.Gap(float32(tok.Spacing4))).Children(func() {
-		ui.ButtonBase().
-			Label("推理过程").
-			Style(
-				s.Direction(s.Horizontal),
-				s.Align(s.Center),
-				s.AlignSelf(s.Start),
-				s.Gap(float32(tok.Spacing4)),
-				s.Padding(float32(tok.Spacing4), float32(tok.Spacing8)),
-				s.Radius(float32(tok.ControlRadius)),
-				s.Background(s.Transparent),
-				s.BorderWidth(0),
-				s.Hover(s.Background(tok.GhostHover)),
-				s.Cursor(s.CursorPointer),
-			).
-			Children(func() {
-				ui.Show(open, func() {
-					components.IconBoxSized(lucide.ChevronDown(), tok.IconSm, tok.TextPlaceholder)
-				}, func() {
-					components.IconBoxSized(lucide.ChevronRight(), tok.IconSm, tok.TextPlaceholder)
+		ui.Row().Style(
+			s.Width(s.Fill),
+			s.Align(s.Center),
+			s.Justify(s.SpaceBetween),
+			s.Gap(float32(tok.Spacing8)),
+		).Children(func() {
+			ui.ButtonBase().
+				Label("推理过程").
+				Style(
+					s.Direction(s.Horizontal),
+					s.Align(s.Center),
+					s.AlignSelf(s.Start),
+					s.Gap(float32(tok.Spacing4)),
+					s.Padding(float32(tok.Spacing4), float32(tok.Spacing8)),
+					s.Radius(float32(tok.ControlRadius)),
+					s.Background(s.Transparent),
+					s.BorderWidth(0),
+					s.Hover(s.Background(tok.GhostHover)),
+					s.Cursor(s.CursorPointer),
+				).
+				Children(func() {
+					ui.Show(open, func() {
+						components.IconBoxSized(lucide.ChevronDown(), tok.IconSm, tok.TextPlaceholder)
+					}, func() {
+						components.IconBoxSized(lucide.ChevronRight(), tok.IconSm, tok.TextPlaceholder)
+					})
+					components.IconBoxSized(lucide.Sparkles(), tok.IconSm, tok.TextMuted)
+					ui.Text(labelFn).Style(
+						s.FontSize(float32(tok.TextMeta)),
+						s.FontWeight(s.Medium),
+						s.FontFeatures("tnum"),
+						s.TextColor(tok.TextMuted),
+						s.SingleLine(true),
+					)
+				}).
+				OnClick(func() { open.Set(!open.Peek()) })
+
+			ui.Show(open, func() {
+				renderInlineCopyBtn(tok, "复制推理", func() string {
+					return strings.TrimSpace(turn.Thinking.Peek())
 				})
-				components.IconBoxSized(lucide.Sparkles(), tok.IconSm, tok.TextMuted)
-				ui.Text(labelFn).Style(
-					s.FontSize(float32(tok.TextMeta)),
-					s.FontWeight(s.Medium),
-					s.FontFeatures("tnum"),
-					s.TextColor(tok.TextMuted),
-					s.SingleLine(true),
-				)
-			}).
-			OnClick(func() { open.Set(!open.Peek()) })
+			})
+		})
 
 		ui.Show(open, func() {
 			ui.Row().Style(
@@ -594,7 +638,7 @@ func renderThinkingPillZH(tok tokens.Tokens, turn *agent.TurnModel, ext *TurnExt
 				s.Gap(float32(tok.Spacing8)),
 			).Children(func() {
 				ui.Box().Style(s.Width(1), s.Background(tok.Line2))
-				ui.Text(func() string { return strings.TrimSpace(turn.Thinking.Get()) }).Style(
+				ui.Text(func() string { return strings.TrimSpace(turn.Thinking.Get()) }).Selectable().Style(
 					s.FontSize(float32(tok.TextMeta)),
 					s.TextColor(tok.TextMuted),
 					s.Grow(1),
@@ -604,7 +648,7 @@ func renderThinkingPillZH(tok tokens.Tokens, turn *agent.TurnModel, ext *TurnExt
 	})
 }
 
-func renderSubagentCardsZH(tok tokens.Tokens, subsSig *ui.Signal[[]SubagentStatus]) {
+func renderSubagentCardsZH(tok tokens.Tokens, subsSig *ui.Signal[[]SubagentStatus], store *ChatStore) {
 	showAll := ui.NewSignal(false)
 	ui.Dynamic(func() {
 		subs := subsSig.Get()
@@ -618,39 +662,55 @@ func renderSubagentCardsZH(tok tokens.Tokens, subsSig *ui.Signal[[]SubagentStatu
 		ui.Column().Style(s.Width(s.Fill), s.Gap(float32(tok.Spacing4))).Children(func() {
 			for i := 0; i < limit; i++ {
 				sub := subs[i]
-				ui.Row().Style(
-					s.Width(s.Fill),
-					s.Align(s.Center),
-					s.Justify(s.SpaceBetween),
-					s.Gap(float32(tok.Spacing8)),
-					s.Padding(float32(tok.Spacing4), float32(tok.Spacing8)),
-					s.Radius(float32(tok.ControlRadius)),
-					s.Background(tok.Fill1),
-				).Children(func() {
-					ui.Row().Style(s.Align(s.Center), s.Gap(float32(tok.Spacing8)), s.Grow(1), s.MinWidth(0)).Children(func() {
-						if sub.IsError {
-							geo.StatusGlyph(tok, geo.StatusDanger, geo.WithStatusSize(float32(tok.Spacing12)), geo.WithStatusLabel("执行失败"))
-						} else if sub.Done {
-							geo.StatusGlyph(tok, geo.StatusDone, geo.WithSignalDone(), geo.WithStatusSize(float32(tok.Spacing12)), geo.WithStatusLabel("已完成"))
-						} else {
-							geo.ProgressRing(tok, 0.6, geo.WithProgressStyle(geo.StyleRing), geo.WithProgressSize(float32(tok.Spacing12)), geo.WithProgressColor(tok.TextMuted), geo.WithProgressLabel("子任务运行中"))
+				title := subagentDisplayTitle(sub.AgentID, sub.TaskTitle)
+				ui.ButtonBase().
+					Label("查看后台分析 " + title).
+					Style(
+						s.Width(s.Fill),
+						s.Direction(s.Horizontal),
+						s.Align(s.Center),
+						s.Justify(s.SpaceBetween),
+						s.Gap(float32(tok.Spacing8)),
+						s.Padding(float32(tok.Spacing4), float32(tok.Spacing8)),
+						s.Radius(float32(tok.ControlRadius)),
+						s.Background(tok.Fill1),
+						s.BorderWidth(0),
+						s.Hover(s.Background(tok.Fill2)),
+						s.Cursor(s.CursorPointer),
+					).
+					Children(func() {
+						ui.Row().Style(s.Align(s.Center), s.Gap(float32(tok.Spacing8)), s.Grow(1), s.MinWidth(0)).Children(func() {
+							if sub.IsError {
+								geo.StatusGlyph(tok, geo.StatusDanger, geo.WithStatusSize(float32(tok.Spacing12)), geo.WithStatusLabel("执行失败"))
+							} else if sub.Cancelled {
+								geo.StatusGlyph(tok, geo.StatusDraft, geo.WithStatusSize(float32(tok.Spacing12)), geo.WithStatusLabel("已停止"))
+							} else if sub.Done {
+								geo.StatusGlyph(tok, geo.StatusDone, geo.WithSignalDone(), geo.WithStatusSize(float32(tok.Spacing12)), geo.WithStatusLabel("已完成"))
+							} else {
+								geo.ProgressRing(tok, 0.6, geo.WithProgressStyle(geo.StyleRing), geo.WithProgressSize(float32(tok.Spacing12)), geo.WithProgressColor(tok.TextMuted), geo.WithProgressLabel("子任务运行中"))
+							}
+							ui.Text(title).Style(
+								s.FontSize(float32(tok.TextMeta)),
+								s.FontWeight(s.Medium),
+								s.TextColor(tok.Text),
+								s.SingleLine(true),
+								s.NoShrink(true),
+							)
+							ui.Text(formatSubagentStepZH(sub.Text, "")).Style(
+								s.FontSize(float32(tok.TextMeta)),
+								s.TextColor(tok.TextMuted),
+								s.SingleLine(true),
+								s.Ellipsis("…"),
+								s.MinWidth(0),
+							)
+						})
+						components.IconBoxSized(lucide.ChevronRight(), tok.IconSm, tok.TextPlaceholder)
+					}).
+					OnClick(func() {
+						if store != nil {
+							store.OpenSubagentDrillDown(sub.AgentID)
 						}
-						ui.Text(sub.AgentID).Style(
-							s.FontSize(float32(tok.TextMeta)),
-							s.FontWeight(s.Medium),
-							s.TextColor(tok.Text),
-							s.SingleLine(true),
-							s.NoShrink(true),
-						)
-						ui.Text(sub.Text).Style(
-							s.FontSize(float32(tok.TextMeta)),
-							s.TextColor(tok.TextMuted),
-							s.SingleLine(true),
-							s.Ellipsis("…"),
-							s.MinWidth(0),
-						)
 					})
-				})
 			}
 			if !showAll.Get() && len(subs) > CollapsedSubagentLimit {
 				rem := len(subs) - CollapsedSubagentLimit
@@ -773,6 +833,19 @@ func renderCollapsibleDiffBox(tok tokens.Tokens, diffText string) {
 		s.BorderWidth(1),
 		s.BorderColor(tok.Line1),
 	).Children(func() {
+		ui.Row().Style(
+			s.Width(s.Fill),
+			s.Align(s.Center),
+			s.Justify(s.SpaceBetween),
+			s.Padding(0, 0, float32(tok.Spacing4), 0),
+		).Children(func() {
+			ui.Text("变更详情").Style(
+				s.FontSize(float32(tok.TextMeta)),
+				s.FontWeight(s.Medium),
+				s.TextColor(tok.TextMuted),
+			)
+			renderInlineCopyBtn(tok, "复制变更", func() string { return diffText })
+		})
 		for _, line := range lines {
 			col := tok.TextMuted
 			bg := s.Transparent
@@ -1044,36 +1117,212 @@ func renderCompactionDivider(tok tokens.Tokens, div CompactionDivider) {
 	})
 }
 
+// renderInlineCopyBtn implements Alma's calm 2-second inline Copy -> ✓ icon morph
+// with zero noisy toast banners and automatic timer cleanup on unmount.
+func renderInlineCopyBtn(tok tokens.Tokens, label string, getText func() string) {
+	copied := ui.NewSignal(false)
+	c := tryCurrentUIContext()
+	var cancelReset func()
+	ui.OnCleanup(func() {
+		if cancelReset != nil {
+			cancelReset()
+			cancelReset = nil
+		}
+	})
+
+	ui.Dynamic(func() {
+		isCopied := copied.Get()
+		btnIcon := lucide.Copy()
+		btnLabel := label
+		txtColor := tok.TextPlaceholder
+		bg := s.Transparent
+		if isCopied {
+			btnIcon = lucide.Check()
+			btnLabel = "已复制"
+			txtColor = tok.SuccessText
+			bg = tok.SuccessBg
+		}
+		ui.ButtonBase().
+			Label(btnLabel).
+			Style(
+				s.Direction(s.Horizontal),
+				s.Align(s.Center),
+				s.Gap(float32(tok.Spacing4)),
+				s.Padding(float32(tok.Spacing4)*0.5, float32(tok.Spacing8)),
+				s.Radius(float32(tok.ControlRadius)),
+				s.Background(bg),
+				s.BorderWidth(0),
+				s.Hover(s.Background(tok.GhostHover)),
+				s.Cursor(s.CursorPointer),
+				s.NoShrink(true),
+			).
+			Children(func() {
+				components.IconBoxSized(btnIcon, tok.IconSm, txtColor)
+				ui.Text(btnLabel).Style(
+					s.FontSize(float32(tok.TextMeta)),
+					s.TextColor(txtColor),
+					s.SingleLine(true),
+				)
+			}).
+			OnClick(func() {
+				txt := ""
+				if getText != nil {
+					txt = strings.TrimRight(getText(), "\r\n")
+				}
+				if ctx := tryCurrentUIContext(); ctx != nil {
+					ctx.WriteClipboard(txt)
+				} else if c != nil {
+					c.WriteClipboard(txt)
+				}
+				copied.Set(true)
+				if cancelReset != nil {
+					cancelReset()
+					cancelReset = nil
+				}
+				if c != nil {
+					cancelReset = c.After(2*time.Second, func() {
+						copied.Set(false)
+					})
+				}
+			})
+	})
+}
+
+func formatTurnTelemetrySummaryZH(tel TurnTelemetry) string {
+	var parts []string
+	if strings.TrimSpace(tel.ModelID) != "" {
+		parts = append(parts, "模型 "+tel.ModelID)
+	}
+	if tel.FirstTokenMs > 0 {
+		if tel.FirstTokenMs >= 1000 {
+			parts = append(parts, fmt.Sprintf("首字延迟 %.1fs", float64(tel.FirstTokenMs)/1000.0))
+		} else {
+			parts = append(parts, fmt.Sprintf("首字延迟 %dms", tel.FirstTokenMs))
+		}
+	}
+	if tel.TPS > 0 {
+		parts = append(parts, fmt.Sprintf("生成速度 %.1f token/s", tel.TPS))
+	}
+	if tel.InputTokens > 0 && tel.CacheReadTokens > 0 {
+		pct := float64(tel.CacheReadTokens) / float64(tel.InputTokens) * 100
+		if pct > 100 {
+			pct = 100
+		}
+		parts = append(parts, fmt.Sprintf("缓存命中 %.0f%%", pct))
+	}
+	if tel.CostUSD > 0 {
+		parts = append(parts, fmt.Sprintf("估算费用 ~$%.4f", tel.CostUSD))
+	}
+	return strings.Join(parts, " · ")
+}
+
 func renderQuietTurnActions(tok tokens.Tokens, turn *agent.TurnModel, ext *TurnExt, store *ChatStore, isUser bool) {
 	if ext == nil || turn == nil {
 		return
 	}
+	telemetryOpen := ui.NewSignal(false)
 	align := s.Start
 	if isUser {
 		align = s.End
 	}
-	ui.Row().Style(
+	ui.Column().Style(
 		s.Width(s.Fill),
-		s.Justify(align),
-		s.Align(s.Center),
 		s.Gap(float32(tok.Spacing4)),
 	).Children(func() {
-		quietActionBtn(tok, lucide.Copy(), "复制", func() {
-			if ctx := tryCurrentUIContext(); ctx != nil {
-				ctx.WriteClipboard(turn.Text.Peek())
-			}
-			store.GlobalStatus.Set("已复制内容")
-		})
-		if ext.EntryID != "" {
-			quietActionBtn(tok, lucide.GitBranch(), "从此分叉", func() {
-				if store.Hooks.OnBranch != nil {
-					_, _ = store.Hooks.OnBranch(ext.EntryID, "分叉试验")
-				}
+		ui.Row().Style(
+			s.Width(s.Fill),
+			s.Justify(align),
+			s.Align(s.Center),
+			s.Wrap(true),
+			s.Gap(float32(tok.Spacing4)),
+		).Children(func() {
+			renderInlineCopyBtn(tok, "复制", func() string {
+				return turn.Text.Peek()
 			})
-			quietActionBtn(tok, lucide.RotateCcw(), "回退到此", func() {
-				if store.Hooks.OnRewind != nil {
-					_ = store.Hooks.OnRewind(ext.EntryID)
+
+			ui.Dynamic(func() {
+				eid := ext.EntryID
+				if ext.EntryIDSig != nil {
+					if sigID := ext.EntryIDSig.Get(); sigID != "" {
+						eid = sigID
+					}
 				}
+				if eid == "" {
+					return
+				}
+				entryID := eid
+				quietActionBtn(tok, lucide.GitBranch(), "从此分叉", func() {
+					if store.Hooks.OnBranch != nil {
+						_, _ = store.Hooks.OnBranch(entryID, "分叉试验")
+					}
+				})
+				quietActionBtn(tok, lucide.RotateCcw(), "回退到此", func() {
+					if store.Hooks.OnRewind != nil {
+						_ = store.Hooks.OnRewind(entryID)
+					}
+				})
+			})
+
+			// Subtle muted duration pill expandable to plain Chinese telemetry breakdown.
+			if !isUser && ext.Telemetry != nil {
+				ui.Dynamic(func() {
+					tel := ext.Telemetry.Get()
+					durMs := tel.DurationMs
+					if durMs <= 0 && !ext.FinishedAt.IsZero() && !ext.StartedAt.IsZero() {
+						durMs = ext.FinishedAt.Sub(ext.StartedAt).Milliseconds()
+					}
+					durLabel := formatElapsedZH(durMs)
+					detail := formatTurnTelemetrySummaryZH(tel)
+					if durLabel == "" && detail == "" {
+						return
+					}
+					if durLabel == "" {
+						durLabel = "耗时详情"
+					}
+					ui.ButtonBase().
+						Label("查看模型耗时与用量").
+						Style(
+							s.Direction(s.Horizontal),
+							s.Align(s.Center),
+							s.Gap(float32(tok.Spacing4)),
+							s.Padding(float32(tok.Spacing4)*0.5, float32(tok.Spacing8)),
+							s.Radius(float32(tok.ControlRadius)),
+							s.Background(s.Transparent),
+							s.BorderWidth(0),
+							s.Hover(s.Background(tok.GhostHover)),
+							s.Cursor(s.CursorPointer),
+						).
+						Children(func() {
+							ui.Text(durLabel).Style(
+								s.FontSize(float32(tok.TextMeta)),
+								s.FontFeatures("tnum"),
+								s.TextColor(tok.TextPlaceholder),
+								s.SingleLine(true),
+							)
+						}).
+						OnClick(func() {
+							if detail != "" {
+								telemetryOpen.Set(!telemetryOpen.Peek())
+							}
+						})
+				})
+			}
+		})
+
+		if !isUser && ext.Telemetry != nil {
+			ui.Show(telemetryOpen, func() {
+				ui.Dynamic(func() {
+					summary := formatTurnTelemetrySummaryZH(ext.Telemetry.Get())
+					if summary == "" {
+						return
+					}
+					ui.Text(summary).Selectable().Style(
+						s.FontSize(float32(tok.TextMeta)),
+						s.FontFeatures("tnum"),
+						s.TextColor(tok.TextPlaceholder),
+						s.Padding(0, float32(tok.Spacing8)),
+					)
+				})
 			})
 		}
 	})
@@ -1541,27 +1790,35 @@ func renderPendingDiffPreviewZH(tok tokens.Tokens, spec agent.ApprovalSpec) {
 		ui.Row().Style(
 			s.Width(s.Fill),
 			s.Align(s.Center),
-			s.Justify(s.Start),
+			s.Justify(s.SpaceBetween),
 			s.Gap(float32(tok.Spacing8)),
 			s.Padding(0, float32(tok.Spacing4)),
 		).Children(func() {
-			components.IconBoxSized(lucide.FileDiff(), tok.IconSm, tok.TextMuted)
-			ui.Text("变更预览").Style(
-				s.FontSize(float32(tok.TextMeta)),
-				s.FontWeight(s.Medium),
-				s.TextColor(tok.TextMuted),
-				s.SingleLine(true),
-				s.NoShrink(true),
-			)
-			if targetLabel := humanApprovalTargetZH(spec.URI); targetLabel != "" {
-				ui.Text(targetLabel).Style(
+			ui.Row().Style(
+				s.Align(s.Center),
+				s.Gap(float32(tok.Spacing8)),
+				s.Grow(1),
+				s.MinWidth(0),
+			).Children(func() {
+				components.IconBoxSized(lucide.FileDiff(), tok.IconSm, tok.TextMuted)
+				ui.Text("变更预览").Style(
 					s.FontSize(float32(tok.TextMeta)),
-					s.TextColor(tok.TextPlaceholder),
+					s.FontWeight(s.Medium),
+					s.TextColor(tok.TextMuted),
 					s.SingleLine(true),
-					s.Ellipsis("…"),
-					s.MinWidth(0),
+					s.NoShrink(true),
 				)
-			}
+				if targetLabel := humanApprovalTargetZH(spec.URI); targetLabel != "" {
+					ui.Text(targetLabel).Style(
+						s.FontSize(float32(tok.TextMeta)),
+						s.TextColor(tok.TextPlaceholder),
+						s.SingleLine(true),
+						s.Ellipsis("…"),
+						s.MinWidth(0),
+					)
+				}
+			})
+			renderInlineCopyBtn(tok, "复制变更", func() string { return spec.DiffPreview })
 		})
 		chatfence.RenderDiffBlock(tok, spec.DiffPreview)
 	})

@@ -18,6 +18,28 @@ import (
 
 const defaultMaxRetryAfter = 60 * time.Second
 
+// RetryCallback is invoked right before a retry backoff sleep or failover switch.
+type RetryCallback func(attempt, maxAttempts int, wait time.Duration, reason string)
+
+type retryObserverKey struct{}
+
+// WithRetryObserver attaches a request-scoped RetryCallback to ctx so retrying
+// and failover models can surface retry telemetry onto the active turn EventBus.
+func WithRetryObserver(ctx context.Context, fn RetryCallback) context.Context {
+	if ctx == nil || fn == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, retryObserverKey{}, fn)
+}
+
+func retryObserverFromContext(ctx context.Context) RetryCallback {
+	if ctx == nil {
+		return nil
+	}
+	fn, _ := ctx.Value(retryObserverKey{}).(RetryCallback)
+	return fn
+}
+
 type RetryConfig struct {
 	MaxAttempts    int
 	InitialBackoff time.Duration
@@ -28,6 +50,8 @@ type RetryConfig struct {
 	// JitterRand optionally returns a float in [0, 1) to scale exponential backoff
 	// into the 75–100% range (defaults to math/rand/v2.Float64).
 	JitterRand func() float64
+	// OnRetry is optionally invoked before waiting on backoff or failing over.
+	OnRetry func(attempt, maxAttempts int, wait time.Duration, reason string)
 }
 
 func (c RetryConfig) withDefaults() RetryConfig {
@@ -272,6 +296,39 @@ func (m *retryingModel) WithTools(tools []*schema.ToolInfo) (einomodel.ToolCalli
 	return &retryingModel{inner: bound, cfg: m.cfg}, nil
 }
 
+func retryReason(err error) string {
+	if err == nil {
+		return ""
+	}
+	var apiErr *APIError
+	if errors.As(err, &apiErr) {
+		switch apiErr.StatusCode {
+		case 429:
+			return "HTTP 429 rate limit"
+		case 500, 502, 503, 504, 529:
+			return fmt.Sprintf("HTTP %d transient error", apiErr.StatusCode)
+		default:
+			if apiErr.StatusCode > 0 {
+				return fmt.Sprintf("HTTP %d", apiErr.StatusCode)
+			}
+		}
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return "network timeout"
+	}
+	return err.Error()
+}
+
+func notifyRetry(ctx context.Context, cb func(int, int, time.Duration, string), attempt, maxAttempts int, wait time.Duration, reason string) {
+	if cb != nil {
+		cb(attempt, maxAttempts, wait, reason)
+	}
+	if obs := retryObserverFromContext(ctx); obs != nil {
+		obs(attempt, maxAttempts, wait, reason)
+	}
+}
+
 func (m *retryingModel) Generate(ctx context.Context, input []*schema.Message, opts ...einomodel.Option) (*schema.Message, error) {
 	var lastErr error
 	for attempt := range m.cfg.MaxAttempts {
@@ -284,7 +341,9 @@ func (m *retryingModel) Generate(ctx context.Context, input []*schema.Message, o
 		if isLast || !retryableError(err) {
 			return nil, err
 		}
-		if werr := waitBackoff(ctx, backoffFor(m.cfg, attempt+1, err)); werr != nil {
+		wait := backoffFor(m.cfg, attempt+1, err)
+		notifyRetry(ctx, m.cfg.OnRetry, attempt+1, m.cfg.MaxAttempts, wait, retryReason(err))
+		if werr := waitBackoff(ctx, wait); werr != nil {
 			return nil, werr
 		}
 	}
@@ -303,7 +362,9 @@ func (m *retryingModel) Stream(ctx context.Context, input []*schema.Message, opt
 		if isLast || !retryableError(err) {
 			return nil, err
 		}
-		if werr := waitBackoff(ctx, backoffFor(m.cfg, attempt+1, err)); werr != nil {
+		wait := backoffFor(m.cfg, attempt+1, err)
+		notifyRetry(ctx, m.cfg.OnRetry, attempt+1, m.cfg.MaxAttempts, wait, retryReason(err))
+		if werr := waitBackoff(ctx, wait); werr != nil {
 			return nil, werr
 		}
 	}
@@ -311,7 +372,8 @@ func (m *retryingModel) Stream(ctx context.Context, input []*schema.Message, opt
 }
 
 type failoverModel struct {
-	models []einomodel.ToolCallingChatModel
+	models  []einomodel.ToolCallingChatModel
+	onRetry func(attempt, maxAttempts int, wait time.Duration, reason string)
 }
 
 var _ einomodel.ToolCallingChatModel = (*failoverModel)(nil)
@@ -319,6 +381,30 @@ var _ einomodel.ToolCallingChatModel = (*failoverModel)(nil)
 func NewFailoverModel(models ...einomodel.ToolCallingChatModel) einomodel.ToolCallingChatModel {
 	cp := append([]einomodel.ToolCallingChatModel(nil), models...)
 	return &failoverModel{models: cp}
+}
+
+// NewFailoverModelWithCallback creates a failover model that invokes onRetry
+// whenever switching from a failing model to the next fallback candidate.
+func NewFailoverModelWithCallback(onRetry func(attempt, maxAttempts int, wait time.Duration, reason string), models ...einomodel.ToolCallingChatModel) einomodel.ToolCallingChatModel {
+	cp := append([]einomodel.ToolCallingChatModel(nil), models...)
+	return &failoverModel{models: cp, onRetry: onRetry}
+}
+
+func (m *failoverModel) effectiveRetryCallback(idx int) func(int, int, time.Duration, string) {
+	if m.onRetry != nil {
+		return m.onRetry
+	}
+	if idx >= 0 && idx < len(m.models) {
+		if rm, ok := m.models[idx].(*retryingModel); ok && rm.cfg.OnRetry != nil {
+			return rm.cfg.OnRetry
+		}
+	}
+	for _, inner := range m.models {
+		if rm, ok := inner.(*retryingModel); ok && rm.cfg.OnRetry != nil {
+			return rm.cfg.OnRetry
+		}
+	}
+	return nil
 }
 
 func (m *failoverModel) WithTools(tools []*schema.ToolInfo) (einomodel.ToolCallingChatModel, error) {
@@ -330,7 +416,7 @@ func (m *failoverModel) WithTools(tools []*schema.ToolInfo) (einomodel.ToolCalli
 		}
 		bound = append(bound, b)
 	}
-	return &failoverModel{models: bound}, nil
+	return &failoverModel{models: bound, onRetry: m.onRetry}, nil
 }
 
 func (m *failoverModel) Generate(ctx context.Context, input []*schema.Message, opts ...einomodel.Option) (*schema.Message, error) {
@@ -338,7 +424,7 @@ func (m *failoverModel) Generate(ctx context.Context, input []*schema.Message, o
 		return nil, fmt.Errorf("failover: no models configured")
 	}
 	var lastErr error
-	for _, inner := range m.models {
+	for i, inner := range m.models {
 		msg, err := inner.Generate(ctx, input, opts...)
 		if err == nil {
 			return msg, nil
@@ -346,6 +432,9 @@ func (m *failoverModel) Generate(ctx context.Context, input []*schema.Message, o
 		lastErr = err
 		if ctx.Err() != nil {
 			return nil, err
+		}
+		if i+1 < len(m.models) {
+			notifyRetry(ctx, m.effectiveRetryCallback(i), i+1, len(m.models), 0, "failover: "+retryReason(err))
 		}
 	}
 	return nil, lastErr
@@ -356,7 +445,7 @@ func (m *failoverModel) Stream(ctx context.Context, input []*schema.Message, opt
 		return nil, fmt.Errorf("failover: no models configured")
 	}
 	var lastErr error
-	for _, inner := range m.models {
+	for i, inner := range m.models {
 		sr, err := inner.Stream(ctx, input, opts...)
 		if err == nil {
 			return sr, nil
@@ -364,6 +453,9 @@ func (m *failoverModel) Stream(ctx context.Context, input []*schema.Message, opt
 		lastErr = err
 		if ctx.Err() != nil {
 			return nil, err
+		}
+		if i+1 < len(m.models) {
+			notifyRetry(ctx, m.effectiveRetryCallback(i), i+1, len(m.models), 0, "failover: "+retryReason(err))
 		}
 	}
 	return nil, lastErr

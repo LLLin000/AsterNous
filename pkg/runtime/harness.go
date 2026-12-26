@@ -85,6 +85,23 @@ type ScientificHarness struct {
 	effectiveHost *host.Host
 	maxIterations int
 	telemetry     *toolTelemetry
+	subagents     *subagentCancelRegistry
+}
+
+// CancelSubagent cancels an in-flight delegated subagent by agentID.
+// Returns true if the subagent was active and cancelled.
+func (h *ScientificHarness) CancelSubagent(agentID string) bool {
+	if h == nil || h.subagents == nil {
+		return false
+	}
+	return h.subagents.Cancel(agentID)
+}
+
+func (h *ScientificHarness) registerSubagentCancel(agentID string, cancel context.CancelFunc) func() {
+	if h == nil || h.subagents == nil {
+		return func() {}
+	}
+	return h.subagents.Register(agentID, cancel)
 }
 
 // GrantSession caches a session-scoped write approval grant for ApprovalSessionSmart.
@@ -239,7 +256,8 @@ func NewScientificHarness(ctx context.Context, cfg HarnessConfig) (*ScientificHa
 	}
 	instr := cfg.Instruction
 	if instr == "" {
-		instr = BuildStaticPrefixWithACI(skillIdx)
+		vaultInstr := LoadVaultInstructions(cfg.VaultRoot)
+		instr = BuildStaticPrefixWithInstructions(skillIdx, vaultInstr)
 	}
 
 	approvalMode := ResolveApprovalMode(cfg.ApprovalMode, cfg.AlwaysAskEdit, cfg.AutoApproveEdit)
@@ -347,6 +365,7 @@ func NewScientificHarness(ctx context.Context, cfg HarnessConfig) (*ScientificHa
 		effectiveHost: effectiveHost,
 		maxIterations: maxIterations,
 		telemetry:     tt,
+		subagents:     newSubagentCancelRegistry(),
 	}
 	h.Tools = buildUnifiedTools(h, cfg, effectiveHost, reg, mcpReg)
 	return h, nil

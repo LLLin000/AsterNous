@@ -3,6 +3,7 @@ package ui
 import (
 	"encoding/json"
 	"fmt"
+	"math"
 	"sort"
 	"strings"
 	"sync"
@@ -16,14 +17,13 @@ import (
 
 	asternous "github.com/LLLin000/AsterNous"
 	"github.com/LLLin000/AsterNous/pkg/control"
+	"github.com/LLLin000/AsterNous/pkg/runtime"
 )
 
 // BeginUserTurn appends a user bubble and an empty streaming assistant turn,
 // folding any previous turn when CollapseTiming == CollapseOnNextInput.
 func (s *ChatStore) BeginUserTurn(prompt, assistantTurnID string) *agent.TurnModel {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-
 	if s.Settings.Peek().CollapseTiming == agent.CollapseOnNextInput {
 		for _, id := range s.turnOrd {
 			if tm := s.turns[id]; tm != nil && !tm.Mine && tm.Done.Peek() {
@@ -32,11 +32,25 @@ func (s *ChatStore) BeginUserTurn(prompt, assistantTurnID string) *agent.TurnMod
 		}
 	}
 
+	displayPrompt := runtime.FormatDisplayTextWithRefs(prompt)
+	if strings.TrimSpace(displayPrompt) == "" {
+		displayPrompt = prompt
+	}
 	s.lastPrompt = prompt
+	if p := strings.TrimSpace(displayPrompt); p != "" {
+		if len(s.promptHistory) == 0 || s.promptHistory[len(s.promptHistory)-1] != p {
+			s.promptHistory = append(s.promptHistory, p)
+			if len(s.promptHistory) > 100 {
+				s.promptHistory = append([]string(nil), s.promptHistory[len(s.promptHistory)-100:]...)
+			}
+		}
+		s.historyIdx = -1
+		s.historySavedDraft = ""
+	}
 	s.LastError.Set(nil)
 	s.nextSeq++
 	uid := fmt.Sprintf("user-%d", s.nextSeq)
-	userTurn := agent.NewTurnModel(uid, true, prompt)
+	userTurn := agent.NewTurnModel(uid, true, displayPrompt)
 	if assistantTurnID == "" {
 		s.nextSeq++
 		assistantTurnID = fmt.Sprintf("asst-%d", s.nextSeq)
@@ -50,7 +64,74 @@ func (s *ChatStore) BeginUserTurn(prompt, assistantTurnID string) *agent.TurnMod
 	ext.StartedAt = time.Now()
 	s.syncTurnsLocked()
 	s.Streaming.Set(true)
+	s.mu.Unlock()
+	s.notifyAttention()
 	return asstTurn
+}
+
+func isEmptyPlaceholderAssistantTurnLocked(id string, tm *agent.TurnModel) bool {
+	if tm == nil || tm.Mine || !strings.HasPrefix(id, "asst-") || tm.Done.Peek() {
+		return false
+	}
+	return tm.Text.Peek() == "" &&
+		tm.Thinking.Peek() == "" &&
+		len(tm.Activities.Peek()) == 0 &&
+		tm.Error.Peek() == "" &&
+		tm.Approval.Peek() == nil
+}
+
+func (s *ChatStore) rekeyTurnLocked(oldID, newID string) *agent.TurnModel {
+	if oldID == "" || newID == "" || oldID == newID {
+		return s.turns[newID]
+	}
+	tm, ok := s.turns[oldID]
+	if !ok || tm == nil {
+		return nil
+	}
+	if existing, dup := s.turns[newID]; dup && existing != nil {
+		return existing
+	}
+	delete(s.turns, oldID)
+	tm.ID = newID
+	s.turns[newID] = tm
+	for i := len(s.turnOrd) - 1; i >= 0; i-- {
+		if s.turnOrd[i] == oldID {
+			s.turnOrd[i] = newID
+			break
+		}
+	}
+	if ext, hasExt := s.turnExt[oldID]; hasExt {
+		delete(s.turnExt, oldID)
+		s.turnExt[newID] = ext
+	} else {
+		s.ensureTurnExtLocked(newID)
+	}
+	s.syncTurnsLocked()
+	return tm
+}
+
+// rekeyPlaceholderTurn ensures a placeholder asst-* turn created by BeginUserTurn
+// is aligned with the backend TurnID even if finishTurn runs before EventTurnStarted.
+func (s *ChatStore) rekeyPlaceholderTurn(asst *agent.TurnModel, backendTurnID string) string {
+	if s == nil || asst == nil {
+		return strings.TrimSpace(backendTurnID)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	curID := asst.ID
+	target := strings.TrimSpace(backendTurnID)
+	if target == "" || curID == target {
+		return curID
+	}
+	if strings.HasPrefix(curID, "asst-") {
+		if s.turns[curID] == asst {
+			if _, exists := s.turns[target]; !exists {
+				s.rekeyTurnLocked(curID, target)
+				return target
+			}
+		}
+	}
+	return curID
 }
 
 func (s *ChatStore) ensureAssistantTurnLocked(turnID string) *agent.TurnModel {
@@ -61,12 +142,52 @@ func (s *ChatStore) ensureAssistantTurnLocked(turnID string) *agent.TurnModel {
 		s.ensureTurnExtLocked(turnID)
 		return tm
 	}
+	if n := len(s.turnOrd); n > 0 {
+		lastID := s.turnOrd[n-1]
+		if isEmptyPlaceholderAssistantTurnLocked(lastID, s.turns[lastID]) {
+			if reused := s.rekeyTurnLocked(lastID, turnID); reused != nil {
+				return reused
+			}
+		}
+	}
 	tm := agent.NewTurnModel(turnID, false, "")
 	s.turns[turnID] = tm
 	s.turnOrd = append(s.turnOrd, turnID)
 	s.ensureTurnExtLocked(turnID)
 	s.syncTurnsLocked()
 	return tm
+}
+
+func (s *ChatStore) setPrecedingUserEntryIDLocked(asstTurnID, userEntryID string) {
+	if strings.TrimSpace(userEntryID) == "" {
+		return
+	}
+	idx := -1
+	for i := len(s.turnOrd) - 1; i >= 0; i-- {
+		if s.turnOrd[i] == asstTurnID {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		idx = len(s.turnOrd)
+	}
+	for i := idx - 1; i >= 0; i-- {
+		id := s.turnOrd[i]
+		if tm := s.turns[id]; tm != nil && tm.Mine {
+			setTurnEntryIDLocked(s.ensureTurnExtLocked(id), userEntryID)
+			return
+		}
+	}
+}
+
+func (s *ChatStore) clearRetryStatusLocked() {
+	if s.GlobalStatus == nil {
+		return
+	}
+	if strings.HasPrefix(strings.TrimSpace(s.GlobalStatus.Peek()), "连接波动") {
+		s.GlobalStatus.Set("")
+	}
 }
 
 func (s *ChatStore) syncTurnsLocked() {
@@ -85,9 +206,15 @@ func eventCallKey(ev control.HarnessEvent) string {
 }
 
 // ApplyEvent projects one control.HarnessEvent into the reactive UI Signals.
-// Handles ALL events including SubagentProgress, ContextCompacted, TurnCancelled,
-// and Error, and matches parallel tool calls strictly by ToolCallID / CallID.
+// Handles ALL events including SubagentProgress, ContextCompacted, Retry,
+// SteeringDrained, TurnCancelled, and Error, matching parallel tool calls by ID.
 func (s *ChatStore) ApplyEvent(ev control.HarnessEvent) {
+	var needAttention bool
+	defer func() {
+		if needAttention {
+			s.notifyAttention()
+		}
+	}()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -107,6 +234,24 @@ func (s *ChatStore) ApplyEvent(ev control.HarnessEvent) {
 		s.applyContextCompactedLocked(ev)
 		return
 	}
+	if ev.Kind == control.EventSteeringDrained {
+		if s.PendingSteerings != nil && len(s.PendingSteerings.Peek()) > 0 {
+			s.PendingSteerings.Set(nil)
+		}
+		return
+	}
+	if ev.Kind == control.EventRetry {
+		sec := int(math.Ceil(float64(ev.RetryWaitMs) / 1000.0))
+		if sec < 1 {
+			sec = 1
+		}
+		if ev.RetryMax > 0 && ev.RetryAttempt > 0 {
+			s.GlobalStatus.Set(fmt.Sprintf("连接波动，%d 秒后重试 (%d/%d)…", sec, ev.RetryAttempt, ev.RetryMax))
+		} else {
+			s.GlobalStatus.Set(fmt.Sprintf("连接波动，%d 秒后重试…", sec))
+		}
+		return
+	}
 	// Delegated subagents share the parent EventBus for tracing/observability;
 	// only project EventSubagentProgress into the parent UI so child turn/tool
 	// events never spawn ghost assistant turns or flip parent Streaming=false.
@@ -119,7 +264,7 @@ func (s *ChatStore) ApplyEvent(ev control.HarnessEvent) {
 		turnID = ev.ParentTurnID
 	}
 	if (ev.Kind == control.EventToolResult && ev.SourceURI != "" && turnID == "") ||
-		((ev.Kind == control.EventError || ev.Kind == control.EventTurnCancelled) && turnID == "") {
+		((ev.Kind == control.EventError || ev.Kind == control.EventTurnCancelled || ev.Kind == control.EventTurnCompleted) && turnID == "") {
 		for i := len(s.turnOrd) - 1; i >= 0; i-- {
 			if candidate := s.turns[s.turnOrd[i]]; candidate != nil && !candidate.Mine {
 				turnID = candidate.ID
@@ -132,19 +277,25 @@ func (s *ChatStore) ApplyEvent(ev control.HarnessEvent) {
 
 	switch ev.Kind {
 	case control.EventTurnStarted:
-		s.Streaming.Set(true)
-		tm.Done.Set(false)
-		if tm.Status.Peek() == agent.StatusWaiting {
-			tm.Status.Set(agent.StatusRunning)
+		if !tm.Done.Peek() {
+			s.Streaming.Set(true)
+			if tm.Status.Peek() == agent.StatusWaiting {
+				tm.Status.Set(agent.StatusRunning)
+			}
 		}
+		setTurnEntryIDLocked(ext, ev.EntryID)
+		s.setPrecedingUserEntryIDLocked(tm.ID, ev.UserEntryID)
+		needAttention = true
 
 	case control.EventTextDelta:
+		s.clearRetryStatusLocked()
 		if ext.ThinkingMs.Peek() == 0 && strings.TrimSpace(tm.Thinking.Peek()) != "" && !ext.StartedAt.IsZero() {
 			ext.ThinkingMs.Set(time.Since(ext.StartedAt).Milliseconds())
 		}
 		tm.Text.Set(tm.Text.Peek() + ev.Text)
 
 	case control.EventThinkingDelta:
+		s.clearRetryStatusLocked()
 		tm.Thinking.Set(tm.Thinking.Peek() + ev.Text)
 
 	case control.EventToolStarted:
@@ -316,11 +467,16 @@ func (s *ChatStore) ApplyEvent(ev control.HarnessEvent) {
 			aid = "subagent-default"
 		}
 		subs := append([]SubagentStatus(nil), ext.Subagents.Peek()...)
-		text := strings.TrimSpace(ev.Text)
-		done := ev.IsError ||
-			strings.Contains(text, "完成") ||
-			strings.Contains(strings.ToLower(text), "done") ||
-			strings.Contains(strings.ToLower(text), "completed")
+		rawText := strings.TrimSpace(ev.Text)
+		rawStep := strings.TrimSpace(ev.StepLabel)
+		done := ev.Done || ev.Cancelled || ev.IsError ||
+			strings.Contains(rawText, "完成") ||
+			strings.Contains(strings.ToLower(rawText), "done") ||
+			strings.Contains(strings.ToLower(rawText), "completed")
+		text := formatSubagentStepZH(rawText, ev.ToolName)
+		if text == "" {
+			text = formatSubagentStepZH(rawStep, ev.ToolName)
+		}
 		if ev.IsError {
 			errMsg := strings.TrimSpace(ev.Error)
 			if errMsg == "" {
@@ -331,13 +487,21 @@ func (s *ChatStore) ApplyEvent(ev control.HarnessEvent) {
 			} else {
 				text = "失败：" + errMsg
 			}
+		} else if ev.Cancelled && (text == "" || strings.EqualFold(rawText, "cancelled") || strings.EqualFold(rawText, "canceled")) {
+			text = "已停止"
 		}
 		replaced := false
 		for i := range subs {
 			if subs[i].AgentID == aid {
-				subs[i].Text = text
+				if strings.TrimSpace(ev.TaskTitle) != "" {
+					subs[i].TaskTitle = strings.TrimSpace(ev.TaskTitle)
+				}
+				if text != "" {
+					subs[i].Text = text
+				}
 				subs[i].UpdatedAt = time.Now()
 				subs[i].Done = done
+				subs[i].Cancelled = ev.Cancelled
 				subs[i].IsError = ev.IsError
 				replaced = true
 				break
@@ -347,13 +511,17 @@ func (s *ChatStore) ApplyEvent(ev control.HarnessEvent) {
 			subs = append(subs, SubagentStatus{
 				AgentID:      aid,
 				ParentTurnID: ev.ParentTurnID,
+				TaskTitle:    strings.TrimSpace(ev.TaskTitle),
 				Text:         text,
 				UpdatedAt:    time.Now(),
 				Done:         done,
+				Cancelled:    ev.Cancelled,
 				IsError:      ev.IsError,
 			})
 		}
 		ext.Subagents.Set(subs)
+		s.applySubagentRunLocked(aid, ev, done)
+		needAttention = true
 
 	case control.EventApprovalRequired:
 		s.armApprovalIfUnset(ev.InterruptID)
@@ -379,6 +547,7 @@ func (s *ChatStore) ApplyEvent(ev control.HarnessEvent) {
 		tm.Status.Set(agent.StatusWaiting)
 		tm.Done.Set(true)
 		s.Streaming.Set(false)
+		needAttention = true
 
 	case control.EventBudgetWarning:
 		u := s.Usage.Peek()
@@ -390,6 +559,7 @@ func (s *ChatStore) ApplyEvent(ev control.HarnessEvent) {
 		s.setLastErrorLocked("DOOM_LOOP", ev.Error)
 
 	case control.EventError:
+		s.clearRetryStatusLocked()
 		msg := ev.Error
 		if msg == "" {
 			msg = ev.Text
@@ -401,16 +571,30 @@ func (s *ChatStore) ApplyEvent(ev control.HarnessEvent) {
 		tm.Status.Set(agent.StatusFailed)
 		tm.Done.Set(true)
 		s.Streaming.Set(false)
+		if s.PendingSteerings != nil && len(s.PendingSteerings.Peek()) > 0 {
+			s.PendingSteerings.Set(nil)
+		}
 		s.setLastErrorLocked("ERROR", msg)
+		needAttention = true
 
 	case control.EventTurnCancelled:
+		s.clearRetryStatusLocked()
+		setTurnEntryIDLocked(ext, ev.EntryID)
+		s.setPrecedingUserEntryIDLocked(tm.ID, ev.UserEntryID)
 		ext.Cancelled.Set(true)
 		ext.FinishedAt = time.Now()
 		tm.Status.Set(agent.StatusCancelled)
 		tm.Done.Set(true)
 		s.Streaming.Set(false)
+		if s.PendingSteerings != nil && len(s.PendingSteerings.Peek()) > 0 {
+			s.PendingSteerings.Set(nil)
+		}
+		needAttention = true
 
 	case control.EventTurnCompleted:
+		s.clearRetryStatusLocked()
+		setTurnEntryIDLocked(ext, ev.EntryID)
+		s.setPrecedingUserEntryIDLocked(tm.ID, ev.UserEntryID)
 		ext.FinishedAt = time.Now()
 		tm.Done.Set(true)
 		tm.Status.Set(agent.StatusCompleted)
@@ -422,7 +606,171 @@ func (s *ChatStore) ApplyEvent(ev control.HarnessEvent) {
 		if len(s.PendingSteerings.Peek()) > 0 {
 			s.PendingSteerings.Set(nil)
 		}
+		if ev.InputTokens > 0 || ev.OutputTokens > 0 || ev.CostUSD > 0 || ev.FirstTokenMs > 0 || ev.DurationMs > 0 || ev.CachedTokens > 0 || ev.CacheWriteTokens > 0 {
+			durMs := ev.DurationMs
+			if durMs <= 0 && !ext.StartedAt.IsZero() {
+				durMs = time.Since(ext.StartedAt).Milliseconds()
+			}
+			tel := TurnTelemetry{
+				ModelID:          s.SelectedModel.Peek(),
+				InputTokens:      ev.InputTokens,
+				OutputTokens:     ev.OutputTokens,
+				CacheReadTokens:  ev.CachedTokens,
+				CacheWriteTokens: ev.CacheWriteTokens,
+				CostUSD:          ev.CostUSD,
+				FirstTokenMs:     ev.FirstTokenMs,
+				DurationMs:       durMs,
+			}
+			if tel.OutputTokens > 0 {
+				genMs := tel.DurationMs - tel.FirstTokenMs
+				if genMs <= 0 {
+					genMs = tel.DurationMs
+				}
+				if genMs > 0 {
+					tel.TPS = float64(tel.OutputTokens) / (float64(genMs) / 1000.0)
+				}
+			}
+			if ext.Telemetry != nil {
+				ext.Telemetry.Set(tel)
+			}
+			if !ext.usageRecorded && (tel.InputTokens > 0 || tel.OutputTokens > 0 || tel.CostUSD > 0 || tel.CacheReadTokens > 0 || tel.CacheWriteTokens > 0) {
+				if s.recordedUsageTurns == nil {
+					s.recordedUsageTurns = make(map[string]bool)
+				}
+				if ev.TurnID == "" || !s.recordedUsageTurns[ev.TurnID] {
+					ext.usageRecorded = true
+					s.recordedUsageTurns[tm.ID] = true
+					if ev.TurnID != "" {
+						s.recordedUsageTurns[ev.TurnID] = true
+					}
+					u := s.Usage.Peek()
+					u.InputTokens += tel.InputTokens
+					u.CachedTokens += tel.CacheReadTokens
+					u.OutputTokens += tel.OutputTokens
+					u.EstimatedCostUSD += tel.CostUSD
+					s.Usage.Set(u)
+					if s.CacheWriteTokens != nil && tel.CacheWriteTokens > 0 {
+						s.CacheWriteTokens.Set(s.CacheWriteTokens.Peek() + tel.CacheWriteTokens)
+					}
+				}
+			}
+		}
+		needAttention = true
 	}
+}
+
+func (s *ChatStore) applySubagentRunLocked(aid string, ev control.HarnessEvent, done bool) {
+	if s.Subagents == nil {
+		return
+	}
+	runs := append([]SubagentRun(nil), s.Subagents.Peek()...)
+	idx := -1
+	for i := range runs {
+		if runs[i].AgentID == aid {
+			idx = i
+			break
+		}
+	}
+	now := time.Now()
+	var run SubagentRun
+	if idx >= 0 {
+		run = runs[idx]
+	} else {
+		run = SubagentRun{
+			AgentID:      aid,
+			ParentTurnID: ev.ParentTurnID,
+			StartedAt:    now,
+		}
+	}
+	if strings.TrimSpace(ev.TaskTitle) != "" {
+		run.TaskTitle = strings.TrimSpace(ev.TaskTitle)
+	}
+	if strings.TrimSpace(ev.StepLabel) != "" {
+		run.StepLabel = formatSubagentStepZH(ev.StepLabel, ev.ToolName)
+	} else if strings.TrimSpace(ev.Text) != "" && ev.DeltaText == "" {
+		run.StepLabel = formatSubagentStepZH(ev.Text, ev.ToolName)
+	}
+	if ev.DeltaReasoning != "" {
+		run.Thinking += ev.DeltaReasoning
+	}
+	if ev.DeltaText != "" {
+		run.Text += ev.DeltaText
+	} else if done && !ev.IsError && !ev.Cancelled && strings.TrimSpace(ev.Text) != "" && run.Text == "" {
+		trimmed := strings.TrimSpace(ev.Text)
+		low := strings.ToLower(trimmed)
+		if low != "completed" && low != "done" {
+			run.Text = trimmed
+		}
+	}
+	if ev.ToolStepsUsed > run.ToolStepsUsed {
+		run.ToolStepsUsed = ev.ToolStepsUsed
+	}
+	if ev.InputTokens > run.InputTokens {
+		run.InputTokens = ev.InputTokens
+	}
+	if ev.OutputTokens > run.OutputTokens {
+		run.OutputTokens = ev.OutputTokens
+	}
+	if ev.ElapsedMs > run.ElapsedMs {
+		run.ElapsedMs = ev.ElapsedMs
+	} else if !run.StartedAt.IsZero() {
+		run.ElapsedMs = now.Sub(run.StartedAt).Milliseconds()
+	}
+	if tn := strings.TrimSpace(ev.ToolName); tn != "" {
+		lbl := humanToolLabelZH(tn, false)
+		if ev.ToolOutput != "" || ev.IsError {
+			st := "done"
+			if ev.IsError {
+				st = "error"
+			}
+			updated := false
+			for j := len(run.Tools) - 1; j >= 0; j-- {
+				if run.Tools[j].ToolName == tn && run.Tools[j].Status == "running" {
+					run.Tools[j].Status = st
+					run.Tools[j].Output = ev.ToolOutput
+					updated = true
+					break
+				}
+			}
+			if !updated {
+				run.Tools = append(run.Tools, SubagentToolStep{
+					ToolName: tn,
+					Label:    lbl,
+					Status:   st,
+					Output:   ev.ToolOutput,
+				})
+			}
+		} else {
+			run.Tools = append(run.Tools, SubagentToolStep{
+				ToolName: tn,
+				Label:    lbl,
+				Status:   "running",
+			})
+		}
+	}
+	run.UpdatedAt = now
+	run.Done = done
+	run.Cancelled = ev.Cancelled
+	run.IsError = ev.IsError
+	run.TranscriptLoaded = true
+	if ev.Error != "" {
+		run.Error = ev.Error
+	}
+	if done {
+		if run.Cancelled {
+			run.StepLabel = "已停止"
+		} else if run.IsError {
+			run.StepLabel = "执行失败"
+		} else if run.StepLabel == "" {
+			run.StepLabel = "已完成"
+		}
+	}
+	if idx >= 0 {
+		runs[idx] = run
+	} else {
+		runs = append(runs, run)
+	}
+	s.Subagents.Set(runs)
 }
 
 func (s *ChatStore) updateActivityFromEvent(a *agent.ActivityItem, ev control.HarnessEvent) {

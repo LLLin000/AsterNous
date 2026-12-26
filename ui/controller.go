@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -15,9 +16,12 @@ import (
 
 	asternous "github.com/LLLin000/AsterNous"
 	"github.com/LLLin000/AsterNous/pkg/auth"
+	"github.com/LLLin000/AsterNous/pkg/control"
 	asterhost "github.com/LLLin000/AsterNous/pkg/host"
 	"github.com/LLLin000/AsterNous/pkg/model"
+	"github.com/LLLin000/AsterNous/pkg/runtime"
 	"github.com/LLLin000/AsterNous/pkg/source"
+	"github.com/LLLin000/AsterNous/pkg/tx"
 )
 
 // ControllerConfig configures a LiveController.
@@ -47,12 +51,18 @@ type ControllerConfig struct {
 	Advisor asternous.SemanticAdvisor
 	// ActiveSelection identifies the currently focused object ID in the Notebook UI.
 	ActiveSelection string
+	// ActivePageContext supplies the initial AsterLab page context.
+	ActivePageContext runtime.ActivePageContext
 	// ReagentLookup optionally supplies a shared ReagentLookupService so the
 	// Harness reuses the host app's Vault cache, per-host rate limiter, and offline mode.
 	ReagentLookup *source.ReagentLookupService
 	// EvalMobileMode forces the eval primitive into pure-Go embedded JS (goja)
 	// mode for mobile builds where native Python/R/Shell subprocesses are unavailable.
 	EvalMobileMode bool
+	// EnableAutoTitle enables async LLM-assisted session title generation via
+	// sess.GenerateAutoTitle after turn 1 (when false and no SummarizerModel is
+	// attached, a zero-LLM deterministic title from the user prompt is persisted).
+	EnableAutoTitle bool
 }
 
 // LiveControllerOptions is an alias for ControllerConfig for embedding hosts.
@@ -104,6 +114,8 @@ type LiveController struct {
 	sess           *asternous.Session
 	unsub          func()
 	contextDirty   bool
+	autoTitled     map[string]bool
+	onTitleChange  func(sessionID, title, source string)
 	ctx            context.Context
 	cancel         context.CancelFunc
 	closed         bool
@@ -142,11 +154,18 @@ func NewLiveController(store *ChatStore, cfg ControllerConfig) *LiveController {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	ctrl := &LiveController{
-		store:     store,
-		cfg:       cfg,
-		authStore: authSt,
-		ctx:       ctx,
-		cancel:    cancel,
+		store:      store,
+		cfg:        cfg,
+		authStore:  authSt,
+		autoTitled: make(map[string]bool),
+		ctx:        ctx,
+		cancel:     cancel,
+	}
+	if store != nil {
+		store.PostFn = ctrl.postFn()
+		if !cfg.ActivePageContext.IsZero() {
+			store.SetActivePageContext(cfg.ActivePageContext)
+		}
 	}
 	store.OnPatchScene = func(sceneID, inputID string, value float64) (string, error) {
 		return ctrl.PatchScene(sceneID, inputID, value)
@@ -172,6 +191,7 @@ func NewLiveController(store *ChatStore, cfg ControllerConfig) *LiveController {
 			_, _ = ctrl.TestConnection(ctrl.ctx, st)
 		}()
 	}
+	prevHooks := store.Hooks
 	store.Hooks = SessionHooks{
 		OnBranch: func(fromEntryID, label string) (string, error) {
 			return ctrl.Branch(fromEntryID, label)
@@ -181,6 +201,12 @@ func NewLiveController(store *ChatStore, cfg ControllerConfig) *LiveController {
 		},
 		OnCompact: func() error {
 			return ctrl.CompactNow(ctrl.ctx)
+		},
+		OnCompactWithFocus: func(focus string) error {
+			return ctrl.CompactNowWithFocus(ctrl.ctx, focus)
+		},
+		OnClearHistory: func() error {
+			return ctrl.ClearHistory(ctrl.ctx)
 		},
 		OnHandoff: func(localOnly bool) (string, string, error) {
 			return ctrl.Handoff(ctrl.ctx, localOnly)
@@ -216,6 +242,29 @@ func NewLiveController(store *ChatStore, cfg ControllerConfig) *LiveController {
 			id := ctrl.store.NewSession("", ctrl.Context().DocID)
 			_ = ctrl.SwitchSession(ctrl.ctx, id)
 		},
+		OnDeleteSession: func(sessionID string) error {
+			return ctrl.DeleteSession(sessionID)
+		},
+		OnRenameSession: func(sessionID, title string) error {
+			return ctrl.RenameSession(sessionID, title)
+		},
+		OnSearchSessions: func(query string) ([]SessionMeta, error) {
+			return ctrl.SearchSessions(query)
+		},
+		OnListBranches: func() []tx.BranchLeaf {
+			return ctrl.ListBranches()
+		},
+		OnSwitchBranch: func(entryID string) error {
+			return ctrl.SwitchBranch(entryID)
+		},
+		OnCancelSubagent: func(agentID string) bool {
+			return ctrl.CancelSubagent(agentID)
+		},
+		OnLoadSubagentTranscript: func(agentID string) ([]runtime.SubagentTraceEvent, error) {
+			return ctrl.LoadSubagentTranscript(agentID)
+		},
+		OnQueryReferences:   prevHooks.OnQueryReferences,
+		OnOpenMediaArtifact: prevHooks.OnOpenMediaArtifact,
 	}
 	return ctrl
 }
@@ -542,7 +591,7 @@ func (c *LiveController) ApplySettings(ctx context.Context, st SettingsState) er
 		if err != nil {
 			return fmt.Errorf("failover model: %w", err)
 		}
-		m = asternous.NewFailoverModel(m, asternous.NewRetryingModel(fb, asternous.RetryConfig{}))
+		m = model.NewFailoverModelWithCallback(nil, m, asternous.NewRetryingModel(fb, asternous.RetryConfig{}))
 	}
 
 	routerCfg := asternous.SourceConfig{
@@ -572,6 +621,7 @@ func (c *LiveController) ApplySettings(ctx context.Context, st SettingsState) er
 		prof.ContextWindow = cw
 		prof.CompactThresholdTokens = 0
 	}
+	effPage := c.store.EffectiveActivePageContext()
 	sess, err := asternous.OpenSession(ctx, asternous.SessionConfig{
 		VaultRoot:                cfg.VaultRoot,
 		SessionID:                cfg.SessionID,
@@ -589,6 +639,7 @@ func (c *LiveController) ApplySettings(ctx context.Context, st SettingsState) er
 		ACIMode:                  cfg.ACIMode,
 		Advisor:                  cfg.Advisor,
 		ActiveSelection:          cfg.ActiveSelection,
+		ActivePageContext:        effPage,
 		ApprovalMode:             st.ApprovalMode,
 		AlwaysAskEdit:            st.AlwaysAskEdit,
 		AutoApproveEdit:          st.ApprovalMode == asternous.ApprovalAutoEdit && !st.AlwaysAskEdit,
@@ -616,6 +667,7 @@ func (c *LiveController) ApplySettings(ctx context.Context, st SettingsState) er
 		oldSess.Close()
 	}
 
+	leaves := sess.ListBranches()
 	_ = SaveSettingsFile(cfg.VaultRoot, st)
 	c.postFn()(func() {
 		c.store.Settings.Set(st)
@@ -624,6 +676,9 @@ func (c *LiveController) ApplySettings(ctx context.Context, st SettingsState) er
 		unsub := c.store.BindBus(sess.Harness.Bus, c.postFn())
 		c.store.HydratePending(sess.PendingApproval())
 		c.store.Ledger.Set(sess.LedgerSnapshot())
+		if c.store.BranchLeaves != nil {
+			c.store.BranchLeaves.Set(leaves)
+		}
 		if sess.Host != nil && sess.Host.Viz != nil {
 			if sh, ok := sess.Host.Viz.(asterhost.SceneStoreHost); ok {
 				if raw, err := sh.SnapshotScenes(); err == nil && len(raw) > 0 {
@@ -733,11 +788,61 @@ func (c *LiveController) TestConnection(ctx context.Context, st SettingsState) (
 	return 1, nil
 }
 
+// SetActivePageContext updates the active AsterLab page context on both the UI
+// store (auto-reattaching when switching pages) and the live runtime Session
+// (strictly KV-cache-safe append-only <system-reminder>).
+func (c *LiveController) SetActivePageContext(page runtime.ActivePageContext) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.cfg.ActivePageContext = page
+	sess := c.sess
+	c.mu.Unlock()
+
+	if c.store != nil {
+		c.postFn()(func() {
+			c.store.SetActivePageContext(page)
+			if sess != nil {
+				sess.SetActivePageContext(c.store.EffectiveActivePageContext())
+			}
+		})
+	} else if sess != nil {
+		sess.SetActivePageContext(page)
+	}
+}
+
+func (c *LiveController) withRetryObserver(ctx context.Context, sess *asternous.Session, turnID string) context.Context {
+	if ctx == nil {
+		ctx = c.ctx
+	}
+	return model.WithRetryObserver(ctx, func(attempt, maxAttempts int, wait time.Duration, reason string) {
+		ev := control.HarnessEvent{
+			Kind:         control.EventRetry,
+			TurnID:       turnID,
+			RetryAttempt: attempt,
+			RetryMax:     maxAttempts,
+			RetryWaitMs:  wait.Milliseconds(),
+			Text:         reason,
+		}
+		if sess != nil && sess.Harness != nil && sess.Harness.Bus != nil {
+			sess.Harness.Bus.Publish(ev)
+			return
+		}
+		if c.store != nil {
+			c.postFn()(func() { c.store.ApplyEvent(ev) })
+		}
+	})
+}
+
 // Send begins a user turn and runs sess.SendContent on a goroutine.
 func (c *LiveController) Send(prompt string, atts []asternous.Attachment) {
 	if len(atts) == 0 {
 		atts = c.store.DrainAttachments()
 	}
+	materialized := c.store.MaterializePromptWithRefs(prompt)
+	c.store.ClearDraftRefs()
+
 	// Apply any deferred tab/context switch now that the previous turn is idle.
 	c.mu.Lock()
 	var staleSess *asternous.Session
@@ -769,23 +874,27 @@ func (c *LiveController) Send(prompt string, atts []asternous.Attachment) {
 	}
 	sess, err := c.ensureSession()
 	if err != nil {
-		asst := c.store.BeginUserTurn(prompt, "")
+		asst := c.store.BeginUserTurn(materialized, "")
 		c.postFn()(func() {
 			asst.Error.Set(err.Error())
 			asst.Status.Set(agent.StatusFailed)
 			asst.Done.Set(true)
 			c.store.Streaming.Set(false)
 			c.store.SetLastError("AUTH", err.Error())
+			c.store.notifyAttention()
 		})
 		return
 	}
-	asst := c.store.BeginUserTurn(prompt, "")
+	sess.SetActivePageContext(c.store.EffectiveActivePageContext())
+	asst := c.store.BeginUserTurn(materialized, "")
+	initialTurnID := asst.ID
 	c.wg.Add(1)
 	go func() {
 		defer c.wg.Done()
-		res, serr := sess.SendContent(c.ctx, prompt, atts, "")
+		turnCtx := c.withRetryObserver(c.ctx, sess, initialTurnID)
+		res, serr := sess.SendContent(turnCtx, materialized, atts, "")
 		c.postFn()(func() {
-			c.finishTurn(asst, sess, res, serr)
+			c.finishTurn(asst, sess, res, serr, materialized)
 			// Auto-dispatch queued follow-up message after turn yields cleanly.
 			if serr == nil && (res == nil || res.PendingApproval == nil) {
 				if next, ok := c.store.PopFollowUp(); ok && strings.TrimSpace(next) != "" {
@@ -849,6 +958,28 @@ func (c *LiveController) UpsertLedgerEntry(entry asternous.WorkspaceEntry) error
 	return sess.UpsertLedgerEntry(entry)
 }
 
+func summariesToSessionMetas(sums []runtime.SessionSummary, fallbackDocID string) []SessionMeta {
+	out := make([]SessionMeta, 0, len(sums))
+	for _, sm := range sums {
+		docID := sm.DocID
+		if docID == "" {
+			docID = fallbackDocID
+		}
+		out = append(out, SessionMeta{
+			ID:           sm.ID,
+			Title:        sm.Title,
+			TitleSource:  sm.TitleSource,
+			DocID:        docID,
+			MatchSnippet: sm.MatchSnippet,
+			TurnCount:    sm.MessageCount / 2,
+			MessageCount: sm.MessageCount,
+			BranchCount:  sm.BranchCount,
+			UpdatedAt:    sm.UpdatedAt,
+		})
+	}
+	return out
+}
+
 // RefreshSessions scans persisted JSONL sessions via asternous.ListSessions and
 // updates store.Sessions.
 func (c *LiveController) RefreshSessions() ([]SessionMeta, error) {
@@ -860,22 +991,104 @@ func (c *LiveController) RefreshSessions() ([]SessionMeta, error) {
 	if err != nil {
 		return nil, err
 	}
-	out := make([]SessionMeta, 0, len(sums))
-	for _, sm := range sums {
-		out = append(out, SessionMeta{
-			ID:           sm.ID,
-			Title:        sm.Title,
-			DocID:        docID,
-			TurnCount:    sm.MessageCount / 2,
-			MessageCount: sm.MessageCount,
-			BranchCount:  sm.BranchCount,
-			UpdatedAt:    sm.UpdatedAt,
-		})
-	}
+	out := summariesToSessionMetas(sums, docID)
 	c.postFn()(func() {
 		c.store.Sessions.Set(out)
 	})
 	return out, nil
+}
+
+// SearchSessions performs full-text session search (title, ID, DocID, and
+// persisted entry content) via runtime.SearchSessions.
+func (c *LiveController) SearchSessions(query string) ([]SessionMeta, error) {
+	c.mu.Lock()
+	vaultRoot := c.cfg.VaultRoot
+	docID := c.cfg.DocID
+	c.mu.Unlock()
+	sums, err := runtime.SearchSessions(vaultRoot, query)
+	if err != nil {
+		return nil, err
+	}
+	return summariesToSessionMetas(sums, docID), nil
+}
+
+// RenameSession sets a user-locked title ("user") on sessionID and refreshes store.Sessions.
+func (c *LiveController) RenameSession(sessionID, title string) error {
+	sid := strings.TrimSpace(sessionID)
+	clean := strings.TrimSpace(title)
+	if sid == "" || clean == "" {
+		return errors.New("会话名称不能为空")
+	}
+	c.mu.Lock()
+	vaultRoot := c.cfg.VaultRoot
+	onTitle := c.onTitleChange
+	c.mu.Unlock()
+	if err := runtime.RenameSession(vaultRoot, sid, clean, "user"); err != nil {
+		return err
+	}
+	c.postFn()(func() {
+		cur := append([]SessionMeta(nil), c.store.Sessions.Peek()...)
+		updated := false
+		for i := range cur {
+			if cur[i].ID == sid {
+				cur[i].Title = clean
+				cur[i].TitleSource = "user"
+				updated = true
+				break
+			}
+		}
+		if !updated {
+			cur = append([]SessionMeta{{ID: sid, Title: clean, TitleSource: "user", UpdatedAt: time.Now()}}, cur...)
+		}
+		c.store.Sessions.Set(cur)
+	})
+	if onTitle != nil {
+		onTitle(sid, clean, "user")
+	}
+	return nil
+}
+
+// DeleteSession deletes persisted files for sessionID (.jsonl, .subagents/,
+// .pending.json, .scenes.json) and updates store.Sessions.
+func (c *LiveController) DeleteSession(sessionID string) error {
+	sid := strings.TrimSpace(sessionID)
+	if sid == "" {
+		return errors.New("session id is required")
+	}
+	c.mu.Lock()
+	vaultRoot := c.cfg.VaultRoot
+	isActive := c.cfg.SessionID == sid
+	var oldSess *asternous.Session
+	var oldUnsub func()
+	if isActive && c.sess != nil {
+		oldSess, oldUnsub = c.sess, c.unsub
+		c.sess, c.unsub = nil, nil
+	}
+	c.mu.Unlock()
+	if oldUnsub != nil {
+		oldUnsub()
+	}
+	if oldSess != nil {
+		oldSess.Close()
+	}
+	if err := runtime.DeleteSession(vaultRoot, sid); err != nil {
+		return err
+	}
+	list, _ := c.RefreshSessions()
+	if isActive {
+		c.postFn()(func() {
+			c.store.ClearTurns()
+		})
+		if len(list) > 0 {
+			_ = c.SwitchSession(c.ctx, list[0].ID)
+		} else {
+			newID := c.store.NewSession("", c.Context().DocID)
+			c.mu.Lock()
+			c.cfg.SessionID = newID
+			c.mu.Unlock()
+		}
+	}
+	return nil
 }
 
 // SwitchSession switches the active session ID, RELOADS persisted JSONL turns
@@ -899,23 +1112,75 @@ func (c *LiveController) SwitchSession(ctx context.Context, sessionID string) er
 	return c.ApplySettings(ctx, c.store.Settings.Peek())
 }
 
+func (c *LiveController) openPersistedTree() (*tx.SessionTree, string, string, error) {
+	c.mu.Lock()
+	vaultRoot, sid := c.cfg.VaultRoot, c.cfg.SessionID
+	c.mu.Unlock()
+	tree, err := tx.OpenSessionTree(vaultRoot, sid)
+	if err != nil {
+		return nil, vaultRoot, sid, err
+	}
+	return tree, vaultRoot, sid, nil
+}
+
+// ClearHistory resets the LLM conversation root branch via sess.ClearHistory
+// (or directly on the persisted SessionTree when ctrl.sess == nil) and clears
+// local UI turns & telemetry.
+func (c *LiveController) ClearHistory(ctx context.Context) error {
+	if ctx == nil {
+		ctx = c.ctx
+	}
+	if sess := c.session(); sess != nil {
+		if err := sess.ClearHistory(ctx); err != nil {
+			return err
+		}
+	} else {
+		tree, vaultRoot, sid, err := c.openPersistedTree()
+		if err != nil {
+			return err
+		}
+		if tree.ActiveLeaf() != "" {
+			if _, err := tree.ResetRoot("clear"); err != nil {
+				return err
+			}
+		}
+		_ = os.Remove(filepath.Join(vaultRoot, ".asterlab", "sessions", sid+".pending.json"))
+	}
+	c.postFn()(func() {
+		c.store.ClearTurns()
+	})
+	return nil
+}
+
 // CompactNow triggers immediate context compaction on the active session.
 func (c *LiveController) CompactNow(ctx context.Context) error {
-	sess := c.session()
+	return c.CompactNowWithFocus(ctx, "")
+}
+
+// CompactNowWithFocus triggers immediate context compaction with an optional
+// focus instruction preserved in the compaction summary.
+func (c *LiveController) CompactNowWithFocus(ctx context.Context, focus string) error {
+	sess, err := c.ensureSession()
+	if err != nil {
+		return err
+	}
 	if sess == nil {
 		return errors.New("当前无活跃会话，无法压缩上下文")
 	}
 	if ctx == nil {
 		ctx = c.ctx
 	}
-	_, err := sess.CompactNow(ctx)
+	_, err = sess.CompactNowWithFocus(ctx, strings.TrimSpace(focus))
 	return err
 }
 
 // Handoff creates a fresh session seeded with a handoff brief (model-assisted
 // or deterministic zero-LLM when localOnly is true) and switches to it.
 func (c *LiveController) Handoff(ctx context.Context, localOnly bool) (string, string, error) {
-	sess := c.session()
+	sess, err := c.ensureSession()
+	if err != nil {
+		return "", "", err
+	}
 	if sess == nil {
 		return "", "", errors.New("当前无活跃会话，无法创建交接")
 	}
@@ -931,46 +1196,273 @@ func (c *LiveController) Handoff(ctx context.Context, localOnly bool) (string, s
 	return newID, summary, nil
 }
 
-// Branch creates a named non-destructive branch from fromEntryID.
+// Branch creates a named non-destructive branch from fromEntryID (working even
+// on reopened sessions before first Send via persisted SessionTree).
 func (c *LiveController) Branch(fromEntryID, label string) (string, error) {
-	sess := c.session()
-	if sess == nil {
-		return "", errors.New("当前无活跃会话")
-	}
-	bid, err := sess.Branch(fromEntryID, label)
-	if err != nil {
-		return "", err
+	var bid string
+	var leaves []tx.BranchLeaf
+	if sess := c.session(); sess != nil {
+		var err error
+		bid, err = sess.Branch(fromEntryID, label)
+		if err != nil {
+			return "", err
+		}
+		leaves = sess.ListBranches()
+	} else {
+		tree, _, _, err := c.openPersistedTree()
+		if err != nil {
+			return "", err
+		}
+		bid, err = tree.Branch(fromEntryID, label)
+		if err != nil {
+			return "", err
+		}
+		leaves = tree.ListLeaves()
 	}
 	c.postFn()(func() {
 		c.store.ActiveBranch.Set(label)
 		cur := append([]BranchOption(nil), c.store.Branches.Peek()...)
 		cur = append(cur, BranchOption{EntryID: bid, Label: label})
 		c.store.Branches.Set(cur)
+		if c.store.BranchLeaves != nil {
+			c.store.BranchLeaves.Set(leaves)
+		}
 	})
 	return bid, nil
 }
 
-// Rewind moves the active leaf to toEntryID without deleting history, reloading turns.
+// ListBranches returns all reachable branch leaves on the active session
+// (falling back to persisted SessionTree when ctrl.sess == nil).
+func (c *LiveController) ListBranches() []tx.BranchLeaf {
+	var leaves []tx.BranchLeaf
+	if sess := c.session(); sess != nil {
+		leaves = sess.ListBranches()
+	} else {
+		tree, _, _, err := c.openPersistedTree()
+		if err != nil {
+			return nil
+		}
+		leaves = tree.ListLeaves()
+	}
+	c.postFn()(func() {
+		if c.store.BranchLeaves != nil {
+			c.store.BranchLeaves.Set(leaves)
+		}
+	})
+	return leaves
+}
+
+// SwitchBranch moves the active leaf to entryID and reloads conversation history cleanly.
+func (c *LiveController) SwitchBranch(entryID string) error {
+	return c.Rewind(entryID)
+}
+
+// Rewind moves the active leaf to toEntryID without deleting history, reloading turns
+// (working directly via persisted SessionTree when ctrl.sess == nil).
 func (c *LiveController) Rewind(toEntryID string) error {
-	sess := c.session()
-	if sess == nil {
-		return errors.New("当前无活跃会话")
+	var leaves []tx.BranchLeaf
+	var vaultRoot, sid string
+	if sess := c.session(); sess != nil {
+		if err := sess.Rewind(toEntryID); err != nil {
+			return err
+		}
+		leaves = sess.ListBranches()
+		c.mu.Lock()
+		vaultRoot, sid = c.cfg.VaultRoot, c.cfg.SessionID
+		c.mu.Unlock()
+	} else {
+		tree, vr, id, err := c.openPersistedTree()
+		if err != nil {
+			return err
+		}
+		if err := tree.Rewind(toEntryID); err != nil {
+			return err
+		}
+		_ = os.Remove(filepath.Join(vr, ".asterlab", "sessions", id+".pending.json"))
+		leaves = tree.ListLeaves()
+		vaultRoot, sid = vr, id
 	}
-	if err := sess.Rewind(toEntryID); err != nil {
-		return err
-	}
-	c.mu.Lock()
-	vaultRoot, sid := c.cfg.VaultRoot, c.cfg.SessionID
-	c.mu.Unlock()
 	if entries, err := asternous.LoadHistoryMessages(vaultRoot, sid); err == nil {
-		c.postFn()(func() { c.store.LoadEntries(entries) })
+		c.postFn()(func() {
+			c.store.LoadEntries(entries)
+			if c.store.BranchLeaves != nil {
+				c.store.BranchLeaves.Set(leaves)
+			}
+			for _, lf := range leaves {
+				if lf.Active && strings.TrimSpace(lf.Label) != "" {
+					c.store.ActiveBranch.Set(lf.Label)
+					break
+				}
+			}
+		})
 	}
 	return nil
 }
 
-func (c *LiveController) finishTurn(asst *agent.TurnModel, sess *asternous.Session, res *asternous.TurnResult, err error) {
+// CancelSubagent cancels an in-flight delegated subagent by agentID.
+func (c *LiveController) CancelSubagent(agentID string) bool {
+	if s := c.session(); s != nil {
+		return s.CancelSubagent(agentID)
+	}
+	return false
+}
+
+// LoadSubagentTranscript reads persisted JSONL trace events for a subagent run.
+func (c *LiveController) LoadSubagentTranscript(agentID string) ([]runtime.SubagentTraceEvent, error) {
+	c.mu.Lock()
+	vaultRoot, sid := c.cfg.VaultRoot, c.cfg.SessionID
+	c.mu.Unlock()
+	return runtime.ReadSubagentTranscript(vaultRoot, sid, agentID)
+}
+
+func localAutoTitleFromPrompt(userPrompt string) string {
+	clean := strings.TrimSpace(runtime.FormatDisplayTextWithRefs(userPrompt))
+	clean = strings.Join(strings.Fields(clean), " ")
+	if clean == "" {
+		return ""
+	}
+	if r := []rune(clean); len(r) > 24 {
+		return string(r[:23]) + "…"
+	}
+	return clean
+}
+
+func (c *LiveController) maybeAutoTitle(sess *asternous.Session, userPrompt, assistantReply string) {
+	if sess == nil || strings.TrimSpace(assistantReply) == "" {
+		return
+	}
+	c.mu.Lock()
+	sid := c.cfg.SessionID
+	vaultRoot := c.cfg.VaultRoot
+	useLLM := c.cfg.EnableAutoTitle || sess.Config.SummarizerModel != nil
+	if c.autoTitled == nil {
+		c.autoTitled = make(map[string]bool)
+	}
+	if c.autoTitled[sid] {
+		c.mu.Unlock()
+		return
+	}
+	c.autoTitled[sid] = true
+	onTitle := c.onTitleChange
+	c.mu.Unlock()
+
+	// Respect user-locked title if already known in store.Sessions.
+	for _, sm := range c.store.Sessions.Peek() {
+		if sm.ID == sid && strings.EqualFold(sm.TitleSource, "user") {
+			return
+		}
+	}
+
+	applyTitle := func(clean string) {
+		if clean == "" {
+			return
+		}
+		c.postFn()(func() {
+			cur := append([]SessionMeta(nil), c.store.Sessions.Peek()...)
+			updated := false
+			for i := range cur {
+				if cur[i].ID == sid {
+					if strings.EqualFold(cur[i].TitleSource, "user") {
+						return
+					}
+					cur[i].Title = clean
+					cur[i].TitleSource = "auto"
+					updated = true
+					break
+				}
+			}
+			if !updated {
+				cur = append([]SessionMeta{{ID: sid, Title: clean, TitleSource: "auto", UpdatedAt: time.Now()}}, cur...)
+			}
+			c.store.Sessions.Set(cur)
+		})
+		if onTitle != nil {
+			onTitle(sid, clean, "auto")
+		}
+	}
+
+	if !useLLM {
+		if local := localAutoTitleFromPrompt(userPrompt); local != "" {
+			c.wg.Add(1)
+			go func() {
+				defer c.wg.Done()
+				_ = runtime.RenameSession(vaultRoot, sid, local, "auto")
+				applyTitle(local)
+			}()
+		}
+		return
+	}
+
+	c.wg.Add(1)
+	go func() {
+		defer c.wg.Done()
+		title, err := sess.GenerateAutoTitle(c.ctx, userPrompt, assistantReply)
+		if err != nil || strings.TrimSpace(title) == "" {
+			return
+		}
+		applyTitle(strings.TrimSpace(title))
+	}()
+}
+
+func (c *LiveController) finishTurn(asst *agent.TurnModel, sess *asternous.Session, res *asternous.TurnResult, err error, userPrompt string) {
+	backendTurnID := ""
 	if res != nil {
-		c.store.RecordTurnUsage(res.InputTokens, res.CachedTokens, res.OutputTokens)
+		backendTurnID = strings.TrimSpace(res.TurnID)
+	}
+	uiTurnID := ""
+	if asst != nil {
+		uiTurnID = c.store.rekeyPlaceholderTurn(asst, backendTurnID)
+	}
+	if res != nil {
+		usageKey := backendTurnID
+		if usageKey == "" {
+			usageKey = uiTurnID
+		}
+		if uiTurnID != "" && (res.EntryID != "" || res.UserEntryID != "") {
+			c.store.mu.Lock()
+			if res.EntryID != "" {
+				setTurnEntryIDLocked(c.store.ensureTurnExtLocked(uiTurnID), res.EntryID)
+			}
+			if res.UserEntryID != "" {
+				c.store.setPrecedingUserEntryIDLocked(uiTurnID, res.UserEntryID)
+			}
+			c.store.mu.Unlock()
+		}
+		modelID := res.ResolvedModel
+		if modelID == "" {
+			modelID = c.store.SelectedModel.Peek()
+		}
+		tel := TurnTelemetry{
+			ModelID:          modelID,
+			InputTokens:      res.InputTokens,
+			OutputTokens:     res.OutputTokens,
+			CacheReadTokens:  res.CachedTokens,
+			CacheWriteTokens: res.CacheWriteTokens,
+			CostUSD:          res.CostUSD,
+			FirstTokenMs:     res.FirstTokenMs,
+			DurationMs:       res.TotalLatencyMs,
+		}
+		// Record usage keyed by backend TurnID (deduplicated against EventTurnCompleted).
+		c.store.RecordTurnTelemetry(usageKey, tel)
+		// Also mirror telemetry onto the UI assistant bubble if its ID differs from res.TurnID.
+		if uiTurnID != "" && uiTurnID != usageKey {
+			c.store.mu.Lock()
+			ext := c.store.ensureTurnExtLocked(uiTurnID)
+			ext.usageRecorded = true
+			if ext.Telemetry != nil {
+				if tel.OutputTokens > 0 {
+					genMs := tel.DurationMs - tel.FirstTokenMs
+					if genMs <= 0 {
+						genMs = tel.DurationMs
+					}
+					if genMs > 0 {
+						tel.TPS = float64(tel.OutputTokens) / (float64(genMs) / 1000.0)
+					}
+				}
+				ext.Telemetry.Set(tel)
+			}
+			c.store.mu.Unlock()
+		}
 	}
 	if sess != nil {
 		if sum, serr := sess.TraceSummary(); serr == nil {
@@ -981,24 +1473,71 @@ func (c *LiveController) finishTurn(asst *agent.TurnModel, sess *asternous.Sessi
 				CacheHitRate: sum.CacheHitRate,
 			})
 		}
+		if c.store.BranchLeaves != nil {
+			c.store.BranchLeaves.Set(sess.ListBranches())
+		}
 	}
+
+	isCancelled := errors.Is(err, context.Canceled) || (res != nil && strings.EqualFold(res.FinishReason, "cancelled"))
 	switch {
 	case res != nil && res.PendingApproval != nil:
 		c.store.HydratePendingForTurn(res.TurnID, res.PendingApproval)
+	case isCancelled:
+		if asst != nil {
+			ext := c.store.TurnExtOf(uiTurnID)
+			if !ext.Cancelled.Peek() {
+				ext.Cancelled.Set(true)
+			}
+			if ext.FinishedAt.IsZero() {
+				ext.FinishedAt = time.Now()
+			}
+			if asst.Status.Peek() != agent.StatusCancelled {
+				asst.Status.Set(agent.StatusCancelled)
+			}
+			if !asst.Done.Peek() {
+				asst.Done.Set(true)
+			}
+		}
+		if c.store.PendingSteerings != nil && len(c.store.PendingSteerings.Peek()) > 0 {
+			c.store.PendingSteerings.Set(nil)
+		}
+		c.store.Streaming.Set(false)
+		c.store.notifyAttention()
 	case err != nil:
 		if asst != nil {
-			asst.Error.Set(err.Error())
-			asst.Status.Set(agent.StatusFailed)
+			if strings.TrimSpace(asst.Error.Peek()) == "" {
+				asst.Error.Set(err.Error())
+			}
+			if asst.Status.Peek() != agent.StatusFailed {
+				asst.Status.Set(agent.StatusFailed)
+			}
+			if !asst.Done.Peek() {
+				asst.Done.Set(true)
+			}
+		}
+		if c.store.PendingSteerings != nil && len(c.store.PendingSteerings.Peek()) > 0 {
+			c.store.PendingSteerings.Set(nil)
+		}
+		if c.store.LastError.Peek() == nil {
+			c.store.SetLastError("ERROR", err.Error())
+		}
+		c.store.Streaming.Set(false)
+		c.store.notifyAttention()
+	case asst != nil:
+		if !asst.Done.Peek() {
 			asst.Done.Set(true)
 		}
-		c.store.SetLastError("ERROR", err.Error())
+		if asst.Status.Peek() != agent.StatusCompleted {
+			asst.Status.Set(agent.StatusCompleted)
+		}
 		c.store.Streaming.Set(false)
-	case asst != nil:
-		asst.Done.Set(true)
-		asst.Status.Set(agent.StatusCompleted)
-		c.store.Streaming.Set(false)
+		c.store.notifyAttention()
+		if res != nil {
+			c.maybeAutoTitle(sess, userPrompt, res.Text)
+		}
 	default:
 		c.store.Streaming.Set(false)
+		c.store.notifyAttention()
 	}
 }
 
@@ -1069,6 +1608,7 @@ func (c *LiveController) RespondApprovalWithAnswer(interruptID string, approved 
 		c.store.ClearApproval(interruptID)
 		if sess != nil {
 			c.store.Streaming.Set(true)
+			c.store.notifyAttention()
 		} else {
 			c.store.Streaming.Set(false)
 			msg := "当前无活跃会话，无法提交审批结果"
@@ -1076,6 +1616,7 @@ func (c *LiveController) RespondApprovalWithAnswer(interruptID string, approved 
 				msg = ensureErr.Error()
 			}
 			c.store.SetLastError("SESSION", msg)
+			c.store.notifyAttention()
 		}
 	})
 	if sess == nil {
@@ -1084,8 +1625,8 @@ func (c *LiveController) RespondApprovalWithAnswer(interruptID string, approved 
 	c.wg.Add(1)
 	go func() {
 		defer c.wg.Done()
-		res, err := sess.RespondApprovalWithAnswer(c.ctx, interruptID, approved, answer)
-		c.postFn()(func() { c.finishTurn(nil, sess, res, err) })
+		res, err := sess.RespondApprovalWithAnswer(c.withRetryObserver(c.ctx, sess, ""), interruptID, approved, answer)
+		c.postFn()(func() { c.finishTurn(nil, sess, res, err, "") })
 	}()
 }
 
@@ -1103,6 +1644,7 @@ func (c *LiveController) ApproveForSession(interruptID string) {
 		c.store.ClearApproval(interruptID)
 		if sess != nil {
 			c.store.Streaming.Set(true)
+			c.store.notifyAttention()
 		} else {
 			c.store.Streaming.Set(false)
 			msg := "当前无活跃会话，无法提交审批结果"
@@ -1110,6 +1652,7 @@ func (c *LiveController) ApproveForSession(interruptID string) {
 				msg = ensureErr.Error()
 			}
 			c.store.SetLastError("SESSION", msg)
+			c.store.notifyAttention()
 		}
 	})
 	if sess == nil {
@@ -1118,8 +1661,8 @@ func (c *LiveController) ApproveForSession(interruptID string) {
 	c.wg.Add(1)
 	go func() {
 		defer c.wg.Done()
-		res, err := sess.ApproveForSession(c.ctx, interruptID)
-		c.postFn()(func() { c.finishTurn(nil, sess, res, err) })
+		res, err := sess.ApproveForSession(c.withRetryObserver(c.ctx, sess, ""), interruptID)
+		c.postFn()(func() { c.finishTurn(nil, sess, res, err, "") })
 	}()
 }
 

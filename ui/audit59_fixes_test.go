@@ -347,7 +347,10 @@ func TestAudit59_ChineseWorkFold_Clipboard_And_SubagentErrorState(t *testing.T) 
 		t.Fatalf("click 复制 failed: %v", err)
 	}
 	tt.Frame()
-	if store.GlobalStatus.Peek() != "已复制内容" {
-		t.Fatalf("expected GlobalStatus='已复制内容' after copy click, got %q", store.GlobalStatus.Peek())
+	if !tt.HasText("已复制") {
+		t.Fatalf("expected inline 已复制 checkmark morph after copy click, texts=%v", tt.Texts())
+	}
+	if store.GlobalStatus.Peek() != "" {
+		t.Fatalf("expected no noisy GlobalStatus toast on routine copy, got %q", store.GlobalStatus.Peek())
 	}
 }

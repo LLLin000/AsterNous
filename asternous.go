@@ -71,6 +71,13 @@ type (
 	DraftWidget        = runtime.DraftWidget
 	OperationTargetRef = runtime.OperationTargetRef
 	ACIResponse        = runtime.ACIResponse
+	ActivePageContext  = runtime.ActivePageContext
+	SubagentTraceEvent = runtime.SubagentTraceEvent
+	SubagentSummary    = runtime.SubagentSummary
+	InlineReference    = runtime.InlineReference
+	ResolvedReference  = runtime.ResolvedReference
+	BranchLeaf         = tx.BranchLeaf
+	TurnUsageRecord    = tx.TurnUsageRecord
 )
 
 const (

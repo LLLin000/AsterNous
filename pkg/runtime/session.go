@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -47,6 +48,7 @@ type SessionConfig struct {
 	ACIMode                  ACIMode
 	Advisor                  SemanticAdvisor
 	ActiveSelection          string
+	ActivePageContext        ActivePageContext
 	ApprovalMode             ApprovalMode
 	AlwaysAskEdit            bool
 	AutoApproveEdit          bool
@@ -79,6 +81,8 @@ type Attachment struct {
 
 type TurnResult struct {
 	TurnID           string
+	UserEntryID      string
+	EntryID          string
 	Text             string
 	Reasoning        string
 	PendingApproval  *ApprovalRequest
@@ -104,11 +108,44 @@ type Session struct {
 	mu                 sync.Mutex
 	cancelFn           context.CancelFunc
 	pending            *LoopCheckpoint
+	activePageCtx      ActivePageContext
 	estimator          *compaction.OutboundEstimator
 	compGate           *compaction.CompactionGate
 	prefixGuard        *PrefixEpochGuard
 	lastReminderHash   string
 	toolClearedThrough int
+}
+
+// SetActivePageContext updates the active AsterLab page/view context for
+// subsequent turns. It is injected strictly via append-only <system-reminder>
+// when its SHA-256 fingerprint changes so L0 prompt cache prefixes stay intact.
+func (s *Session) SetActivePageContext(page ActivePageContext) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.activePageCtx = page.clone()
+	s.mu.Unlock()
+}
+
+// ActivePageContext returns a snapshot copy of the current active page context.
+func (s *Session) ActivePageContext() ActivePageContext {
+	if s == nil {
+		return ActivePageContext{}
+	}
+	s.mu.Lock()
+	cp := s.activePageCtx.clone()
+	s.mu.Unlock()
+	return cp
+}
+
+// CancelSubagent cancels an in-flight delegated subagent by its agentID.
+// Returns true if the subagent was active and cancelled.
+func (s *Session) CancelSubagent(agentID string) bool {
+	if s == nil || s.Harness == nil {
+		return false
+	}
+	return s.Harness.CancelSubagent(agentID)
 }
 
 // PrefixGuard returns the session's PrefixEpochGuard for inspecting prefix
@@ -200,6 +237,7 @@ func OpenSession(ctx context.Context, cfg SessionConfig) (*Session, error) {
 		Host:               effectiveHost,
 		Harness:            h,
 		Workspace:          wl,
+		activePageCtx:      cfg.ActivePageContext.clone(),
 		estimator:          compaction.NewOutboundEstimator(),
 		compGate:           compaction.NewCompactionGate(),
 		prefixGuard:        NewPrefixEpochGuard(),
@@ -572,7 +610,7 @@ func reconstructMessages(entries []tx.SessionEntry) []*schema.Message {
 				ToolName:   e.ToolName,
 				Content:    e.Content,
 			})
-		case "branch", "approval_decision", "doc_snapshot", "rewind":
+		case "branch", "approval_decision", "doc_snapshot", "rewind", "session_meta":
 			// control metadata records are not model messages.
 		default:
 			// Backwards compatibility for legacy entries lacking Kind.
@@ -731,32 +769,61 @@ func (s *Session) SendContent(ctx context.Context, userText string, attachments 
 	}
 
 	// OMP-style append-only <system-reminder> pinning:
-	// Compute SHA-256 fingerprint of L1/L2/L3 reminder (+ active scene pointers).
+	// Compute SHA-256 fingerprint of L1/L2/L3 reminder (+ ActivePageContext + active scene pointers).
 	// Append it to the current user turn ONLY when it is the first turn, right
 	// after compaction, or the fingerprint changed since the last pinned turn —
 	// and persist THAT frozen user message so turn N-1's wire bytes NEVER mutate!
-	tail, _, err := BuildTailReminder(s.Workspace, s.Config.Doc, focusStep)
+	pageCtx := s.ActivePageContext()
+	tail, _, err := BuildTailReminderWithPage(s.Workspace, s.Config.Doc, focusStep, pageCtx)
 	if err != nil {
 		return nil, err
 	}
-	ptrs := s.buildScenePointers()
-	reminderFP := ReminderFingerprint(tail + ptrs)
+	if ptrs := s.buildScenePointers(); ptrs != "" {
+		if idx := strings.LastIndex(tail, systemReminderCloseTag); idx >= 0 {
+			tail = tail[:idx] + strings.TrimLeft(ptrs, "\n") + "\n" + tail[idx:]
+		} else {
+			tail += ptrs
+		}
+	}
+	reminderFP := ReminderFingerprint(tail)
 	pinReminder := lastPinnedHash == "" || reminderFP != lastPinnedHash
+
+	var wsHost host.WorkspaceHost
+	var docHost host.DocumentHost
+	if s.Host != nil {
+		wsHost = s.Host.Workspace
+		docHost = s.Host.Docs
+	}
+	refBlock, _ := ResolveInlineURIReferences(ctx, userText, RefResolverDeps{
+		VaultRoot:       s.Config.VaultRoot,
+		Workspace:       wsHost,
+		Router:          s.Config.Router,
+		Docs:            docHost,
+		Doc:             s.Config.Doc,
+		WorkspaceLedger: s.Workspace,
+	})
+	displayText := FormatDisplayTextWithRefs(userText)
 
 	var frozenUser strings.Builder
 	frozenUser.WriteString(userText)
+	if refBlock != "" {
+		frozenUser.WriteString("\n" + refBlock)
+	}
 	if pinReminder {
 		frozenUser.WriteString("\n" + tail)
-		if ptrs != "" {
-			frozenUser.WriteString(ptrs)
-		}
 		s.lastReminderHash = reminderFP
 	}
 	if postCompactReminder != "" {
 		frozenUser.WriteString("\n" + postCompactReminder)
 	}
+	var preTurnSteered []string
 	if s.Harness.Steering != nil {
 		for _, m := range s.Harness.Steering.Drain() {
+			m = strings.TrimSpace(m)
+			if m == "" {
+				continue
+			}
+			preTurnSteered = append(preTurnSteered, m)
 			frozenUser.WriteString("\n" + m)
 		}
 	}
@@ -767,11 +834,18 @@ func (s *Session) SendContent(ctx context.Context, userText string, attachments 
 	}
 	frozenText := frozenUser.String()
 
-	if _, err := s.Harness.Tree.Append(tx.SessionEntry{
-		Kind: "user", Role: "user", Content: frozenText, DocHash: s.docHash(),
-	}); err != nil {
+	userEntryID, err := s.Harness.Tree.Append(tx.SessionEntry{
+		Kind:        "user",
+		Role:        "user",
+		Content:     frozenText,
+		DisplayText: displayText,
+		DocID:       s.Config.DocID,
+		DocHash:     s.docHash(),
+	})
+	if err != nil {
 		return nil, err
 	}
+	res.UserEntryID = userEntryID
 
 	userMsg := schema.UserMessage(frozenText)
 	if len(attachments) > 0 {
@@ -905,7 +979,20 @@ func (s *Session) SendContent(ctx context.Context, userText string, attachments 
 		return limit > 0 && eff >= limit
 	}
 
-	s.publish(control.HarnessEvent{Kind: control.EventTurnStarted, TurnID: turnID})
+	s.publish(control.HarnessEvent{
+		Kind:        control.EventTurnStarted,
+		SessionID:   s.Config.SessionID,
+		TurnID:      turnID,
+		UserEntryID: userEntryID,
+	})
+	if len(preTurnSteered) > 0 {
+		s.publish(control.HarnessEvent{
+			Kind:      control.EventSteeringDrained,
+			SessionID: s.Config.SessionID,
+			TurnID:    turnID,
+			Text:      strings.Join(preTurnSteered, "\n"),
+		})
+	}
 	start := time.Now()
 	outcome, runErr := s.Harness.RunTurnWithHooks(turnCtx, turnID, msgs, start, LoopHooks{
 		MidTurnCompact:        midCompactFn,
@@ -925,7 +1012,10 @@ func (s *Session) SendContent(ctx context.Context, userText string, attachments 
 		}
 	}
 
+	assistantEntryID := ""
 	if outcome != nil {
+		assistantEntryID = outcome.LastEntryID
+		res.EntryID = assistantEntryID
 		res.Text = outcome.Text
 		res.Reasoning = outcome.Reasoning
 		res.InputTokens = outcome.InputTokens
@@ -962,6 +1052,7 @@ func (s *Session) SendContent(ctx context.Context, userText string, attachments 
 		res.PendingApproval = appr
 		s.publish(control.HarnessEvent{
 			Kind:          control.EventApprovalRequired,
+			SessionID:     s.Config.SessionID,
 			TurnID:        turnID,
 			ToolName:      appr.ToolName,
 			InterruptID:   appr.InterruptID,
@@ -977,17 +1068,54 @@ func (s *Session) SendContent(ctx context.Context, userText string, attachments 
 	}
 
 	if runErr != nil {
+		isCancelled := errors.Is(runErr, context.Canceled) || errors.Is(turnCtx.Err(), context.Canceled)
+		// Guarantee partial assistant output is persisted on cancel so reload
+		// never loses streamed text/reasoning or leaves an orphaned user turn.
+		if isCancelled && assistantEntryID == "" && (strings.TrimSpace(res.Text) != "" || strings.TrimSpace(res.Reasoning) != "") {
+			if id, aerr := s.Harness.Tree.Append(tx.SessionEntry{
+				Kind:      "assistant",
+				Role:      "assistant",
+				Content:   res.Text,
+				Reasoning: res.Reasoning,
+				Cancelled: true,
+				Usage:     buildTurnUsageRecord(s.Harness.loopConfig(turnID), outcome, start),
+				DocHash:   s.docHash(),
+			}); aerr == nil {
+				assistantEntryID = id
+				res.EntryID = id
+			}
+		}
 		_ = s.Harness.Trace.Record(tx.TraceEvent{
 			Kind: "llm", TurnID: turnID, DurationMs: res.TotalLatencyMs,
 			InputTokens: res.InputTokens, CachedTokens: res.CachedTokens, OutputTokens: res.OutputTokens,
 			IsError: true, ErrorCode: runErr.Error(),
 		})
-		if turnCtx.Err() != nil {
-			s.publish(control.HarnessEvent{Kind: control.EventTurnCancelled, TurnID: turnID, Error: runErr.Error()})
+		if turnCtx.Err() != nil || isCancelled {
+			s.publish(control.HarnessEvent{
+				Kind:        control.EventTurnCancelled,
+				SessionID:   s.Config.SessionID,
+				TurnID:      turnID,
+				EntryID:     assistantEntryID,
+				UserEntryID: userEntryID,
+				Cancelled:   true,
+				Error:       runErr.Error(),
+			})
 		} else {
-			s.publish(control.HarnessEvent{Kind: control.EventError, TurnID: turnID, Error: runErr.Error()})
+			s.publish(control.HarnessEvent{
+				Kind:        control.EventError,
+				SessionID:   s.Config.SessionID,
+				TurnID:      turnID,
+				EntryID:     assistantEntryID,
+				UserEntryID: userEntryID,
+				Error:       runErr.Error(),
+			})
 		}
 		return res, runErr
+	}
+
+	if assistantEntryID == "" && s.Harness != nil && s.Harness.Tree != nil {
+		assistantEntryID = s.Harness.Tree.ActiveLeaf()
+		res.EntryID = assistantEntryID
 	}
 
 	_ = s.Harness.Trace.Record(tx.TraceEvent{
@@ -996,10 +1124,23 @@ func (s *Session) SendContent(ctx context.Context, userText string, attachments 
 	})
 	if s.Harness != nil && s.Harness.Budget != nil {
 		if warn, _ := s.Harness.Budget.RecordTokens(res.InputTokens + res.OutputTokens); warn {
-			s.publish(control.HarnessEvent{Kind: control.EventBudgetWarning, TurnID: turnID})
+			s.publish(control.HarnessEvent{Kind: control.EventBudgetWarning, SessionID: s.Config.SessionID, TurnID: turnID})
 		}
 	}
-	s.publish(control.HarnessEvent{Kind: control.EventTurnCompleted, TurnID: turnID})
+	s.publish(control.HarnessEvent{
+		Kind:             control.EventTurnCompleted,
+		SessionID:        s.Config.SessionID,
+		TurnID:           turnID,
+		EntryID:          assistantEntryID,
+		UserEntryID:      userEntryID,
+		FirstTokenMs:     res.FirstTokenMs,
+		DurationMs:       res.TotalLatencyMs,
+		CostUSD:          res.CostUSD,
+		InputTokens:      res.InputTokens,
+		OutputTokens:     res.OutputTokens,
+		CachedTokens:     res.CachedTokens,
+		CacheWriteTokens: res.CacheWriteTokens,
+	})
 	_ = s.persistScenes()
 	return res, nil
 }
@@ -1136,15 +1277,23 @@ func (s *Session) RespondApprovalWithAnswer(ctx context.Context, interruptID str
 	defer s.Harness.SetActiveTurn(s.Config.SessionID, "")
 	res := &TurnResult{TurnID: turnID}
 	start := time.Now()
-	s.publish(control.HarnessEvent{Kind: control.EventTurnStarted, TurnID: turnID})
+	s.publish(control.HarnessEvent{
+		Kind:      control.EventTurnStarted,
+		SessionID: s.Config.SessionID,
+		TurnID:    turnID,
+	})
 
 	outcome, runErr := s.Harness.ResumeTurn(ctx, turnID, cp, approved, start)
 	res.TotalLatencyMs = time.Since(start).Milliseconds()
+	assistantEntryID := ""
 	if outcome != nil {
+		assistantEntryID = outcome.LastEntryID
+		res.EntryID = assistantEntryID
 		res.Text = outcome.Text
 		res.Reasoning = outcome.Reasoning
 		res.InputTokens = outcome.InputTokens
 		res.CachedTokens = outcome.CachedTokens
+		res.CacheWriteTokens = outcome.CacheWriteTokens
 		res.OutputTokens = outcome.OutputTokens
 		res.CostUSD = outcome.CostUSD
 		res.Provider = outcome.Provider
@@ -1171,6 +1320,7 @@ func (s *Session) RespondApprovalWithAnswer(ctx context.Context, interruptID str
 		res.PendingApproval = appr
 		s.publish(control.HarnessEvent{
 			Kind:          control.EventApprovalRequired,
+			SessionID:     s.Config.SessionID,
 			TurnID:        turnID,
 			ToolName:      appr.ToolName,
 			InterruptID:   appr.InterruptID,
@@ -1186,24 +1336,69 @@ func (s *Session) RespondApprovalWithAnswer(ctx context.Context, interruptID str
 	}
 
 	if runErr != nil {
+		isCancelled := errors.Is(runErr, context.Canceled) || errors.Is(ctx.Err(), context.Canceled)
+		if isCancelled && assistantEntryID == "" && (strings.TrimSpace(res.Text) != "" || strings.TrimSpace(res.Reasoning) != "") {
+			if id, aerr := s.Harness.Tree.Append(tx.SessionEntry{
+				Kind:      "assistant",
+				Role:      "assistant",
+				Content:   res.Text,
+				Reasoning: res.Reasoning,
+				Cancelled: true,
+				Usage:     buildTurnUsageRecord(s.Harness.loopConfig(turnID), outcome, start),
+				DocHash:   s.docHash(),
+			}); aerr == nil {
+				assistantEntryID = id
+				res.EntryID = id
+			}
+		}
 		_ = s.Harness.Trace.Record(tx.TraceEvent{
 			Kind: "approval", TurnID: turnID, DurationMs: res.TotalLatencyMs,
 			InputTokens: res.InputTokens, CachedTokens: res.CachedTokens, OutputTokens: res.OutputTokens,
 			IsError: true, ErrorCode: runErr.Error(),
 		})
-		if ctx.Err() != nil {
-			s.publish(control.HarnessEvent{Kind: control.EventTurnCancelled, TurnID: turnID, Error: runErr.Error()})
+		if ctx.Err() != nil || isCancelled {
+			s.publish(control.HarnessEvent{
+				Kind:      control.EventTurnCancelled,
+				SessionID: s.Config.SessionID,
+				TurnID:    turnID,
+				EntryID:   assistantEntryID,
+				Cancelled: true,
+				Error:     runErr.Error(),
+			})
 		} else {
-			s.publish(control.HarnessEvent{Kind: control.EventError, TurnID: turnID, Error: runErr.Error()})
+			s.publish(control.HarnessEvent{
+				Kind:      control.EventError,
+				SessionID: s.Config.SessionID,
+				TurnID:    turnID,
+				EntryID:   assistantEntryID,
+				Error:     runErr.Error(),
+			})
 		}
 		return res, runErr
+	}
+
+	if assistantEntryID == "" && s.Harness != nil && s.Harness.Tree != nil {
+		assistantEntryID = s.Harness.Tree.ActiveLeaf()
+		res.EntryID = assistantEntryID
 	}
 
 	_ = s.Harness.Trace.Record(tx.TraceEvent{
 		Kind: "approval", TurnID: turnID, DurationMs: res.TotalLatencyMs,
 		InputTokens: res.InputTokens, CachedTokens: res.CachedTokens, OutputTokens: res.OutputTokens,
 	})
-	s.publish(control.HarnessEvent{Kind: control.EventTurnCompleted, TurnID: turnID})
+	s.publish(control.HarnessEvent{
+		Kind:             control.EventTurnCompleted,
+		SessionID:        s.Config.SessionID,
+		TurnID:           turnID,
+		EntryID:          assistantEntryID,
+		FirstTokenMs:     res.FirstTokenMs,
+		DurationMs:       res.TotalLatencyMs,
+		CostUSD:          res.CostUSD,
+		InputTokens:      res.InputTokens,
+		OutputTokens:     res.OutputTokens,
+		CachedTokens:     res.CachedTokens,
+		CacheWriteTokens: res.CacheWriteTokens,
+	})
 	return res, nil
 }
 
@@ -1282,9 +1477,29 @@ func (s *Session) ApproveForSession(ctx context.Context, interruptID string) (*T
 type SessionSummary struct {
 	ID           string    `json:"id"`
 	Title        string    `json:"title"`
+	TitleSource  string    `json:"title_source,omitempty"`
+	DocID        string    `json:"doc_id,omitempty"`
 	UpdatedAt    time.Time `json:"updated_at"`
 	MessageCount int       `json:"message_count"`
 	BranchCount  int       `json:"branch_count"`
+	MatchSnippet string    `json:"match_snippet,omitempty"`
+}
+
+const (
+	searchMaxBytesPerFile = 512 * 1024
+	searchMaxLinesPerFile = 2000
+)
+
+// RenameSession persists a lightweight "session_meta" title entry for sessionID.
+// When titleSource == "auto", an existing "user" title is never overwritten.
+func RenameSession(sessionsDir, sessionID, title, titleSource string) error {
+	return tx.RenameSession(sessionsDir, sessionID, title, titleSource)
+}
+
+// DeleteSession safely deletes <sessionID>.jsonl, sibling <sessionID>.subagents/,
+// and any session sidecar files.
+func DeleteSession(sessionsDir, sessionID string) error {
+	return tx.DeleteSession(sessionsDir, sessionID)
 }
 
 // ListSessions scans <vaultRoot>/.asterlab/sessions/*.jsonl and returns session
@@ -1294,6 +1509,20 @@ func ListSessions(vaultRoot string) ([]SessionSummary, error) {
 		return nil, nil
 	}
 	dir := filepath.Join(vaultRoot, ".asterlab", "sessions")
+	return scanSessionsDir(dir, "")
+}
+
+// SearchSessions matches sessions in sessionsDir (or vaultRoot) by title, ID,
+// DocID, and full-text entry content (capped cleanly per file for speed).
+func SearchSessions(sessionsDir, query string) ([]SessionSummary, error) {
+	if strings.TrimSpace(sessionsDir) == "" {
+		return nil, nil
+	}
+	dir := tx.ResolveSessionsDir(sessionsDir)
+	return scanSessionsDir(dir, strings.TrimSpace(query))
+}
+
+func scanSessionsDir(dir, query string) ([]SessionSummary, error) {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -1301,6 +1530,7 @@ func ListSessions(vaultRoot string) ([]SessionSummary, error) {
 		}
 		return nil, err
 	}
+	qLower := strings.ToLower(strings.TrimSpace(query))
 	var out []SessionSummary
 	for _, de := range entries {
 		if de.IsDir() || !strings.HasSuffix(de.Name(), ".jsonl") {
@@ -1312,13 +1542,21 @@ func ListSessions(vaultRoot string) ([]SessionSummary, error) {
 		if info, ierr := de.Info(); ierr == nil {
 			sum.UpdatedAt = info.ModTime().UTC()
 		}
+		metaTitle := ""
+		metaTitleSource := ""
+		firstTitle := ""
+		matchedContent := false
+		matchSnippet := ""
+		var latestTS time.Time
+
 		if f, ferr := os.Open(full); ferr == nil {
 			sc := bufio.NewScanner(f)
 			sc.Buffer(make([]byte, 0, 64*1024), 10*1024*1024)
-			firstTitle := ""
-			var latestTS time.Time
+			bytesScanned := 0
+			linesScanned := 0
 			for sc.Scan() {
-				line := strings.TrimSpace(sc.Text())
+				rawLine := sc.Text()
+				line := strings.TrimSpace(rawLine)
 				if line == "" {
 					continue
 				}
@@ -1326,11 +1564,28 @@ func ListSessions(vaultRoot string) ([]SessionSummary, error) {
 				if json.Unmarshal([]byte(line), &e) != nil {
 					continue
 				}
+				if e.DocID != "" {
+					sum.DocID = e.DocID
+				}
 				switch e.Kind {
+				case "session_meta":
+					if lbl := strings.TrimSpace(e.Label); lbl != "" {
+						src := strings.TrimSpace(e.TitleSource)
+						if src == "" {
+							src = "user"
+						}
+						if !(metaTitleSource == "user" && src == "auto") {
+							metaTitle = lbl
+							metaTitleSource = src
+						}
+					}
 				case "user":
 					sum.MessageCount++
 					if firstTitle == "" {
-						t := strings.TrimSpace(StripSystemReminderBlocks(e.Content))
+						t := strings.TrimSpace(e.DisplayText)
+						if t == "" {
+							t = strings.TrimSpace(StripSystemReminders(e.Content))
+						}
 						if t != "" {
 							firstTitle = truncateRunes(strings.ReplaceAll(t, "\n", " "), 48)
 						}
@@ -1345,14 +1600,34 @@ func ListSessions(vaultRoot string) ([]SessionSummary, error) {
 						latestTS = ts.UTC()
 					}
 				}
+				if qLower != "" && !matchedContent && bytesScanned < searchMaxBytesPerFile && linesScanned < searchMaxLinesPerFile {
+					linesScanned++
+					bytesScanned += len(rawLine)
+					if snip, ok := matchEntryFullText(e, qLower); ok {
+						matchedContent = true
+						matchSnippet = snip
+					}
+				}
 			}
 			_ = f.Close()
-			if firstTitle != "" {
-				sum.Title = firstTitle
+		}
+		if metaTitle != "" {
+			sum.Title = metaTitle
+			sum.TitleSource = metaTitleSource
+		} else if firstTitle != "" {
+			sum.Title = firstTitle
+		}
+		if !latestTS.IsZero() {
+			sum.UpdatedAt = latestTS
+		}
+		if qLower != "" {
+			headerMatch := strings.Contains(strings.ToLower(sum.Title), qLower) ||
+				strings.Contains(strings.ToLower(sum.ID), qLower) ||
+				strings.Contains(strings.ToLower(sum.DocID), qLower)
+			if !headerMatch && !matchedContent {
+				continue
 			}
-			if !latestTS.IsZero() {
-				sum.UpdatedAt = latestTS
-			}
+			sum.MatchSnippet = matchSnippet
 		}
 		out = append(out, sum)
 	}
@@ -1363,6 +1638,67 @@ func ListSessions(vaultRoot string) ([]SessionSummary, error) {
 		return out[i].ID < out[j].ID
 	})
 	return out, nil
+}
+
+func matchEntryFullText(e tx.SessionEntry, qLower string) (string, bool) {
+	candidates := []string{e.DisplayText, StripSystemReminders(e.Content), e.Reasoning, e.Label}
+	for _, c := range candidates {
+		c = strings.TrimSpace(c)
+		if c == "" {
+			continue
+		}
+		lower := strings.ToLower(c)
+		idx := strings.Index(lower, qLower)
+		if idx < 0 {
+			continue
+		}
+		clean := strings.ReplaceAll(strings.ReplaceAll(c, "\r", " "), "\n", " ")
+		return extractMatchSnippet(clean, qLower, 80), true
+	}
+	return "", false
+}
+
+func extractMatchSnippet(text, qLower string, maxRunes int) string {
+	runes := []rune(text)
+	if len(runes) <= maxRunes {
+		return text
+	}
+	lowerRunes := []rune(strings.ToLower(text))
+	qRunes := []rune(qLower)
+	matchPos := 0
+	for i := 0; i+len(qRunes) <= len(lowerRunes); i++ {
+		hit := true
+		for j := range qRunes {
+			if lowerRunes[i+j] != qRunes[j] {
+				hit = false
+				break
+			}
+		}
+		if hit {
+			matchPos = i
+			break
+		}
+	}
+	start := matchPos - maxRunes/3
+	if start < 0 {
+		start = 0
+	}
+	end := start + maxRunes
+	if end > len(runes) {
+		end = len(runes)
+		start = end - maxRunes
+		if start < 0 {
+			start = 0
+		}
+	}
+	snip := string(runes[start:end])
+	if start > 0 {
+		snip = "…" + snip
+	}
+	if end < len(runes) {
+		snip = snip + "…"
+	}
+	return snip
 }
 
 // LoadHistoryMessages loads the active lineage entries for sessionID so UI
@@ -1391,12 +1727,27 @@ func truncateRunes(s string, maxRunes int) string {
 // WorkspaceLedger invariants, persisting the compaction node, and publishing
 // EventContextCompacted with CompactedCount and PreservedInvariants.
 func (s *Session) CompactNow(ctx context.Context) (*compaction.CompactionResult, error) {
+	return s.CompactNowWithFocus(ctx, "")
+}
+
+// CompactNowWithFocus forces immediate compaction (for /compact [focus]),
+// anchoring L1 WorkspaceLedger invariants plus an optional focus directive,
+// persisting the compaction node, and publishing EventContextCompacted.
+func (s *Session) CompactNowWithFocus(ctx context.Context, focus string) (*compaction.CompactionResult, error) {
 	lineage, err := s.Harness.Tree.Lineage(s.Harness.Tree.ActiveLeaf())
 	if err != nil {
 		return nil, err
 	}
 	msgs := reconstructMessages(lineage)
 	pinned := s.workspaceInvariants()
+	cleanFocus := strings.TrimSpace(focus)
+	if cleanFocus != "" {
+		pinned = append(pinned, compaction.Invariant{
+			Kind:   "compaction_focus",
+			Value:  cleanFocus,
+			Source: "user",
+		})
+	}
 
 	keep := 4
 	if len(msgs) <= keep {
@@ -1407,6 +1758,7 @@ func (s *Session) CompactNow(ctx context.Context) (*compaction.CompactionResult,
 		KeepRecent:   keep,
 		Summarizer:   compaction.DefaultScientificSummarizer,
 		HandoffModel: s.Config.SummarizerModel,
+		Focus:        cleanFocus,
 	})
 	out, err := comp.Compact(ctx, msgs, pinned)
 	if err != nil {
@@ -1426,12 +1778,16 @@ func (s *Session) CompactNow(ctx context.Context) (*compaction.CompactionResult,
 	if compContent == "" {
 		compContent = fmt.Sprintf("[Compacted %d message(s)]", out.SummarizedCount)
 	}
+	label := "manual-compact"
+	if cleanFocus != "" {
+		label = "manual-compact: " + truncateRunes(cleanFocus, 40)
+	}
 	if _, err := s.Harness.Tree.Append(tx.SessionEntry{
 		Kind:       "compaction",
 		Role:       "system",
 		Content:    compContent,
 		Invariants: invLines,
-		Label:      "manual-compact",
+		Label:      label,
 		DocHash:    s.docHash(),
 	}); err != nil {
 		return nil, err
@@ -1643,12 +1999,147 @@ func (s *Session) Branch(fromEntryID, label string) (string, error) {
 	return s.Harness.Tree.Branch(fromEntryID, label)
 }
 
+// ListBranches returns every reachable leaf tip in the SessionTree so UI can
+// display and switch between sibling branches.
+func (s *Session) ListBranches() []tx.BranchLeaf {
+	if s == nil || s.Harness == nil || s.Harness.Tree == nil {
+		return nil
+	}
+	return s.Harness.Tree.ListLeaves()
+}
+
+// ClearHistory starts a fresh root branch in SessionTree and clears pending
+// approvals, steering/follow-up queues, and prefix state so /clear resets the
+// LLM conversation context cleanly while preserving prior history as a sibling
+// branch in JSONL.
+func (s *Session) ClearHistory(ctx context.Context) error {
+	_ = ctx
+	if s == nil || s.Harness == nil || s.Harness.Tree == nil {
+		return nil
+	}
+	if s.Harness.Tree.ActiveLeaf() != "" {
+		if _, err := s.Harness.Tree.ResetRoot("clear"); err != nil {
+			return err
+		}
+	}
+	s.mu.Lock()
+	s.pending = nil
+	s.lastReminderHash = ""
+	s.toolClearedThrough = -1
+	s.mu.Unlock()
+	deleteLoopCheckpoint(s.Config.VaultRoot, s.Config.SessionID)
+	if s.Harness.Steering != nil {
+		_ = s.Harness.Steering.Drain()
+	}
+	if s.Harness.FollowUp != nil {
+		for {
+			if _, ok := s.Harness.FollowUp.Pop(); !ok {
+				break
+			}
+		}
+	}
+	if s.Harness.Budget != nil {
+		s.Harness.Budget.ResetTurnSteps()
+	}
+	s.prefixGuard.AdvanceEpoch("clear")
+	return nil
+}
+
+// GenerateAutoTitle derives a concise session title for the current session
+// using SummarizerModel/Model with a fast deterministic local fallback, and
+// persists it with titleSource="auto" (never overwriting an existing "user" title).
+func (s *Session) GenerateAutoTitle(ctx context.Context, userPrompt, assistantReply string) (string, error) {
+	if s == nil {
+		return "", errors.New("session is nil")
+	}
+	sessionsDir := filepath.Join(s.Config.VaultRoot, ".asterlab", "sessions")
+	existingTitle, existingSource, _, _ := tx.ReadSessionMeta(sessionsDir, s.Config.SessionID)
+	if existingSource == "user" && strings.TrimSpace(existingTitle) != "" {
+		return existingTitle, nil
+	}
+
+	title := ""
+	titleModel := s.Config.SummarizerModel
+	if titleModel == nil {
+		titleModel = s.Config.Model
+	}
+	if titleModel != nil && (strings.TrimSpace(userPrompt) != "" || strings.TrimSpace(assistantReply) != "") {
+		tctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		defer cancel()
+		cleanUser := truncateRunes(FormatDisplayTextWithRefs(userPrompt), 400)
+		cleanReply := truncateRunes(StripSystemReminders(assistantReply), 400)
+		prompt := []*schema.Message{
+			schema.SystemMessage("Generate a concise session title (6-24 characters in Chinese or 3-7 words in English, matching the user's language). Output ONLY the plain title text with no quotes, markdown, or trailing punctuation."),
+			schema.UserMessage("User: " + cleanUser + "\nAssistant: " + cleanReply),
+		}
+		if reply, err := titleModel.Generate(tctx, prompt); err == nil && reply != nil {
+			title = sanitizeAutoTitle(reply.Content)
+		}
+	}
+	if title == "" {
+		title = fallbackAutoTitle(userPrompt, assistantReply, s.Config.SessionID)
+	}
+	if s.Config.VaultRoot != "" && s.Config.SessionID != "" {
+		if err := RenameSession(sessionsDir, s.Config.SessionID, title, "auto"); err != nil {
+			return title, err
+		}
+	}
+	return title, nil
+}
+
+func sanitizeAutoTitle(raw string) string {
+	s := model.StripThinkTags(raw)
+	for _, line := range strings.Split(s, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		line = strings.TrimLeft(line, "#-*•> ")
+		line = strings.Trim(line, `"'`+"`“”‘’《》【】")
+		line = strings.TrimRight(line, "。.!！?？:：;；")
+		line = strings.Join(strings.Fields(line), " ")
+		if line != "" {
+			return truncateRunes(line, 40)
+		}
+	}
+	return ""
+}
+
+func fallbackAutoTitle(userPrompt, assistantReply, sessionID string) string {
+	for _, raw := range []string{userPrompt, assistantReply} {
+		clean := FormatDisplayTextWithRefs(raw)
+		clean = strings.Join(strings.Fields(clean), " ")
+		if clean == "" {
+			continue
+		}
+		// Prefer first clause/sentence if concise.
+		for _, sep := range []string{"。", "！", "？", "\n", ". ", "! ", "? "} {
+			if idx := strings.Index(clean, sep); idx > 0 {
+				cand := strings.TrimSpace(clean[:idx])
+				if len([]rune(cand)) >= 4 {
+					clean = cand
+					break
+				}
+			}
+		}
+		return truncateRunes(clean, 36)
+	}
+	if strings.TrimSpace(sessionID) != "" {
+		return sessionID
+	}
+	return "新会话"
+}
+
 func (s *Session) Rewind(toEntryID string) error {
 	if err := s.Harness.Tree.Rewind(toEntryID); err != nil {
 		return err
 	}
+	s.mu.Lock()
+	s.pending = nil
 	s.lastReminderHash = ""
 	s.toolClearedThrough = -1
+	s.mu.Unlock()
+	deleteLoopCheckpoint(s.Config.VaultRoot, s.Config.SessionID)
 	s.prefixGuard.AdvanceEpoch("rewind")
 	return nil
 }
@@ -1725,6 +2216,9 @@ func buildAdvisoryReminder(ctx context.Context, svc *aci.Service, userQuery stri
 
 func (s *Session) Close() {
 	s.Cancel()
+	if s.Harness != nil && s.Harness.subagents != nil {
+		s.Harness.subagents.CancelAll()
+	}
 	s.mu.Lock()
 	s.cancelFn = nil
 	s.mu.Unlock()

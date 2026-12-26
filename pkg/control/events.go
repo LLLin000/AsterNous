@@ -25,6 +25,8 @@ const (
 	EventLedgerUpdated      EventKind = "LedgerUpdated"
 	EventDraftWidgetUpdated EventKind = "DraftWidgetUpdated"
 	EventSubagentProgress   EventKind = "SubagentProgress"
+	EventRetry              EventKind = "Retry"
+	EventSteeringDrained    EventKind = "SteeringDrained"
 )
 
 // IsControlEvent reports whether ev is a lifecycle/control event that must
@@ -43,27 +45,46 @@ func (ev HarnessEvent) IsControlEvent() bool {
 type HarnessEvent struct {
 	Kind          EventKind
 	TurnID        string
+	EntryID       string `json:"entry_id,omitempty"`      // SessionTree entry ID (TurnStarted/TurnCompleted/TurnCancelled)
+	UserEntryID   string `json:"user_entry_id,omitempty"` // SessionTree user entry ID for the current turn
 	ParentTurnID  string // SubagentProgress / delegated tool attribution
 	AgentID       string // Subagent run identifier (agent://<id>)
-	Text          string // TextDelta / ThinkingDelta / SubagentProgress payload
-	ToolName            string   // ToolStarted / ToolResult
+	Text          string // TextDelta / ThinkingDelta / SubagentProgress / Retry / SteeringDrained payload
+	ToolName            string   // ToolStarted / ToolResult / SubagentProgress
 	CallID              string   // ToolStarted / ToolResult: unique tool execution ID
 	ToolCallID          string   `json:"tool_call_id,omitempty"` // Alias matching CallID for exact parallel matching
 	ToolArgsJSON        string   // ToolResult: serialized tool input arguments (optional)
-	DurationMs          int64    `json:"duration_ms,omitempty"`           // ToolResult: execution wall time in milliseconds
+	DurationMs          int64    `json:"duration_ms,omitempty"`           // ToolResult / TurnCompleted: execution wall time in milliseconds
+	FirstTokenMs        int64    `json:"first_token_ms,omitempty"`        // TurnCompleted: time to first token in milliseconds
+	CostUSD             float64  `json:"cost_usd,omitempty"`              // TurnCompleted: estimated turn cost in USD
+	InputTokens         int      `json:"input_tokens,omitempty"`          // TurnCompleted / SubagentProgress
+	OutputTokens        int      `json:"output_tokens,omitempty"`         // TurnCompleted / SubagentProgress
+	CachedTokens        int      `json:"cached_tokens,omitempty"`         // TurnCompleted: prompt cache read tokens
+	CacheWriteTokens    int      `json:"cache_write_tokens,omitempty"`    // TurnCompleted: prompt cache write tokens
+	RetryAttempt        int      `json:"retry_attempt,omitempty"`         // EventRetry: 1-based retry attempt number
+	RetryMax            int      `json:"retry_max,omitempty"`             // EventRetry: maximum retry attempts
+	RetryWaitMs         int64    `json:"retry_wait_ms,omitempty"`         // EventRetry: backoff duration before next attempt in ms
+	TaskTitle           string   `json:"task_title,omitempty"`            // SubagentProgress: subagent task title
+	StepLabel           string   `json:"step_label,omitempty"`            // SubagentProgress: current subagent step label
+	ToolStepsUsed       int      `json:"tool_steps_used,omitempty"`       // SubagentProgress: tool steps consumed so far
+	ElapsedMs           int64    `json:"elapsed_ms,omitempty"`            // SubagentProgress: elapsed wall time in ms
+	DeltaText           string   `json:"delta_text,omitempty"`            // SubagentProgress: streaming assistant text delta
+	DeltaReasoning      string   `json:"delta_reasoning,omitempty"`       // SubagentProgress: streaming thinking delta
+	Done                bool     `json:"done,omitempty"`                  // SubagentProgress: true when subagent reached terminal state
+	Cancelled           bool     `json:"cancelled,omitempty"`             // SubagentProgress / TurnCancelled: true if cancelled
 	TxCommitted         bool     `json:"tx_committed,omitempty"`          // ToolResult: true when atomic document tx committed
 	TxAffectedIDs       []string `json:"tx_affected_ids,omitempty"`       // ToolResult: module/object IDs affected by tx
 	SourceID            string   // ToolResult provenance (e.g. source://ref-xxx)
 	SourceLabel         string   // ToolResult human-readable provenance label
 	SourceURI           string   // ToolResult canonical provenance URI
-	IsError             bool     // ToolResult failed
+	IsError             bool     // ToolResult / SubagentProgress failed
 	Spilled             bool     `json:"spilled,omitempty"`               // ToolResult payload overflowed to disk
 	CompactedCount      int      `json:"compacted_count,omitempty"`       // ContextCompacted: number of messages compacted
 	PreservedInvariants []string `json:"preserved_invariants,omitempty"`  // ContextCompacted: anchored L1 invariants preserved
 	InterruptID         string   // ApprovalRequired: checkpoint/interrupt to resume
 	URI                 string   `json:"uri,omitempty"`            // ApprovalRequired: target resource URI (e.g. asterml://current, ask_user://prompt)
 	ForceApproval       bool     `json:"force_approval,omitempty"` // ApprovalRequired: irreversible/destructive op forbidding session grant
-	DiffPreview         string   // ApprovalRequired: pending diff preview
+	DiffPreview         string   // ApprovalRequired / ToolResult: diff preview
 	Error               string   // EventError / actionable tool error text
 	Timestamp           string   // RFC3339Nano; filled by Publish when empty
 	SessionID           string   // Session identifier for explicit scene/turn attribution
@@ -77,7 +98,7 @@ type HarnessEvent struct {
 	DraftPayloadJSON    string   // DraftWidgetUpdated: serialized DraftWidget JSON
 	DraftAsterML        string   // DraftWidgetUpdated: preview AsterML snippet
 	DraftCommitted      bool     // DraftWidgetUpdated: true only after explicit user/document commit
-	ToolOutput          string   // ToolResult: compact tool output summary (optional)
+	ToolOutput          string   // ToolResult / SubagentProgress: compact tool output summary (optional)
 	Artifacts           []ToolArtifact `json:"artifacts,omitempty"` // ToolResult: side-channel media/report artifacts produced by eval
 }
 

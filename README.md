@@ -44,3 +44,10 @@ AsterNous 致力于将 AsterLab 现有的 Pure-Go 科学基础设施（`asterdoc
 
 ### 3. 原始 RFC 文档（[`docs/rfc/`](./docs/rfc/)）
 - **[docs/rfc/README.md](./docs/rfc/README.md)** — AsterLab Scientific Harness RFC 原始总览（含 `01`–`05` 分卷与设计配图）
+
+---
+
+## 致谢（Acknowledgments）
+
+AsterNous 的交互人体工学与 Harness 基础设施受到多个优秀开源项目的启发，完整致谢清单请参阅 **[ACKNOWLEDGMENTS.md](./ACKNOWLEDGMENTS.md)**。
+

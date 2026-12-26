@@ -17,7 +17,9 @@ import (
 type SessionMeta struct {
 	ID           string    `json:"id"`
 	Title        string    `json:"title"`
+	TitleSource  string    `json:"title_source,omitempty"`
 	DocID        string    `json:"doc_id,omitempty"`
+	MatchSnippet string    `json:"match_snippet,omitempty"`
 	TurnCount    int       `json:"turn_count"`
 	MessageCount int       `json:"message_count,omitempty"`
 	BranchCount  int       `json:"branch_count,omitempty"`
@@ -31,9 +33,12 @@ type SessionMeta struct {
 type PendingAttachment struct {
 	ID             string
 	Name           string
+	Path           string
 	Kind           string // "image" | "pdf" | "file" | "paste"
 	MIMEType       string
 	Data           []byte
+	Width          int
+	Height         int
 	CollapsedPaste bool
 	LineCount      int
 }

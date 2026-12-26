@@ -95,6 +95,17 @@ func renderComposer(tok tokens.Tokens, store *ChatStore, cb ChatCallbacks, mobil
 		}
 	}
 
+	skipAskUser := func(ap *agent.ApprovalSpec) {
+		if ap == nil {
+			return
+		}
+		store.RecordAskUserAnswer(ap.InterruptID, "", true)
+		if cb.OnApprove != nil {
+			cb.OnApprove(ap.InterruptID, false)
+		}
+		store.ClearApproval(ap.InterruptID)
+	}
+
 	send := func() {
 		txt := strings.TrimSpace(store.Input.Peek())
 		hasAtts := len(store.AttachmentChips.Peek()) > 0
@@ -109,6 +120,10 @@ func renderComposer(tok tokens.Tokens, store *ChatStore, cb ChatCallbacks, mobil
 		// Answer ask_user directly or deny-and-steer when an approval is pending.
 		if ap := pendingApprovalPeek(); ap != nil && txt != "" {
 			if ap.URI == askUserPromptURI {
+				if !askUserAllowsFreeform(ap.DiffPreview) {
+					return
+				}
+				store.RecordAskUserAnswer(ap.InterruptID, txt, false)
 				if store.Hooks.OnAnswerAskUser != nil {
 					store.Hooks.OnAnswerAskUser(ap.InterruptID, txt)
 				} else {
@@ -154,6 +169,11 @@ func renderComposer(tok tokens.Tokens, store *ChatStore, cb ChatCallbacks, mobil
 		}
 	}
 
+	askFreeformHidden := ui.NewMemo(func() bool {
+		st := activeApproval.Get()
+		return st.has && st.spec.URI == askUserPromptURI && !askUserAllowsFreeform(st.spec.DiffPreview)
+	})
+
 	return ui.Column().Style(
 		s.Width(s.Fill),
 		s.Gap(float32(tok.Spacing4)),
@@ -183,6 +203,15 @@ func renderComposer(tok tokens.Tokens, store *ChatStore, cb ChatCallbacks, mobil
 			s.Gap(0),
 			s.Overflow(s.Clip),
 		)
+		composerBox.OnShortcut(0, ui.KeyEscape, func() {
+			if store.SlashOpen != nil && store.SlashOpen.Peek() {
+				store.SlashOpen.Set(false)
+				return
+			}
+			if ap := pendingApprovalPeek(); ap != nil && ap.URI == askUserPromptURI {
+				skipAskUser(ap)
+			}
+		})
 
 		composerBox.Children(func() {
 			// 1px -> 2px Top-Edge Real-Window Context Meter (NO hardcoded 128000!).
@@ -201,70 +230,85 @@ func renderComposer(tok tokens.Tokens, store *ChatStore, cb ChatCallbacks, mobil
 					renderComposerAttachments(tok, store)
 				})
 
-				var ta *ui.TextAreaElement
-				ta = ui.TextArea(store.Input).
-					Lines(1, 8).
-					Placeholder(func() string {
-						if st := activeApproval.Get(); st.has {
-							if st.spec.URI == askUserPromptURI {
-								return "或直接输入自定义回复…"
+				ui.Show(func() bool { return !askFreeformHidden.Get() }, func() {
+					var ta *ui.TextAreaElement
+					ta = ui.TextArea(store.Input).
+						Lines(1, 8).
+						Placeholder(func() string {
+							if st := activeApproval.Get(); st.has {
+								if st.spec.URI == askUserPromptURI {
+									return "或直接输入自定义回复…"
+								}
+								return "输入修改意见将拒绝并引导重写…"
 							}
-							return "输入修改意见将拒绝并引导重写…"
-						}
-						if store.LearnedHints != nil && store.LearnedHints.Get()["slash"] < 3 {
-							return "输入实验指令，或键入 / 使用命令、@ 切换用途…"
-						}
-						if isMobile() {
-							return "输入实验设计、配液或分析问题…"
-						}
-						return "输入实验设计、配液或文献指令…"
-					}).
-					OnChange(func() {
-						syncSlashAutocomplete(store, store.Input.Peek())
-					}).
-					OnPaste(func(text string) bool {
-						collapsed, _ := store.PasteMaybeCollapse(text)
-						return collapsed
-					}).
-					OnSubmit(send).
-					OnTextKey(func(k ui.TextKey) bool {
-						if k.Key == ui.KeyEscape && store.SlashOpen != nil && store.SlashOpen.Peek() {
-							store.SlashOpen.Set(false)
+							if store.LearnedHints != nil && store.LearnedHints.Get()["slash"] < 3 {
+								return "输入实验指令，或键入 / 使用命令、@ 切换用途…"
+							}
+							if isMobile() {
+								return "输入实验设计、配液或分析问题…"
+							}
+							return "输入实验设计、配液或文献指令…"
+						}).
+						OnChange(func() {
+							syncSlashAutocomplete(store, store.Input.Peek())
+						}).
+						OnPaste(func(text string) bool {
+							collapsed, _ := store.PasteMaybeCollapse(text)
+							return collapsed
+						}).
+						OnSubmit(send).
+						OnTextKey(func(k ui.TextKey) bool {
+							if k.Key == ui.KeyEscape {
+								if store.SlashOpen != nil && store.SlashOpen.Peek() {
+									store.SlashOpen.Set(false)
+									return true
+								}
+								if ap := pendingApprovalPeek(); ap != nil && ap.URI == askUserPromptURI {
+									skipAskUser(ap)
+									return true
+								}
+								return false
+							}
+							if k.Key != ui.KeyEnter {
+								return false
+							}
+							if ta != nil && ta.Composing() {
+								return false
+							}
+							if k.Mods == ui.Ctrl && store.Streaming.Peek() {
+								queueFollowUp()
+								return true
+							}
+							if k.Mods != 0 {
+								return false
+							}
+							send()
 							return true
-						}
-						if k.Key != ui.KeyEnter {
-							return false
-						}
-						if ta != nil && ta.Composing() {
-							return false
-						}
-						if k.Mods == ui.Ctrl && store.Streaming.Peek() {
-							queueFollowUp()
-							return true
-						}
-						if k.Mods != 0 {
-							return false
-						}
-						send()
-						return true
-					})
-				ta.Label("实验指令输入")
-				ta.Style(
-					s.Width(s.Fill),
-					s.Dynamic(func() s.Attr {
-						inputMinH := float32(tok.Spacing32) + float32(tok.Spacing4)
-						if isMobile() {
-							inputMinH = hitMin()
-						}
-						return s.MinHeight(inputMinH)
-					}),
-					s.Padding(float32(tok.Spacing4), float32(tok.Spacing4)),
-					s.Background(s.Transparent),
-					s.BorderWidth(0),
-					s.FontSize(float32(tok.TextBody)),
-					s.TextColor(tok.Text),
-					s.PlaceholderColor(tok.TextPlaceholder),
-				)
+						})
+					ta.Label("实验指令输入")
+					ta.Style(
+						s.Width(s.Fill),
+						s.Dynamic(func() s.Attr {
+							inputMinH := float32(tok.Spacing32) + float32(tok.Spacing4)
+							if isMobile() {
+								inputMinH = hitMin()
+							}
+							return s.MinHeight(inputMinH)
+						}),
+						s.Padding(float32(tok.Spacing4), float32(tok.Spacing4)),
+						s.Background(s.Transparent),
+						s.BorderWidth(0),
+						s.FontSize(float32(tok.TextBody)),
+						s.TextColor(tok.Text),
+						s.PlaceholderColor(tok.TextPlaceholder),
+					)
+				}, func() {
+					ui.Text("请从上方选项中选择（按 Esc 可跳过）").Style(
+						s.FontSize(float32(tok.TextMeta)),
+						s.TextColor(tok.TextPlaceholder),
+						s.Padding(float32(tok.Spacing4), float32(tok.Spacing4)),
+					)
+				})
 
 				ui.Row().Style(
 					s.Width(s.Fill),
@@ -378,6 +422,64 @@ func parseAskUserPrompt(raw string) askUserPromptSpec {
 	return p
 }
 
+func askUserAllowsFreeform(raw string) bool {
+	p := parseAskUserPrompt(raw)
+	if p.AllowFreeform != nil {
+		return *p.AllowFreeform
+	}
+	return true
+}
+
+func humanApprovalTargetZH(rawURI string) string {
+	u := strings.TrimSpace(rawURI)
+	if u == "" {
+		return ""
+	}
+	low := strings.ToLower(u)
+	switch {
+	case strings.HasPrefix(low, "asterml://"):
+		return "当前实验文档"
+	case strings.HasPrefix(low, "vault://"):
+		rel := strings.TrimPrefix(strings.TrimPrefix(u[len("vault://"):], "file/"), "/")
+		if rel == "" || rel == "files" || rel == "index" {
+			return "工作区文件"
+		}
+		return "实验文件 · " + rel
+	case strings.HasPrefix(low, "vivarium://"):
+		rest := strings.TrimLeft(u[len("vivarium://"):], "/")
+		rest = strings.TrimPrefix(rest, "cage/")
+		rest = strings.TrimPrefix(rest, "cages/")
+		if rest == "" || rest == "cages" {
+			return "动物房记录"
+		}
+		return "动物笼位 · " + rest
+	case strings.HasPrefix(low, "pantry://"):
+		rest := strings.TrimLeft(u[len("pantry://"):], "/")
+		rest = strings.TrimPrefix(rest, "item/")
+		rest = strings.TrimPrefix(rest, "items/")
+		rest = strings.TrimPrefix(rest, "box/")
+		rest = strings.TrimPrefix(rest, "boxes/")
+		if rest == "" || rest == "items" || rest == "boxes" {
+			return "储藏室库存"
+		}
+		return "储藏室 · " + rest
+	case strings.HasPrefix(low, "run://"):
+		return "实验执行记录"
+	case strings.HasPrefix(low, "calendar://"):
+		return "实验日程"
+	case strings.HasPrefix(low, "gallery://"):
+		return "实验图库"
+	case strings.HasPrefix(low, "krt://"):
+		return "关键资源表"
+	case strings.HasPrefix(low, "cfg://"):
+		return "工作区配置"
+	case strings.HasPrefix(low, "eval://"):
+		return "脚本执行"
+	default:
+		return u
+	}
+}
+
 func renderComposerActionDock(
 	tok tokens.Tokens,
 	store *ChatStore,
@@ -472,6 +574,15 @@ func renderComposerApprovalDock(
 					s.Ellipsis("…"),
 					s.MinWidth(0),
 				)
+			} else if forced {
+				components.IconBoxSized(lucide.ShieldAlert(), tok.IconSm, tok.WarningText)
+				ui.Text("不可逆操作 · 需手动确认").Style(
+					s.FontSize(float32(tok.TextMeta)),
+					s.FontWeight(s.Semibold),
+					s.TextColor(tok.WarningText),
+					s.SingleLine(true),
+					s.NoShrink(true),
+				)
 			} else {
 				components.IconBoxSized(lucide.FileDiff(), tok.IconSm, tok.TextMuted)
 				ui.Text("等待确认").Style(
@@ -482,7 +593,7 @@ func renderComposerApprovalDock(
 					s.NoShrink(true),
 				)
 			}
-			if uri := strings.TrimSpace(sp.URI); uri != "" {
+			if targetLabel := humanApprovalTargetZH(sp.URI); targetLabel != "" {
 				ui.Box().Style(
 					s.Padding(0, float32(tok.Spacing8)),
 					s.MinHeight(float32(tok.Spacing20)),
@@ -495,7 +606,7 @@ func renderComposerApprovalDock(
 					s.Shrink(1),
 					s.MinWidth(0),
 				).Children(func() {
-					ui.Text(uri).Style(
+					ui.Text(targetLabel).Style(
 						s.FontSize(float32(tok.TextMeta)),
 						s.TextColor(tok.TextMuted),
 						s.SingleLine(true),
@@ -559,6 +670,7 @@ func renderComposerAskUserDock(
 		if ans == "" {
 			return
 		}
+		store.RecordAskUserAnswer(sp.InterruptID, ans, false)
 		if store.Hooks.OnAnswerAskUser != nil {
 			store.Hooks.OnAnswerAskUser(sp.InterruptID, ans)
 			return
@@ -570,6 +682,7 @@ func renderComposerAskUserDock(
 	}
 
 	onSkip := func() {
+		store.RecordAskUserAnswer(sp.InterruptID, "", true)
 		if cb.OnApprove != nil {
 			cb.OnApprove(sp.InterruptID, false)
 		}

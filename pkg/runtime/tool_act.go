@@ -101,7 +101,7 @@ func buildDefaultActionRegistry() *ActionRegistry {
 			WriteTier:     WriteTierApproval,
 			ForceApproval: true,
 			TargetHint:    "vivarium://cage/<id> or vivarium://cage/<id>/animals/<slice>",
-			ParamsHint:    "date, count, sex, animal_ids, reason, notes",
+			ParamsHint:    "date, count (int, default 1), sex, animal_ids ([string] or string), reason, notes",
 		},
 		{
 			Action:      "vivarium.apply_template",
@@ -181,10 +181,10 @@ func buildDefaultActionRegistry() *ActionRegistry {
 		{
 			Action:      "pantry.discard",
 			Domain:      "pantry",
-			Description: "Discard expired or compromised stock and record disposal in ledger",
+			Description: "Discard expired or compromised stock (partial when qty is specified, full otherwise) and record disposal in ledger",
 			WriteTier:   WriteTierApproval,
 			TargetHint:  "pantry://item/<id> or pantry://items/<id1,id2>",
-			ParamsHint:  "qty, reason, operator",
+			ParamsHint:  "qty (optional partial discard; omit to discard all), unit, reason, operator",
 		},
 		{
 			Action:      "pantry.relocate",
@@ -267,7 +267,7 @@ func buildDefaultActionRegistry() *ActionRegistry {
 			Description: "Schedule a new experiment or lab calendar event on a date",
 			WriteTier:   WriteTierApproval,
 			TargetHint:  "calendar://events or calendar://date/<YYYY-MM-DD>",
-			ParamsHint:  "date, title, domain, kind, experiment_ref, notes",
+			ParamsHint:  "date, title, start_time, folder, domain, kind, experiment_ref, notes",
 		},
 		{
 			Action:      "calendar.reschedule",
@@ -298,10 +298,10 @@ func buildDefaultActionRegistry() *ActionRegistry {
 		{
 			Action:      "gallery.update",
 			Domain:      "gallery",
-			Description: "Update photo sidecar metadata (caption, tags, channel, scale, group, ref_doc)",
+			Description: "Update photo sidecar metadata (caption, tags, bucket, group, ref_doc, experiment/step/timepoint, pick_status)",
 			WriteTier:   WriteTierApproval,
 			TargetHint:  "gallery://photo/<id>",
-			ParamsHint:  "caption, tags, channel, scale_bar, group, ref_doc, rating, notes",
+			ParamsHint:  "caption, tags, add_tags, remove_tags, bucket, group (or sample_key), ref_doc, experiment_id, step_id, timepoint, pick_status, notes",
 		},
 		{
 			Action:      "gallery.batch_update",
@@ -343,7 +343,7 @@ func buildDefaultActionRegistry() *ActionRegistry {
 			Description: "Delete a row from the Key Resources Table",
 			WriteTier:   WriteTierApproval,
 			TargetHint:  "krt://row/<id>",
-			ParamsHint:  "reason",
+			ParamsHint:  "row_id (or pantry_id), reason",
 		},
 		{
 			Action:      "krt.sync_pantry",
@@ -351,7 +351,7 @@ func buildDefaultActionRegistry() *ActionRegistry {
 			Description: "Sync verified KRT identifiers/catalog/lot fields back to pantry inventory",
 			WriteTier:   WriteTierApproval,
 			TargetHint:  "krt://rows",
-			ParamsHint:  "row_ids, dry_run",
+			ParamsHint:  "row_ids (optional [string] subset), dry_run (bool)",
 		},
 		{
 			Action:      "krt.export",
@@ -366,10 +366,10 @@ func buildDefaultActionRegistry() *ActionRegistry {
 		{
 			Action:      "timer.start",
 			Domain:      "timer",
-			Description: "Start a benchtop or step countdown timer",
+			Description: "Start a benchtop or segmented step countdown timer (separating hands_on vs incubation)",
 			WriteTier:   WriteTierAuto,
 			TargetHint:  "timer://timer/<id> or timer://bench",
-			ParamsHint:  "label, duration_sec, minutes",
+			ParamsHint:  "label, duration_sec, minutes, steps ([{title, minutes, duration_sec, kind: \"hands_on\"|\"incubation\", temp}])",
 		},
 		{
 			Action:      "timer.pause",
@@ -411,7 +411,7 @@ func buildDefaultActionRegistry() *ActionRegistry {
 			Description: "Check or uncheck a benchtop step or checklist item in Run mode",
 			WriteTier:   WriteTierAuto,
 			TargetHint:  "run://current or run://step/<id>",
-			ParamsHint:  "step_id, item_index, checked, note",
+			ParamsHint:  "module_id (or step_id), item_id (or item_index), done (or checked, bool), note",
 		},
 		{
 			Action:      "run.actual",
@@ -419,15 +419,15 @@ func buildDefaultActionRegistry() *ActionRegistry {
 			Description: "Record an actual measured parameter or deviation during benchtop execution",
 			WriteTier:   WriteTierApproval,
 			TargetHint:  "run://current or run://step/<id>",
-			ParamsHint:  "module_id, param, actual_value, unit, note",
+			ParamsHint:  "module_id, key (or param), actual (or actual_value), unit, note",
 		},
 		{
 			Action:      "run.exclude_wells",
 			Domain:      "run",
-			Description: "Exclude contaminated or outlier wells from a plate readout with audit reason",
+			Description: "Exclude (or un-exclude) contaminated or outlier wells from a plate readout with audit reason",
 			WriteTier:   WriteTierApproval,
 			TargetHint:  "run://current",
-			ParamsHint:  "plate_id, wells, reason",
+			ParamsHint:  "plate_id (or module_id), wells ([string]), excluded (bool, default true), reason",
 		},
 		{
 			Action:        "run.unblind",

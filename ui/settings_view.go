@@ -373,9 +373,9 @@ func renderSectionBody(tok tokens.Tokens, store *ChatStore, sec SettingsSection,
 				title string
 				desc  string
 			}{
-				{asternous.ApprovalAutoEdit, "工作目录完全权限 (auto-edit)", "默认无审批：工作目录内日常操作直接执行，保留不可逆破坏操作与实验执行只读保护"},
-				{asternous.ApprovalSessionSmart, "本会话记忆 (session-smart)", "首次写入确认一次，本会话内同类操作自动放行"},
-				{asternous.ApprovalAskEveryTime, "逐项确认 (ask-every-time)", "每次文档修改均弹出 500ms 延迟保护的确认卡"},
+				{asternous.ApprovalAutoEdit, "默认直接执行（推荐）", "工作目录内日常修改直接生效，保留不可逆破坏操作确认与执行模式只读保护"},
+				{asternous.ApprovalSessionSmart, "按类记住一次", "每类操作首次写入前确认一次，本会话内同类操作自动放行"},
+				{asternous.ApprovalAskEveryTime, "每次操作前确认", "每次修改实验文档或工作区数据前均弹出确认卡片"},
 			}
 			for i, tr := range tiers {
 				if i > 0 {

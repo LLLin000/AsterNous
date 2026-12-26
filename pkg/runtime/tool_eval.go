@@ -11,6 +11,7 @@ import (
 	"runtime"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/cloudwego/eino/schema"
@@ -59,7 +60,7 @@ type evalRequest struct {
 }
 
 func evalToolInfo(policy EvalPolicy) *schema.ToolInfo {
-	desc := "Execute scientific calculations, data analysis, CSV/plate processing, plotting (SVG/PNG), or standalone HTML interactive outputs. On desktop, runs native Python/R/Shell under ApprovalMode and falls back seamlessly to embedded pure-Go JavaScript when Python is unavailable. On mobile, runs embedded pure-Go ES6 JavaScript."
+	desc := "Execute scientific calculations, data analysis, CSV/plate processing, plotting (SVG/PNG), or standalone HTML interactive outputs. On desktop, runs native Python/R/Shell under ApprovalMode and falls back seamlessly to embedded pure-Go JavaScript when Python is unavailable. On mobile, runs embedded pure-Go ES6 JavaScript. Any PNG/SVG/PDF/HTML/CSV files saved in the working directory are returned in artifacts[] and auto-rendered inline in chat — do NOT re-embed them with Markdown ![](...) links."
 	rtDesc := "Execution runtime: 'auto' (default: native python if installed, else embedded js) | 'python' | 'r' | 'shell' | 'js'"
 	if policy.MobileMode {
 		desc = "Execute lightweight scientific calculations, unit conversions, dilution math, and CSV/JSON data analysis in the embedded pure-Go ES6 JavaScript sandbox."
@@ -99,6 +100,9 @@ func buildEvalTool(cfg HarnessConfig) LoopTool {
 			if resolvedRT == "js" {
 				out, runErr := runEmbeddedJS(ctx, req, cfg.VaultRoot, policy, usedFallback)
 				if runErr != nil {
+					if snippet := extractEvalStdoutSnippet("eval", out); snippet != "" {
+						return nil, fmt.Errorf("%w\nstdout:\n%s", runErr, snippet)
+					}
 					return nil, runErr
 				}
 				return &PendingWrite{
@@ -262,6 +266,7 @@ func runEmbeddedJS(ctx context.Context, req evalRequest, vaultRoot string, polic
 
 	timeout := clampEmbeddedJSTimeout(req.TimeoutSec)
 	done := make(chan struct{})
+	var timedOut atomic.Bool
 	go func() {
 		timer := time.NewTimer(timeout)
 		defer timer.Stop()
@@ -270,6 +275,7 @@ func runEmbeddedJS(ctx context.Context, req evalRequest, vaultRoot string, polic
 		case <-ctx.Done():
 			vm.Interrupt("context canceled")
 		case <-timer.C:
+			timedOut.Store(true)
 			vm.Interrupt("execution timeout exceeded")
 		}
 	}()
@@ -292,6 +298,9 @@ func runEmbeddedJS(ctx context.Context, req evalRequest, vaultRoot string, polic
 	}
 	b, _ := json.Marshal(res)
 	if err != nil {
+		if timedOut.Load() {
+			return string(b), codedErr("EVAL_TIMEOUT", fmt.Sprintf("embedded JS execution timed out after %v", timeout), "increase timeout_sec (up to 120) or optimize loops/computation and retry")
+		}
 		return string(b), codedErr("EVAL_JS_ERROR", res.Stderr, "check JavaScript syntax or runtime exception and retry")
 	}
 	return string(b), nil
@@ -362,6 +371,9 @@ func runNativeEval(ctx context.Context, req evalRequest, rt, vaultRoot string, p
 	}
 	b, _ := json.Marshal(res)
 	if runErr != nil {
+		if runCtx.Err() == context.DeadlineExceeded {
+			return string(b), codedErr("EVAL_TIMEOUT", fmt.Sprintf("%s execution timed out after %ds", rt, req.TimeoutSec), "increase timeout_sec (up to 120) or optimize the script and retry")
+		}
 		msg := strings.TrimSpace(res.Stderr)
 		if msg == "" {
 			msg = runErr.Error()

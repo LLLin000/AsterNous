@@ -20,8 +20,8 @@ import (
 
 func TestCatalogCompletenessAndLoginGroups(t *testing.T) {
 	cat := Catalog()
-	if len(cat) != 22 {
-		t.Fatalf("expected 22 provider specs (no fake gemini-oauth), got %d", len(cat))
+	if len(cat) != 23 {
+		t.Fatalf("expected 23 provider specs (including opencode-go, no fake gemini-oauth), got %d", len(cat))
 	}
 	if cat[0].ID != "deepseek" {
 		t.Fatalf("expected deepseek featured #1, got %q", cat[0].ID)
@@ -35,7 +35,7 @@ func TestCatalogCompletenessAndLoginGroups(t *testing.T) {
 		t.Fatalf("expected pure AuthAPIKey gemini with ConsoleURL, got %+v", gem)
 	}
 	mustHave := []string{
-		"deepseek", "openai-codex", "openai", "anthropic-oauth", "anthropic",
+		"deepseek", "opencode-go", "openai-codex", "openai", "anthropic-oauth", "anthropic",
 		"github-copilot", "gemini", "kimi-code", "kimi",
 		"glm-coding", "glm", "alibaba-coding", "alibaba", "volcengine",
 		"siliconflow", "minimax", "openrouter", "xai", "mistral",

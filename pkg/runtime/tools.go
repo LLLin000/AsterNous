@@ -234,13 +234,14 @@ func (t *ReadTool) sceneIRHost() (host.SceneIRHost, bool) {
 }
 
 func (t *ReadTool) Info(context.Context) (*schema.ToolInfo, error) {
+	const desc = "Unified read over sources and workspace state. Valid URI formats: asterml://current/{raw|objects|graph|schedule|assess|outline}, obj://<id>, ledger://{current|open_questions|decisions|evidence|constraints|facts}, vault://<relpath>, vault://files, vault://file/<path>, vault://index, vivarium://..., pantry://..., calendar://..., timer://..., run://..., gallery://..., krt://..., ui://..., cfg://..., cmd://{list|describe/<id>}, help://{cards|actions|uris|edit}[/<topic>], skill://index, skill://<name>, agent://..., scheme://index, reagent://..., source://search/{web|lit}?q=<query>, source://ref-xxx, doi://<doi>, pmid://<pmid>, pmc://<pmcid>, rrid://<rrid>, pubchem://<query>, mcp://..., https://..."
 	return &schema.ToolInfo{
 		Name: "read",
-		Desc: "Unified read over sources and workspace state. Valid URI formats: source://search/web?q=<query> (Exa web search), source://search/lit?q=<query> (PubMed/EuropePMC/OpenAlex), source://ref-xxx, skill://index, skill://<name>, ledger://current (or open_questions|decisions|evidence|constraints|facts), doi://<doi>, pmid://<pmid>, pmc://<pmcid>, vault://<relpath>, vault://index, asterml://current/{raw|objects|graph|schedule|assess}, scene://<id>, viz://<id>, cmd://list, calendar://..., pantry://..., vivarium://..., timer://active, mcp://..., rrid://..., pubchem://..., https://...",
+		Desc: desc,
 		ParamsOneOf: schema.NewParamsOneOfByParams(map[string]*schema.ParameterInfo{
-			"uri":     {Type: schema.String, Required: true, Desc: "Valid URI formats: source://search/web?q=<query> (Exa web search), source://search/lit?q=<query> (PubMed/EuropePMC/OpenAlex), source://ref-xxx, skill://index, skill://<name>, ledger://{current|open_questions|decisions|evidence|constraints|facts}, doi://<doi>, pmid://<pmid>, pmc://<pmcid>, vault://<relpath>, vault://index, asterml://current/{raw|objects|graph|schedule|assess}, scene://<id>, viz://<id>, cmd://{list|describe/<id>}, calendar://{today|upcoming|date/YYYY-MM-DD|range|all}, pantry://{all|low|expiring|expired|matched|search?q=...}, vivarium://{all|cages|alerts}, timer://active, mcp://..., rrid://..., pubchem://..., https://..."},
+			"uri":     {Type: schema.String, Required: true, Desc: "Valid URI formats: asterml://current/{raw|objects|graph|schedule|assess|outline}, obj://<id>, ledger://{current|open_questions|decisions|evidence|constraints|facts}, vault://<relpath>, vault://files[?<filters>], vault://file/<path>, vault://index, vivarium://{cages|cage/<id>|alerts|selection}, pantry://{items|item/<id>|boxes|box/<id>|low|expiring|expired|selection}, calendar://{events|event/<id>|today|upcoming|date/YYYY-MM-DD}, timer://{active|bench|timer/<id>}, run://{active|current|step/<id>}, gallery://{photos|photo/<id>|selection}, krt://{rows|row/<id>}, ui://state, cfg://settings, cmd://{list|describe/<id>}, help://{cards|actions|uris|edit}[/<topic>], skill://{index|<name>}, agent://<id>, scheme://index, reagent://<query>, source://search/{web|lit}?q=<query>, doi://<doi>, pmid://<pmid>, pmc://<pmcid>, rrid://<rrid>, pubchem://<query>, mcp://..., https://..."},
 			"section": {Type: schema.String, Desc: "Section heading to read within the resource"},
-			"offset":  {Type: schema.Integer, Desc: "Line/record offset"},
+			"offset":  {Type: schema.Integer, Desc: "0-based line/record offset"},
 			"limit":   {Type: schema.Integer, Desc: "Maximum lines/records to return"},
 			"query":   {Type: schema.String, Desc: "Text query filter"},
 		}),
@@ -307,6 +308,12 @@ func (t *ReadTool) InvokableRun(ctx context.Context, argsJSON string, _ ...tool.
 		return out, t.Telemetry.record("read", argsJSON, start, err)
 	}
 
+	isVaultListing := req.URI == "vault://index" ||
+		strings.HasPrefix(req.URI, "vault://index?") ||
+		req.URI == "vault://files" ||
+		strings.HasPrefix(req.URI, "vault://files?")
+	isVaultFile := strings.HasPrefix(req.URI, "vault://file/")
+
 	if strings.HasPrefix(req.URI, "cmd://") ||
 		strings.HasPrefix(req.URI, "calendar://") ||
 		strings.HasPrefix(req.URI, "pantry://") ||
@@ -318,17 +325,19 @@ func (t *ReadTool) InvokableRun(ctx context.Context, argsJSON string, _ ...tool.
 		strings.HasPrefix(req.URI, "app://") ||
 		strings.HasPrefix(req.URI, "ui://") ||
 		strings.HasPrefix(req.URI, "run://") ||
-		strings.HasPrefix(req.URI, "labguide://") ||
-		req.URI == "vault://index" ||
-		strings.HasPrefix(req.URI, "vault://index?") {
+		isVaultListing ||
+		(isVaultFile && t.Workspace != nil) {
 		var out string
 		var err error
 		if t.Workspace != nil {
 			out, err = t.Workspace.ReadWorkspace(req.URI, req.Query, req.Offset, req.Limit)
+			if err == nil && isVaultFile {
+				out = enrichVaultFileJSONWithHashlines(req.URI, out)
+			}
 		} else if strings.HasPrefix(req.URI, "cmd://") {
 			out, err = astercorehost.ReadBuiltinWorkspace("", req.URI, req.Query, req.Offset, req.Limit)
 		} else {
-			err = codedErr("WORKSPACE_UNAVAILABLE", "workspace host is not attached", "attach host.WorkspaceHost to read calendar/pantry/vivarium/timer/vault://index")
+			err = codedErr("WORKSPACE_UNAVAILABLE", "workspace host is not attached", "attach host.WorkspaceHost to read calendar/pantry/vivarium/timer/vault://files")
 		}
 		if err != nil {
 			return "", t.Telemetry.record("read", argsJSON, start, err)
@@ -344,6 +353,12 @@ func (t *ReadTool) InvokableRun(ctx context.Context, argsJSON string, _ ...tool.
 		return out, t.Telemetry.record("read", argsJSON, start, nil)
 	}
 
+	// Fallback when vault://file/<path> is invoked without WorkspaceHost attached:
+	// normalize to vault://<path> for source.Router direct file reading + Hashlines.
+	if isVaultFile {
+		req.URI = "vault://" + strings.TrimPrefix(req.URI, "vault://file/")
+	}
+
 	if strings.HasPrefix(req.URI, "scene://") || strings.HasPrefix(req.URI, "viz://") {
 		var sceneID string
 		if strings.HasPrefix(req.URI, "scene://") {
@@ -353,16 +368,16 @@ func (t *ReadTool) InvokableRun(ctx context.Context, argsJSON string, _ ...tool.
 		}
 		sceneID = strings.Trim(strings.TrimSpace(sceneID), "/")
 		if sceneID == "" {
-			return "", t.Telemetry.record("read", argsJSON, start, codedErr("INVALID_URI", fmt.Sprintf("missing scene id in %q", req.URI), "use scene://<id> or viz://<id>"))
+			return "", t.Telemetry.record("read", argsJSON, start, codedErr("INVALID_URI", fmt.Sprintf("missing scene id in %q", req.URI), "use scene://<id> or emit ```asterlab / ```svg visual cards directly (call read(\"help://cards\"))"))
 		}
 		sir, ok := t.sceneIRHost()
 		if !ok {
-			return "", t.Telemetry.record("read", argsJSON, start, codedErr("SCENE_IR_UNAVAILABLE", "host does not implement SceneIRHost", "attach an astercore host implementing host.SceneIRHost"))
+			return "", t.Telemetry.record("read", argsJSON, start, codedErr("SCENE_IR_UNAVAILABLE", "host does not implement SceneIRHost", "emit ```asterlab or ```svg visual cards directly (call read(\"help://cards\") for schemas)"))
 		}
 		out, err := sir.GetSceneIR(sceneID)
 		if err != nil {
 			if strings.Contains(err.Error(), "unknown scene_id") {
-				return "", t.Telemetry.record("read", argsJSON, start, codedErr("UNKNOWN_SCENE", err.Error(), "compose the scene first with viz(action=\"compose\")"))
+				return "", t.Telemetry.record("read", argsJSON, start, codedErr("UNKNOWN_SCENE", err.Error(), "emit a native visual card using fenced ```asterlab or ```svg blocks (call read(\"help://cards\") for schemas)"))
 			}
 			return "", t.Telemetry.record("read", argsJSON, start, err)
 		}
@@ -391,7 +406,7 @@ func (t *ReadTool) InvokableRun(ctx context.Context, argsJSON string, _ ...tool.
 					name = "current.asterml"
 				}
 				rawSrc := StripHashlinePrefixes(out)
-				_, out = FormatHashlinesWithHeader(name, rawSrc)
+				_, out = formatHashlinesRangeWithHeader(name, rawSrc, req.Offset, req.Limit)
 			}
 			return out, t.Telemetry.record("read", argsJSON, start, err)
 		}
@@ -403,7 +418,7 @@ func (t *ReadTool) InvokableRun(ctx context.Context, argsJSON string, _ ...tool.
 			if name == "" || name == "." {
 				name = "current.asterml"
 			}
-			_, out := FormatHashlinesWithHeader(name, t.Doc.Buffer)
+			_, out := formatHashlinesRangeWithHeader(name, t.Doc.Buffer, req.Offset, req.Limit)
 			return out, t.Telemetry.record("read", argsJSON, start, nil)
 		}
 		out, err := asterml.ReadURI(t.Doc.Buffer, req.URI)
@@ -435,17 +450,53 @@ func (t *ReadTool) InvokableRun(ctx context.Context, argsJSON string, _ ...tool.
 		return out, t.Telemetry.record("read", argsJSON, start, nil)
 	}
 
-	rec, err := t.Router.Read(ctx, req.URI, source.ReadOptions{
+	readOpts := source.ReadOptions{
 		Section: req.Section,
 		Offset:  req.Offset,
 		Limit:   req.Limit,
 		Query:   req.Query,
-	})
+	}
+	if isEditableTextVaultURI(req.URI) && readOpts.Limit <= 0 && readOpts.Offset == 0 && readOpts.Section == "" && readOpts.Query == "" {
+		readOpts.Limit = maxVaultHashlineBytes
+	}
+	rec, err := t.Router.Read(ctx, req.URI, readOpts)
 	if err != nil {
 		return "", t.Telemetry.record("read", argsJSON, start, err)
 	}
 	out, err := marshalReadSourceRecord(req.URI, rec)
 	return string(out), t.Telemetry.recordSource("read", argsJSON, start, rec.SourceID, rec.Title, rec.URI, err)
+}
+
+const maxVaultHashlineBytes = 65536 // 64 KB cap for non-active vault:// text files
+
+func formatHashlinesRangeWithHeader(name, content string, offset, limit int) (tag string, out string) {
+	if offset <= 0 && limit <= 0 {
+		return FormatHashlinesWithHeader(name, content)
+	}
+	tag = SnapshotTag(content)
+	hdr := "[" + strings.TrimSpace(name) + tag + "]"
+	lines, _, _ := splitLogicalLines(content)
+	if len(lines) == 0 {
+		return tag, hdr
+	}
+	start := offset
+	if start < 0 {
+		start = 0
+	}
+	if start > len(lines) {
+		start = len(lines)
+	}
+	end := len(lines)
+	if limit > 0 && start+limit < end {
+		end = start + limit
+	}
+	var b strings.Builder
+	b.WriteString(hdr)
+	for i := start; i < end; i++ {
+		b.WriteByte('\n')
+		fmt.Fprintf(&b, "%d#%s| %s", i+1, LineHash(lines[i]), lines[i])
+	}
+	return tag, b.String()
 }
 
 func isEditableTextVaultURI(uri string) bool {
@@ -461,8 +512,35 @@ func isEditableTextVaultURI(uri string) bool {
 	}
 }
 
+func enrichVaultFileJSONWithHashlines(uri, rawJSON string) string {
+	if !isEditableTextVaultURI(uri) {
+		return rawJSON
+	}
+	var obj map[string]any
+	if err := json.Unmarshal([]byte(rawJSON), &obj); err != nil || obj == nil {
+		return rawJSON
+	}
+	if _, exists := obj["hashlines"]; exists {
+		return rawJSON
+	}
+	content, ok := obj["content"].(string)
+	if !ok || content == "" || len(content) > maxVaultHashlineBytes {
+		return rawJSON
+	}
+	if trunc, _ := obj["truncated"].(bool); trunc {
+		return rawJSON
+	}
+	tag, numbered := FormatHashlines(content)
+	obj["hashline_tag"] = tag
+	obj["hashlines"] = numbered
+	if b, err := json.Marshal(obj); err == nil {
+		return string(b)
+	}
+	return rawJSON
+}
+
 func marshalReadSourceRecord(uri string, rec *source.SourceRecord) ([]byte, error) {
-	if rec == nil || rec.Truncated || rec.Content == "" || len(rec.Content) > 8192 || !isEditableTextVaultURI(uri) {
+	if rec == nil || rec.Truncated || rec.Content == "" || len(rec.Content) > maxVaultHashlineBytes || !isEditableTextVaultURI(uri) {
 		return json.Marshal(rec)
 	}
 	tag, numbered := FormatHashlines(rec.Content)

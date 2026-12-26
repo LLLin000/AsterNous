@@ -469,6 +469,7 @@ func (r *Registry) ProfileFor(dialect Dialect, modelID string) ModelProfile {
 	if m, ok := r.GetModel(modelID); ok {
 		if m.ContextWindow > 0 {
 			prof.ContextWindow = m.ContextWindow
+			prof.CompactThresholdTokens = 0
 			if prof.ContextWindow >= 1_000_000 {
 				if prof.CompactThresholdRatio > 0.69 {
 					prof.CompactThresholdRatio = 0.69

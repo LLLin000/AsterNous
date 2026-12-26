@@ -270,8 +270,8 @@ func TestAudit59_EvalMobileMode_And_MediaStripProjection(t *testing.T) {
 		t.Fatalf("click media strip chip failed: %v", err)
 	}
 	tt.Frame()
-	if openedCitation.URI != "vault://figures/ic50.png" {
-		t.Fatalf("expected clicked media strip URI vault://figures/ic50.png, got %+v", openedCitation)
+	if openedCitation.URI != "gallery://file/figures/ic50.png" {
+		t.Fatalf("expected clicked media strip fallback URI gallery://file/figures/ic50.png, got %+v", openedCitation)
 	}
 }
 

@@ -107,6 +107,12 @@ func (s *ChatStore) ApplyEvent(ev control.HarnessEvent) {
 		s.applyContextCompactedLocked(ev)
 		return
 	}
+	// Delegated subagents share the parent EventBus for tracing/observability;
+	// only project EventSubagentProgress into the parent UI so child turn/tool
+	// events never spawn ghost assistant turns or flip parent Streaming=false.
+	if ev.Kind != control.EventSubagentProgress && (strings.TrimSpace(ev.AgentID) != "" || strings.TrimSpace(ev.ParentTurnID) != "") {
+		return
+	}
 
 	turnID := ev.TurnID
 	if ev.Kind == control.EventSubagentProgress && ev.ParentTurnID != "" {
@@ -125,6 +131,13 @@ func (s *ChatStore) ApplyEvent(ev control.HarnessEvent) {
 	ext := s.ensureTurnExtLocked(tm.ID)
 
 	switch ev.Kind {
+	case control.EventTurnStarted:
+		s.Streaming.Set(true)
+		tm.Done.Set(false)
+		if tm.Status.Peek() == agent.StatusWaiting {
+			tm.Status.Set(agent.StatusRunning)
+		}
+
 	case control.EventTextDelta:
 		if ext.ThinkingMs.Peek() == 0 && strings.TrimSpace(tm.Thinking.Peek()) != "" && !ext.StartedAt.IsZero() {
 			ext.ThinkingMs.Set(time.Since(ext.StartedAt).Milliseconds())
@@ -215,6 +228,7 @@ func (s *ChatStore) ApplyEvent(ev control.HarnessEvent) {
 			ToolName:      ev.ToolName,
 			DurationMs:    ev.DurationMs,
 			Output:        ev.ToolOutput,
+			DiffPreview:   ev.DiffPreview,
 			Spilled:       ev.Spilled,
 			TxCommitted:   ev.TxCommitted,
 			TxAffectedIDs: append([]string(nil), ev.TxAffectedIDs...),
@@ -227,6 +241,19 @@ func (s *ChatStore) ApplyEvent(ev control.HarnessEvent) {
 				ext.TxSummary.Set(fmt.Sprintf("已写入 %d 个模块 · SciGraph 无异常", n))
 			} else {
 				ext.TxSummary.Set("已写入文档 · SciGraph 无异常")
+			}
+		}
+		if !ev.IsError && strings.TrimSpace(ev.DiffPreview) != "" && (ev.TxCommitted || strings.EqualFold(strings.TrimSpace(ev.ToolName), "edit")) {
+			if ext.TxDiff != nil {
+				prev := strings.TrimSpace(ext.TxDiff.Peek())
+				if prev == "" {
+					ext.TxDiff.Set(strings.TrimSpace(ev.DiffPreview))
+				} else {
+					ext.TxDiff.Set(prev + "\n\n" + strings.TrimSpace(ev.DiffPreview))
+				}
+			}
+			if strings.TrimSpace(ext.TxSummary.Peek()) == "" {
+				ext.TxSummary.Set("已写入变更")
 			}
 		}
 		if !ev.IsError && ext.Artifacts != nil {

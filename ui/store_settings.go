@@ -216,10 +216,13 @@ func (s *ChatStore) IsProviderAuthenticated(providerID string) bool {
 			return c.Token() != "" || c.Kind == "custom" && c.BaseURL != ""
 		}
 	}
-	if s.APIKey() != "" {
+	if s.APIKey() != "" && (pid != model.OpenCodeGoProviderID || s.AuthStore() == nil) {
 		st := s.Settings.Peek()
-		if spec, ok := auth.LookupProvider(pid); ok && spec.Dialect == st.Dialect && (spec.DefaultBaseURL == "" || strings.EqualFold(strings.TrimRight(spec.DefaultBaseURL, "/"), strings.TrimRight(st.BaseURL, "/"))) {
-			return true
+		if spec, ok := auth.LookupProvider(pid); ok {
+			baseMatch := spec.DefaultBaseURL != "" && strings.EqualFold(strings.TrimRight(spec.DefaultBaseURL, "/"), strings.TrimRight(st.BaseURL, "/"))
+			if baseMatch || (spec.DefaultBaseURL == "" && spec.Dialect == st.Dialect) {
+				return true
+			}
 		}
 	}
 	return false
@@ -307,21 +310,26 @@ func (s *ChatStore) AdoptProviderDefaultModel(providerID string, force bool) str
 }
 
 // HasActiveAuthenticatedSelection returns true when the current model specifically
-// has a valid credential (used to decide whether post-login adopts the new provider).
+// has a valid credential in auth.Store (ignoring legacy fallback store.APIKey() so
+// completing /login for a new provider adopts its model cleanly).
 func (s *ChatStore) HasActiveAuthenticatedSelection() bool {
 	curModel := strings.TrimSpace(s.SelectedModel.Peek())
 	if curModel == "" {
 		return false
 	}
-	if s.APIKey() != "" {
-		return true
+	as := s.AuthStore()
+	if as == nil {
+		return false
 	}
 	reg := model.NewDefaultRegistry()
 	if entry, ok := reg.GetModel(curModel); ok {
 		if entry.IsLocal {
 			return false // local fallback shouldn't block adopting a newly logged-in cloud provider
 		}
-		return s.IsProviderAuthenticated(entry.ProviderID)
+		if c, ok := as.Resolve(context.Background(), entry.ProviderID); ok {
+			return c.Token() != "" || (c.Kind == "custom" && c.BaseURL != "")
+		}
+		return false
 	}
 	return false
 }

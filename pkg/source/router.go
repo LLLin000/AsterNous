@@ -427,7 +427,7 @@ func (r *Router) Read(ctx context.Context, rawURI string, opts ...ReadOptions) (
 	case "https", "http":
 		return r.readWebURL(ctx, rawURI, o)
 	default:
-		return nil, fmt.Errorf("unsupported URI scheme %q", u.Scheme)
+		return nil, fmt.Errorf(`[UNKNOWN_SCHEME] unsupported URI scheme %q | hint: call read("scheme://index") to list all supported URI schemes`, u.Scheme)
 	}
 }
 

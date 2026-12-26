@@ -334,9 +334,14 @@ func TestTernOMP_6_UltraThinSettingsNoDuplicatesAndDefaultAutoEdit(t *testing.T)
 	// Switch to 安全与确认 and verify 3-tier ApprovalMode.
 	store.SettingsPage.Set(SectionSafety)
 	tt.Frame()
-	for _, want := range []string{"工作目录完全权限 (auto-edit)", "本会话记忆 (session-smart)", "逐项确认 (ask-every-time)"} {
+	for _, want := range []string{"默认直接执行（推荐）", "按类记住一次", "每次操作前确认"} {
 		if !tt.HasText(want) {
 			t.Fatalf("expected approval tier %q in 安全与确认, texts=%v", want, tt.Texts())
+		}
+	}
+	for _, banned := range []string{"(auto-edit)", "(session-smart)", "(ask-every-time)", "500ms 延迟保护"} {
+		if tt.HasText(banned) {
+			t.Fatalf("raw engineering enum/jargon %q must not appear in 安全与确认, texts=%v", banned, tt.Texts())
 		}
 	}
 

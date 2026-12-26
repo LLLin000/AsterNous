@@ -133,7 +133,7 @@ func unifiedReadToolInfo(readTool *ReadTool) *schema.ToolInfo {
 	}
 	readInfo, _ := readTool.Info(context.Background())
 	if readInfo != nil {
-		readInfo.Desc = "Pure-URL read across AsterLab URIs: asterml://current/{raw|objects|graph|schedule|assess|outline}, obj://<id>, ledger://..., vault://..., vivarium://..., pantry://..., calendar://..., timer://..., run://..., krt://..., gallery://..., labguide://..., ui://..., cfg://..., reagent://..., help://{cards|actions|uris|edit}[/<topic>], skill://..., agent://..., scheme://index, source://search/{web|lit}?q=..., doi://, pmid://, pmc://, rrid://, pubchem://, mcp://, https://"
+		readInfo.Desc = "Pure-URL read across AsterLab URIs: asterml://current/{raw|objects|graph|schedule|assess|outline}, obj://<id>, ledger://..., vault://..., vault://files, vault://file/<path>, vivarium://..., pantry://..., calendar://..., timer://..., run://..., krt://..., gallery://..., ui://..., cfg://..., reagent://..., help://{cards|actions|uris|edit}[/<topic>], skill://..., agent://..., scheme://index, source://search/{web|lit}?q=..., doi://, pmid://, pmc://, rrid://, pubchem://, mcp://, https://"
 	}
 	return readInfo
 }
@@ -705,8 +705,22 @@ func buildUnifiedEditTool(h *ScientificHarness, et *EditTool, info *schema.ToolI
 			}
 			return commitRawEdit(et, pw)
 		},
-		DeclineWrite: func(_ context.Context, _ *PendingWrite) (string, error) {
-			return "edit_declined_by_user", nil
+		DeclineWrite: func(_ context.Context, pw *PendingWrite) (string, error) {
+			uri := ""
+			if pw != nil {
+				uri = pw.URI
+			}
+			b, _ := json.Marshal(map[string]any{
+				"ok":     false,
+				"status": "blocked",
+				"uri":    uri,
+				"error": map[string]any{
+					"code":    "DECLINED_BY_USER",
+					"message": "edit declined by user",
+					"hint":    "no changes committed; revise or ask user for guidance before retrying",
+				},
+			})
+			return string(b), nil
 		},
 	}
 }
@@ -987,7 +1001,19 @@ func RunDelegateSubagent(ctx context.Context, cfg DelegateConfig) (*DelegateOutp
 		return nil, err
 	}
 	if strings.TrimSpace(out.Text) == "" {
-		return nil, fmt.Errorf("research sub-context produced empty output")
+		emptyErr := fmt.Errorf("research sub-context produced empty output")
+		if cfg.Bus != nil {
+			cfg.Bus.Publish(control.HarnessEvent{
+				Kind:         control.EventSubagentProgress,
+				SessionID:    cfg.ParentSessionID,
+				ParentTurnID: cfg.ParentTurnID,
+				AgentID:      agentID,
+				IsError:      true,
+				Error:        emptyErr.Error(),
+				Text:         emptyErr.Error(),
+			})
+		}
+		return nil, emptyErr
 	}
 
 	result := &DelegateOutput{

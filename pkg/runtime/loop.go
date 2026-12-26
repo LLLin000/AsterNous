@@ -243,9 +243,15 @@ func runLoop(ctx context.Context, cfg LoopConfig, initialMsgs []*schema.Message,
 				resText = `{"ok":false,"status":"blocked","error":{"code":"DECLINED_BY_USER","message":"document write declined by user"}}`
 			}
 		}
-		finalText, middlewareErr := recordToolOutcome(cfg, tl.Name, resume.Pending.CallID, resume.Pending.ArgsJSON, start, resText, approve && resErr == nil && tl.MutatesDoc, resErr)
+		diffPreview := ""
+		if approve && resErr == nil && (tl.MutatesDoc || strings.EqualFold(tl.Name, "edit")) {
+			diffPreview = resume.Pending.DiffPreview
+		}
+		finalText, middlewareErr := recordToolOutcome(cfg, tl.Name, resume.Pending.CallID, resume.Pending.ArgsJSON, start, resText, approve && resErr == nil && tl.MutatesDoc, resErr, diffPreview)
 		if middlewareErr != nil {
-			finalText = fmt.Sprintf("[TOOL_ERROR] %s", middlewareErr.Error())
+			if !strings.HasPrefix(finalText, "[TOOL_ERROR]") {
+				finalText = fmt.Sprintf("[TOOL_ERROR] %s", middlewareErr.Error())
+			}
 			lastStepHadToolError = true
 		}
 		msgs = appendToolResult(cfg, msgs, resume.Pending.CallID, tl.Name, finalText)
@@ -726,7 +732,11 @@ func executeSingleTool(
 			if cErr == nil && tl.MutatesDoc {
 				outStr = attachPostEditDiagnostics(outStr, cfg.DiagnosePostEdit)
 			}
-			txt, mErr := recordToolOutcome(cfg, toolName, callID, argsJSON, start, outStr, cErr == nil && tl.MutatesDoc, cErr)
+			diffPreview := ""
+			if cErr == nil && (tl.MutatesDoc || strings.EqualFold(tl.Name, "edit")) {
+				diffPreview = pw.DiffPreview
+			}
+			txt, mErr := recordToolOutcome(cfg, toolName, callID, argsJSON, start, outStr, cErr == nil && tl.MutatesDoc, cErr, diffPreview)
 			return batchToolResult{callID: callID, toolName: toolName, content: txt}, nil, mErr != nil
 		}
 	}
@@ -762,7 +772,26 @@ func extractEvalToolArtifacts(toolName, rawOut string) []control.ToolArtifact {
 	return out
 }
 
-func recordToolOutcome(cfg LoopConfig, toolName, callID, argsJSON string, start time.Time, outStr string, txCommitted bool, err error) (string, error) {
+func extractEvalStdoutSnippet(toolName, rawOut string) string {
+	if !strings.EqualFold(strings.TrimSpace(toolName), "eval") || strings.TrimSpace(rawOut) == "" {
+		return ""
+	}
+	var res EvalResult
+	if err := json.Unmarshal([]byte(rawOut), &res); err != nil {
+		return ""
+	}
+	s := strings.TrimSpace(res.Stdout)
+	if s == "" {
+		return ""
+	}
+	const maxErrStdout = 2048
+	if len(s) > maxErrStdout {
+		s = s[:maxErrStdout] + "\n... [stdout truncated]"
+	}
+	return s
+}
+
+func recordToolOutcome(cfg LoopConfig, toolName, callID, argsJSON string, start time.Time, outStr string, txCommitted bool, err error, diffPreviews ...string) (string, error) {
 	durMs := time.Since(start).Milliseconds()
 	errCode := ""
 	if err != nil {
@@ -793,6 +822,13 @@ func recordToolOutcome(cfg LoopConfig, toolName, callID, argsJSON string, start 
 	if len(trimArgs) > 4096 {
 		trimArgs = trimArgs[:4096] + "..."
 	}
+	trimDiff := ""
+	if len(diffPreviews) > 0 {
+		trimDiff = strings.TrimSpace(diffPreviews[0])
+		if len(trimDiff) > 4096 {
+			trimDiff = trimDiff[:4096] + "\n... [diff truncated]"
+		}
+	}
 	publishLoopEvent(cfg, control.HarnessEvent{
 		Kind:         control.EventToolResult,
 		ToolName:     toolName,
@@ -801,6 +837,7 @@ func recordToolOutcome(cfg LoopConfig, toolName, callID, argsJSON string, start 
 		ToolArgsJSON: trimArgs,
 		DurationMs:   durMs,
 		TxCommitted:  txCommitted,
+		DiffPreview:  trimDiff,
 		ToolOutput:   trimOut,
 		Artifacts:    artifacts,
 		Spilled:      spilled,
@@ -849,6 +886,9 @@ func recordToolOutcome(cfg LoopConfig, toolName, callID, argsJSON string, start 
 		}
 	}
 	if finalErr != nil {
+		if stdoutSnippet := extractEvalStdoutSnippet(toolName, outStr); stdoutSnippet != "" {
+			return fmt.Sprintf("[TOOL_ERROR] %s\nstdout:\n%s", finalErr.Error(), stdoutSnippet), finalErr
+		}
 		return fmt.Sprintf("[TOOL_ERROR] %s", finalErr.Error()), finalErr
 	}
 	return outStr, nil

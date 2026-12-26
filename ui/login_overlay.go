@@ -213,6 +213,24 @@ func renderUnifiedLoginDialog(tok tokens.Tokens, store *ChatStore, cb ChatCallba
 	customDialect := ui.NewSignal(string(spec.Dialect))
 	customModel := ui.NewSignal(spec.DefaultModel)
 
+	renderUICtx := tryCurrentUIContext()
+	makePostUI := func() func(func()) {
+		ctx := tryCurrentUIContext()
+		if ctx == nil {
+			ctx = renderUICtx
+		}
+		return func(fn func()) {
+			if fn == nil {
+				return
+			}
+			if ctx != nil {
+				ctx.Post(fn)
+				return
+			}
+			fn()
+		}
+	}
+
 	var activePKCE *auth.PKCEFlow
 	var cancelDevice context.CancelFunc
 	ui.OnCleanup(func() {
@@ -258,27 +276,41 @@ func renderUnifiedLoginDialog(tok tokens.Tokens, store *ChatStore, cb ChatCallba
 		busy.Set(true)
 		errMsg.Set("")
 		stageMsg.Set("正在加密保存密钥…")
+		postUI := makePostUI()
 		go func() {
 			if err := as.SaveAPIKey(spec.ID, raw, spec.Name); err != nil {
-				errMsg.Set(err.Error())
-				busy.Set(false)
+				msg := err.Error()
+				postUI(func() {
+					errMsg.Set(msg)
+					busy.Set(false)
+				})
 				return
 			}
-			keyDraft.Set("")
-			stageMsg.Set("正在校验连接…")
+			postUI(func() {
+				keyDraft.Set("")
+				stageMsg.Set("正在校验连接…")
+			})
 			if cred, ok := as.Resolve(context.Background(), spec.ID); ok {
 				if err := auth.ValidateCredential(context.Background(), cred); err != nil {
 					as.SetStatus(spec.ID, auth.StatusInvalid, err.Error())
-					stageMsg.Set("密钥已保存（在线校验暂未通过：" + err.Error() + "）")
-					store.BumpAuthVersion()
-					store.AdoptProviderDefaultModel(spec.ID, false)
-					busy.Set(false)
-					done.Set(true)
+					msg := "密钥已保存（在线校验暂未通过：" + err.Error() + "）"
+					postUI(func() {
+						stageMsg.Set(msg)
+						store.BumpAuthVersion()
+						adopted := store.AdoptProviderDefaultModel(spec.ID, false)
+						if adopted != "" && cb.OnSelectModel != nil {
+							cb.OnSelectModel(adopted)
+						}
+						busy.Set(false)
+						done.Set(true)
+					})
 					return
 				}
 				as.SetStatus(spec.ID, auth.StatusValid, "ok")
 			}
-			finishLogin(spec.DefaultModel)
+			postUI(func() {
+				finishLogin(spec.DefaultModel)
+			})
 		}()
 	}
 
@@ -292,13 +324,16 @@ func renderUnifiedLoginDialog(tok tokens.Tokens, store *ChatStore, cb ChatCallba
 		busy.Set(true)
 		errMsg.Set("")
 		stageMsg.Set("正在启动本地回环授权…")
+		postUI := makePostUI()
 		flow, err := auth.StartPKCEFlow(context.Background(), spec, auth.PKCECallbacks{
 			OnAuthURL: func(authURL, _ string) {
-				authURLSig.Set(authURL)
+				u := authURL
+				postUI(func() { authURLSig.Set(u) })
 				_ = auth.OpenBrowser(authURL)
 			},
 			OnProgress: func(st string) {
-				stageMsg.Set(st)
+				msg := st
+				postUI(func() { stageMsg.Set(msg) })
 			},
 		})
 		if err != nil {
@@ -310,21 +345,28 @@ func renderUnifiedLoginDialog(tok tokens.Tokens, store *ChatStore, cb ChatCallba
 		go func() {
 			tokRes, err := flow.Wait(context.Background())
 			if err != nil {
-				if err != context.Canceled {
-					errMsg.Set(err.Error())
-				}
-				busy.Set(false)
+				postUI(func() {
+					if err != context.Canceled {
+						errMsg.Set(err.Error())
+					}
+					busy.Set(false)
+				})
 				return
 			}
 			if as := store.AuthStore(); as != nil {
 				if serr := as.SaveOAuth(spec.ID, tokRes, spec.DefaultBaseURL, spec.Dialect, spec.DefaultModel); serr != nil {
-					errMsg.Set(serr.Error())
-					busy.Set(false)
+					msg := serr.Error()
+					postUI(func() {
+						errMsg.Set(msg)
+						busy.Set(false)
+					})
 					return
 				}
 				as.SetStatus(spec.ID, auth.StatusValid, "oauth")
 			}
-			finishLogin(spec.DefaultModel)
+			postUI(func() {
+				finishLogin(spec.DefaultModel)
+			})
 		}()
 	}
 
@@ -354,10 +396,15 @@ func renderUnifiedLoginDialog(tok tokens.Tokens, store *ChatStore, cb ChatCallba
 		}
 		busy.Set(true)
 		errMsg.Set("")
+		postUI := makePostUI()
+		flow := activePKCE
 		go func() {
-			if err := activePKCE.SubmitManualRedirect(val); err != nil {
-				errMsg.Set(err.Error())
-				busy.Set(false)
+			if err := flow.SubmitManualRedirect(val); err != nil {
+				msg := err.Error()
+				postUI(func() {
+					errMsg.Set(msg)
+					busy.Set(false)
+				})
 			}
 		}()
 	}
@@ -374,37 +421,51 @@ func renderUnifiedLoginDialog(tok tokens.Tokens, store *ChatStore, cb ChatCallba
 		busy.Set(true)
 		errMsg.Set("")
 		stageMsg.Set("正在申请设备配对码…")
+		postUI := makePostUI()
 		go func() {
 			tokRes, err := auth.StartDeviceCodeFlow(ctx, spec, auth.DeviceCodeCallbacks{
 				OnDeviceCode: func(info auth.DeviceCodeInfo) {
-					userCodeSig.Set(info.UserCode)
+					code := info.UserCode
 					targetURL := info.VerificationURIComplete
 					if targetURL == "" {
 						targetURL = info.VerificationURI
 					}
-					verifyURISig.Set(targetURL)
+					postUI(func() {
+						userCodeSig.Set(code)
+						verifyURISig.Set(targetURL)
+					})
 				},
 				OnProgress: func(st string) {
-					stageMsg.Set(st)
+					msg := st
+					postUI(func() { stageMsg.Set(msg) })
 				},
 			})
 			if err != nil {
-				if err != context.Canceled {
-					errMsg.Set(err.Error())
-				}
-				busy.Set(false)
-				cancelDevice = nil
+				postUI(func() {
+					if err != context.Canceled {
+						errMsg.Set(err.Error())
+					}
+					busy.Set(false)
+					cancelDevice = nil
+				})
 				return
 			}
 			if as := store.AuthStore(); as != nil {
 				if serr := as.SaveOAuth(spec.ID, tokRes, spec.DefaultBaseURL, spec.Dialect, spec.DefaultModel); serr != nil {
-					errMsg.Set(serr.Error())
-					busy.Set(false)
+					msg := serr.Error()
+					postUI(func() {
+						errMsg.Set(msg)
+						busy.Set(false)
+						cancelDevice = nil
+					})
 					return
 				}
 				as.SetStatus(spec.ID, auth.StatusValid, "device_code")
 			}
-			finishLogin(spec.DefaultModel)
+			postUI(func() {
+				cancelDevice = nil
+				finishLogin(spec.DefaultModel)
+			})
 		}()
 	}
 
@@ -412,17 +473,23 @@ func renderUnifiedLoginDialog(tok tokens.Tokens, store *ChatStore, cb ChatCallba
 		busy.Set(true)
 		errMsg.Set("")
 		stageMsg.Set("正在探测本机模型…")
+		postUI := makePostUI()
 		go func() {
 			kind := spec.ID
 			entries, err := auth.ProbeLocalModels(context.Background(), spec.DefaultBaseURL, kind)
 			if err != nil {
-				errMsg.Set(err.Error())
-				busy.Set(false)
+				msg := err.Error()
+				postUI(func() {
+					errMsg.Set(msg)
+					busy.Set(false)
+				})
 				return
 			}
-			store.ProbedModels.Set(mergeCatalogEntries(store.ProbedModels.Peek(), entries))
-			stageMsg.Set(fmt.Sprintf("已发现 %d 个本地模型", len(entries)))
-			busy.Set(false)
+			postUI(func() {
+				store.ProbedModels.Set(mergeCatalogEntries(store.ProbedModels.Peek(), entries))
+				stageMsg.Set(fmt.Sprintf("已发现 %d 个本地模型", len(entries)))
+				busy.Set(false)
+			})
 		}()
 	}
 

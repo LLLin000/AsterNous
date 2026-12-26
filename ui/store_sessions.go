@@ -6,9 +6,11 @@ import (
 	"time"
 
 	"github.com/LLLin000/AsterCore/vizui"
+	"github.com/LLLin000/AsterCore/vizui/chatfence"
 	"github.com/LLLin000/AsterUI/agent"
 
 	asternous "github.com/LLLin000/AsterNous"
+	"github.com/LLLin000/AsterNous/pkg/control"
 	"github.com/LLLin000/AsterNous/pkg/tx"
 )
 
@@ -158,6 +160,39 @@ func (s *ChatStore) LoadEntries(entries []tx.SessionEntry) {
 				meta.ToolName = e.ToolName
 				meta.Output = e.Content
 				lastExt.ToolMeta[key] = meta
+
+				if lastExt.Artifacts != nil && strings.EqualFold(strings.TrimSpace(e.ToolName), "eval") && strings.TrimSpace(e.Content) != "" {
+					if arts := extractMediaArtifactsFromEvent(control.HarnessEvent{
+						ToolName:   e.ToolName,
+						ToolOutput: e.Content,
+					}); len(arts) > 0 {
+						cur := append([]chatfence.MediaArtifact(nil), lastExt.Artifacts.Peek()...)
+						seen := make(map[string]bool, len(cur))
+						for _, a := range cur {
+							k := a.Path
+							if k == "" {
+								k = a.RelPath
+							}
+							seen[k] = true
+						}
+						changed := false
+						for _, a := range arts {
+							k := a.Path
+							if k == "" {
+								k = a.RelPath
+							}
+							if k == "" || seen[k] {
+								continue
+							}
+							seen[k] = true
+							cur = append(cur, a)
+							changed = true
+						}
+						if changed {
+							lastExt.Artifacts.Set(cur)
+						}
+					}
+				}
 			}
 
 		case "compaction":

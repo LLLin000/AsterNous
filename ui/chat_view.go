@@ -2,6 +2,9 @@ package ui
 
 import (
 	"fmt"
+	"net/url"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 
@@ -22,19 +25,22 @@ import (
 
 // ChatCallbacks bundles user actions emitted from RenderChat.
 type ChatCallbacks struct {
-	OnSend          func(prompt string)
-	OnSteer         func(prompt string)
-	OnStop          func()
-	OnApprove       func(interruptID string, approved bool)
-	OnOpenCitation  func(agent.CitationItem)
-	OnAttach        func()
-	OnSelectModel   func(modelID string)
-	OnNewSession    func()
-	OnSwitchSession func(sessionID string)
-	OnInsertAsterML func(asterml string)
-	OnZoomSVG       func(svgSource string)
-	OnAct           func(action, targetURI string, params map[string]any)
-	StaticOrb       bool
+	OnSend                 func(prompt string)
+	OnSteer                func(prompt string)
+	OnStop                 func()
+	OnApprove              func(interruptID string, approved bool)
+	OnOpenCitation         func(agent.CitationItem)
+	OnOpenMediaArtifact    func(path string)
+	OnAttach               func()
+	OnSelectModel          func(modelID string)
+	OnNewSession           func()
+	OnSwitchSession        func(sessionID string)
+	OnInsertAsterML        func(asterml string)
+	OnInsertAsterMLChecked func(asterml string) bool
+	OnZoomSVG              func(svgSource string)
+	OnAct                  func(action, targetURI string, params map[string]any)
+	LoadImage              func(url string) (ui.ImageSource, error)
+	StaticOrb              bool
 }
 
 var defaultStarters = []agent.StarterPrompt{
@@ -62,14 +68,29 @@ func RenderChat(store *ChatStore, cb ChatCallbacks) ui.Element {
 	if cb.OnInsertAsterML != nil {
 		store.OnInsertAsterML = cb.OnInsertAsterML
 	}
+	if cb.OnInsertAsterMLChecked != nil {
+		store.OnInsertAsterMLChecked = cb.OnInsertAsterMLChecked
+	}
+	insertChecked := cb.OnInsertAsterMLChecked
+	if insertChecked == nil {
+		insertChecked = store.OnInsertAsterMLChecked
+	}
+	imgLoader := cb.LoadImage
+	if imgLoader == nil {
+		imgLoader = func(rawURL string) (ui.ImageSource, error) {
+			return loadLocalMarkdownImage(store.VaultRoot, rawURL)
+		}
+	}
 	mdOpts := chatfence.Apply(&markdown.Options{
 		Reveal:         &markdown.Reveal{Unit: markdown.ByWord},
 		ShareSelection: true,
 	}, chatfence.Config{
-		Tokens:          tok,
-		OnInsertAsterML: cb.OnInsertAsterML,
-		OnZoomSVG:       cb.OnZoomSVG,
-		OnAct:           cb.OnAct,
+		Tokens:                 tok,
+		OnInsertAsterML:        cb.OnInsertAsterML,
+		OnInsertAsterMLChecked: insertChecked,
+		OnZoomSVG:              cb.OnZoomSVG,
+		OnAct:                  cb.OnAct,
+		LoadImage:              imgLoader,
 		OnOpenLink: func(dest string) {
 			if cb.OnOpenCitation != nil {
 				cb.OnOpenCitation(agent.CitationItem{
@@ -141,7 +162,7 @@ func RenderChat(store *ChatStore, cb ChatCallbacks) ui.Element {
 										Markdown:       mdOpts,
 										StaticOrb:      cb.StaticOrb,
 										OnOpenCitation: cb.OnOpenCitation,
-									})
+									}, cb.OnOpenMediaArtifact)
 								})
 							})
 						}).
@@ -317,7 +338,7 @@ func renderUserBubbleZH(tok tokens.Tokens, turn *agent.TurnModel, ext *TurnExt, 
 	})
 }
 
-func renderAssistantTurnZH(tok tokens.Tokens, turn *agent.TurnModel, ext *TurnExt, store *ChatStore, opts agent.TurnOptions) {
+func renderAssistantTurnZH(tok tokens.Tokens, turn *agent.TurnModel, ext *TurnExt, store *ChatStore, opts agent.TurnOptions, onOpenMedia func(string)) {
 	mdOpts := opts.Markdown
 	if mdOpts == nil {
 		mdOpts = &markdown.Options{ShareSelection: true}
@@ -368,8 +389,16 @@ func renderAssistantTurnZH(tok tokens.Tokens, turn *agent.TurnModel, ext *TurnEx
 				})
 				hasTx := ui.NewMemo(func() bool { return strings.TrimSpace(ext.TxSummary.Get()) != "" })
 				ui.Show(hasTx, func() {
-					renderActionReceiptLine(tok, ext.TxSummary)
+					renderActionReceiptLine(tok, ext.TxSummary, ext.TxDiff)
 				})
+				if ext.AskAnswers != nil {
+					hasAnswers := ui.NewMemo(func() bool { return len(ext.AskAnswers.Get()) > 0 })
+					ui.Show(hasAnswers, func() {
+						ui.Dynamic(func() {
+							renderAskUserAnswerEchoes(tok, ext.AskAnswers.Get())
+						})
+					})
+				}
 			}
 
 			hasText := ui.NewMemo(func() bool {
@@ -417,22 +446,7 @@ func renderAssistantTurnZH(tok tokens.Tokens, turn *agent.TurnModel, ext *TurnEx
 					ui.Dynamic(func() {
 						if arts := ext.Artifacts.Get(); len(arts) > 0 {
 							chatfence.RenderMediaStrip(tok, arts, func(art chatfence.MediaArtifact) {
-								if opts.OnOpenCitation == nil {
-									return
-								}
-								lbl := art.RelPath
-								if lbl == "" {
-									lbl = art.Path
-								}
-								dest := art.Path
-								if art.RelPath != "" && !strings.HasPrefix(art.RelPath, "..") {
-									dest = "vault://" + art.RelPath
-								}
-								opts.OnOpenCitation(agent.CitationItem{
-									ID:    art.Path,
-									Label: lbl,
-									URI:   dest,
-								})
+								dispatchMediaArtifactOpen(art, onOpenMedia, store.Hooks.OnOpenMediaArtifact, opts.OnOpenCitation)
 							})
 						}
 					})
@@ -661,21 +675,304 @@ func renderSubagentCardsZH(tok tokens.Tokens, subsSig *ui.Signal[[]SubagentStatu
 	})
 }
 
-func renderActionReceiptLine(tok tokens.Tokens, summary *ui.Signal[string]) {
-	ui.Row().Style(
-		s.Width(s.Fill),
-		s.Align(s.Center),
-		s.Gap(float32(tok.Spacing8)),
-		s.Padding(float32(tok.Spacing4), float32(tok.Spacing8)),
-	).Children(func() {
-		ui.Box().Style(s.Width(1), s.Height(float32(tok.Spacing16)), s.Background(tok.Line2))
-		components.IconBoxSized(lucide.Check(), tok.IconSm, tok.SuccessText)
-		ui.Text(summary).Style(
-			s.FontSize(float32(tok.TextMeta)),
-			s.FontWeight(s.Medium),
-			s.TextColor(tok.TextMuted),
-		)
+func renderActionReceiptLine(tok tokens.Tokens, summary *ui.Signal[string], diffSig *ui.Signal[string]) {
+	diffOpen := ui.NewSignal(false)
+	hasDiff := ui.NewMemo(func() bool {
+		return diffSig != nil && strings.TrimSpace(diffSig.Get()) != ""
 	})
+	ui.Column().Style(
+		s.Width(s.Fill),
+		s.Gap(float32(tok.Spacing4)),
+	).Children(func() {
+		ui.Row().Style(
+			s.Width(s.Fill),
+			s.Align(s.Center),
+			s.Justify(s.SpaceBetween),
+			s.Gap(float32(tok.Spacing8)),
+			s.Padding(float32(tok.Spacing4), float32(tok.Spacing8)),
+		).Children(func() {
+			ui.Row().Style(
+				s.Align(s.Center),
+				s.Gap(float32(tok.Spacing8)),
+				s.Grow(1),
+				s.MinWidth(0),
+			).Children(func() {
+				ui.Box().Style(s.Width(1), s.Height(float32(tok.Spacing16)), s.Background(tok.Line2))
+				components.IconBoxSized(lucide.Check(), tok.IconSm, tok.SuccessText)
+				ui.Text(summary).Style(
+					s.FontSize(float32(tok.TextMeta)),
+					s.FontWeight(s.Medium),
+					s.TextColor(tok.TextMuted),
+					s.SingleLine(true),
+					s.Ellipsis("…"),
+					s.MinWidth(0),
+				)
+			})
+			ui.Show(hasDiff, func() {
+				ui.ButtonBase().
+					Label("查看变更").
+					Style(
+						s.Direction(s.Horizontal),
+						s.Align(s.Center),
+						s.Gap(float32(tok.Spacing4)),
+						s.Padding(float32(tok.Spacing4), float32(tok.Spacing8)),
+						s.Radius(float32(tok.ControlRadius)),
+						s.Background(s.Transparent),
+						s.Hover(s.Background(tok.Fill1)),
+						s.BorderWidth(0),
+						s.Cursor(s.CursorPointer),
+						s.NoShrink(true),
+					).
+					Children(func() {
+						ui.Text(func() string {
+							if diffOpen.Get() {
+								return "收起变更"
+							}
+							return "查看变更"
+						}).Style(
+							s.FontSize(float32(tok.TextMeta)),
+							s.TextColor(tok.TextMuted),
+							s.SingleLine(true),
+						)
+						ui.Show(diffOpen, func() {
+							components.IconBoxSized(lucide.ChevronDown(), tok.IconSm, tok.TextMuted)
+						}, func() {
+							components.IconBoxSized(lucide.ChevronRight(), tok.IconSm, tok.TextMuted)
+						})
+					}).
+					OnClick(func() { diffOpen.Set(!diffOpen.Peek()) })
+			})
+		})
+
+		ui.Show(func() bool { return hasDiff.Get() && diffOpen.Get() }, func() {
+			ui.Dynamic(func() {
+				raw := strings.TrimSpace(diffSig.Get())
+				if raw == "" {
+					return
+				}
+				renderCollapsibleDiffBox(tok, raw)
+			})
+		})
+	})
+}
+
+func renderCollapsibleDiffBox(tok tokens.Tokens, diffText string) {
+	lines := strings.Split(diffText, "\n")
+	truncated := false
+	const maxDiffLines = 60
+	if len(lines) > maxDiffLines {
+		lines = lines[:maxDiffLines]
+		truncated = true
+	}
+	ui.Column().Style(
+		s.Width(s.Fill),
+		s.Padding(float32(tok.Spacing8), float32(tok.Spacing12)),
+		s.Gap(2),
+		s.Radius(float32(tok.ControlRadius)),
+		s.Background(tok.Fill1),
+		s.BorderWidth(1),
+		s.BorderColor(tok.Line1),
+	).Children(func() {
+		for _, line := range lines {
+			col := tok.TextMuted
+			bg := s.Transparent
+			switch {
+			case strings.HasPrefix(line, "+") && !strings.HasPrefix(line, "+++"):
+				col = tok.SuccessText
+				bg = tok.SuccessBg
+			case strings.HasPrefix(line, "-") && !strings.HasPrefix(line, "---"):
+				col = tok.DangerText
+				bg = tok.DangerBg
+			case strings.HasPrefix(line, "@@"):
+				col = tok.InfoText
+			}
+			ui.Box().Style(
+				s.Width(s.Fill),
+				s.Padding(0, float32(tok.Spacing4)),
+				s.Radius(float32(tok.Spacing4)/2),
+				s.Background(bg),
+			).Children(func() {
+				ui.Text(line).Selectable().Style(
+					s.FontSize(float32(tok.TextMeta)),
+					s.TextColor(col),
+				)
+			})
+		}
+		if truncated {
+			ui.Text("… 仅展示前 60 行变更").Style(
+				s.FontSize(float32(tok.TextMeta)),
+				s.TextColor(tok.TextPlaceholder),
+			)
+		}
+	})
+}
+
+func renderAskUserAnswerEchoes(tok tokens.Tokens, echoes []AskUserEcho) {
+	ui.Column().Style(
+		s.Width(s.Fill),
+		s.Gap(float32(tok.Spacing4)),
+	).Children(func() {
+		for _, ec := range echoes {
+			prefix := "已回复"
+			body := ec.Answer
+			if ec.Skipped {
+				prefix = "已跳过提问"
+				if ec.Question != "" {
+					body = ec.Question
+				} else {
+					body = "使用默认策略继续"
+				}
+			} else if ec.Question != "" {
+				body = ec.Question + " → " + ec.Answer
+			}
+			ui.Row().Style(
+				s.Width(s.Fill),
+				s.Align(s.Center),
+				s.Gap(float32(tok.Spacing8)),
+				s.Padding(float32(tok.Spacing4), float32(tok.Spacing8)),
+				s.Radius(float32(tok.ControlRadius)),
+				s.Background(tok.Fill1),
+				s.BorderWidth(1),
+				s.BorderColor(tok.Line1),
+			).Children(func() {
+				components.IconBoxSized(lucide.Check(), tok.IconSm, tok.TextMuted)
+				ui.Text(prefix).Style(
+					s.FontSize(float32(tok.TextMeta)),
+					s.FontWeight(s.Semibold),
+					s.TextColor(tok.TextMuted),
+					s.SingleLine(true),
+					s.NoShrink(true),
+				)
+				ui.Text(body).Selectable().Style(
+					s.FontSize(float32(tok.TextMeta)),
+					s.TextColor(tok.Text),
+					s.Grow(1),
+					s.MinWidth(0),
+				)
+			})
+		}
+	})
+}
+
+func dispatchMediaArtifactOpen(
+	art chatfence.MediaArtifact,
+	onOpenMedia func(string),
+	hookOpenMedia func(string),
+	onOpenCitation func(agent.CitationItem),
+) {
+	targetPath := strings.TrimSpace(art.Path)
+	if targetPath == "" {
+		targetPath = strings.TrimSpace(art.RelPath)
+	}
+	if onOpenMedia != nil && targetPath != "" {
+		onOpenMedia(targetPath)
+		return
+	}
+	if hookOpenMedia != nil && targetPath != "" {
+		hookOpenMedia(targetPath)
+		return
+	}
+	if onOpenCitation == nil {
+		return
+	}
+	lbl := art.RelPath
+	if lbl == "" {
+		lbl = art.Path
+	}
+	onOpenCitation(agent.CitationItem{
+		ID:    art.Path,
+		Label: lbl,
+		URI:   mediaFallbackCitationURI(art),
+	})
+}
+
+// mediaFallbackCitationURI produces a safe fallback URI for media artifacts
+// when OnOpenMediaArtifact is unset — routing through gallery://file/... or
+// file://... instead of vault://<png> so binary charts are never sent into
+// the .asterml text editor.
+func mediaFallbackCitationURI(art chatfence.MediaArtifact) string {
+	rel := strings.TrimLeft(filepath.ToSlash(strings.TrimSpace(art.RelPath)), "/")
+	if rel != "" && !strings.HasPrefix(rel, "..") {
+		return "gallery://file/" + rel
+	}
+	p := filepath.ToSlash(strings.TrimSpace(art.Path))
+	if p == "" {
+		return ""
+	}
+	if strings.HasPrefix(strings.ToLower(p), "file://") {
+		return p
+	}
+	if strings.HasPrefix(p, "/") {
+		return "file://" + p
+	}
+	return "file:///" + p
+}
+
+const maxMarkdownLocalImageBytes = 24 << 20 // 24 MiB safety cap
+
+// loadLocalMarkdownImage resolves local filesystem or vault-relative image
+// paths inside Markdown ![alt](src) tags safely for chatfence.Config.LoadImage.
+func loadLocalMarkdownImage(vaultRoot, rawURL string) (ui.ImageSource, error) {
+	ref := strings.TrimSpace(rawURL)
+	if ref == "" {
+		return nil, fmt.Errorf("empty image path")
+	}
+	low := strings.ToLower(ref)
+	if strings.HasPrefix(low, "http://") || strings.HasPrefix(low, "https://") || strings.HasPrefix(low, "data:") {
+		return nil, fmt.Errorf("unsupported remote image url %q", ref)
+	}
+	localPath := ref
+	if strings.HasPrefix(low, "file://") {
+		if u, err := url.Parse(ref); err == nil {
+			p := u.Path
+			if u.Host != "" {
+				p = "//" + u.Host + p
+			}
+			// Handle Windows drive letter form /C:/...
+			if len(p) >= 3 && p[0] == '/' && ((p[1] >= 'A' && p[1] <= 'Z') || (p[1] >= 'a' && p[1] <= 'z')) && p[2] == ':' {
+				p = p[1:]
+			}
+			localPath = filepath.FromSlash(p)
+		}
+	} else if strings.HasPrefix(low, "vault://") {
+		rel := strings.TrimPrefix(ref[len("vault://"):], "file/")
+		rel = strings.TrimLeft(rel, "/")
+		if strings.TrimSpace(vaultRoot) == "" {
+			return nil, fmt.Errorf("vault root unavailable for %q", ref)
+		}
+		localPath = filepath.Join(vaultRoot, filepath.FromSlash(rel))
+	} else if !filepath.IsAbs(localPath) {
+		if strings.TrimSpace(vaultRoot) != "" {
+			cand := filepath.Join(vaultRoot, filepath.FromSlash(localPath))
+			if _, err := os.Stat(cand); err == nil {
+				localPath = cand
+			}
+		}
+	}
+	info, err := os.Stat(localPath)
+	if err != nil {
+		return nil, err
+	}
+	if info.IsDir() || info.Size() <= 0 || info.Size() > maxMarkdownLocalImageBytes {
+		return nil, fmt.Errorf("invalid image file %q", localPath)
+	}
+	data, err := os.ReadFile(localPath)
+	if err != nil {
+		return nil, err
+	}
+	ext := strings.ToLower(filepath.Ext(localPath))
+	if ext == ".svg" || strings.Contains(strings.ToLower(string(data[:min(len(data), 512)])), "<svg") {
+		svg, _, err := chatfence.PrepareSVGSrc(string(data))
+		if err != nil {
+			return nil, err
+		}
+		return svg, nil
+	}
+	bmp, err := ui.DecodeBitmapScaled(data, 1280)
+	if err != nil {
+		return nil, err
+	}
+	return bmp, nil
 }
 
 func renderCompactionDivider(tok tokens.Tokens, div CompactionDivider) {
@@ -1256,8 +1553,8 @@ func renderPendingDiffPreviewZH(tok tokens.Tokens, spec agent.ApprovalSpec) {
 				s.SingleLine(true),
 				s.NoShrink(true),
 			)
-			if uri := strings.TrimSpace(spec.URI); uri != "" {
-				ui.Text(uri).Style(
+			if targetLabel := humanApprovalTargetZH(spec.URI); targetLabel != "" {
+				ui.Text(targetLabel).Style(
 					s.FontSize(float32(tok.TextMeta)),
 					s.TextColor(tok.TextPlaceholder),
 					s.SingleLine(true),

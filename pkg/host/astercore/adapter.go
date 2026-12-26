@@ -265,9 +265,29 @@ func ApplyOpsWithMeta(src string, ops []tx.EditOp, modeLab bool) (tx.ApplyResult
 			j := i
 			batchOps := make([]astercmd.Operation, 0, 4)
 			for j < len(ops) && ops[j].CommandID != "" {
+				cmdArgs := make(map[string]any, len(ops[j].Args)+2)
+				for k, v := range ops[j].Args {
+					cmdArgs[k] = v
+				}
+				if targetID := strings.TrimSpace(ops[j].TargetBlockID); targetID != "" {
+					if v, ok := cmdArgs["module_id"]; !ok || strings.TrimSpace(fmt.Sprint(v)) == "" {
+						cmdArgs["module_id"] = targetID
+					}
+					lowCmd := strings.ToLower(strings.TrimSpace(ops[j].CommandID))
+					if strings.Contains(lowCmd, "plate") {
+						if v, ok := cmdArgs["plate_id"]; !ok || strings.TrimSpace(fmt.Sprint(v)) == "" {
+							cmdArgs["plate_id"] = targetID
+						}
+					}
+					if strings.HasPrefix(lowCmd, "step.") {
+						if v, ok := cmdArgs["step_id"]; !ok || strings.TrimSpace(fmt.Sprint(v)) == "" {
+							cmdArgs["step_id"] = targetID
+						}
+					}
+				}
 				batchOps = append(batchOps, astercmd.Operation{
 					CommandID: ops[j].CommandID,
-					Args:      ops[j].Args,
+					Args:      cmdArgs,
 					ClientRef: ops[j].ClientRef,
 				})
 				j++

@@ -67,6 +67,7 @@ type ToolCallMeta struct {
 	ToolName      string
 	DurationMs    int64
 	Output        string
+	DiffPreview   string
 	Spilled       bool
 	TxCommitted   bool
 	TxAffectedIDs []string
@@ -94,6 +95,15 @@ type CompactionDivider struct {
 	Timestamp           time.Time
 }
 
+// AskUserEcho records a user's selected/typed answer (or skip) to an ask_user
+// prompt so it remains visibly echoed in the chat feed after the dock closes.
+type AskUserEcho struct {
+	InterruptID string
+	Question    string
+	Answer      string
+	Skipped     bool
+}
+
 // TurnExt stores AsterNous-specific reactive extensions keyed per TurnModel.ID
 // without modifying AsterUI/agent.TurnModel.
 type TurnExt struct {
@@ -102,11 +112,13 @@ type TurnExt struct {
 	Subagents   *ui.Signal[[]SubagentStatus]
 	Compactions *ui.Signal[[]CompactionDivider]
 	Artifacts   *ui.Signal[[]chatfence.MediaArtifact]
+	AskAnswers  *ui.Signal[[]AskUserEcho]
 	Cancelled   *ui.Signal[bool]
 	StartedAt   time.Time
 	FinishedAt  time.Time
 	ThinkingMs  *ui.Signal[int64]
 	TxSummary   *ui.Signal[string]
+	TxDiff      *ui.Signal[string]
 }
 
 // UIError powers the docked non-focus-stealing error banner above the composer.
@@ -136,20 +148,21 @@ type MCPServerEntry struct {
 // SessionHooks allows overlays, composer commands, and transcript actions to
 // invoke live session operations cleanly in both live and test setups.
 type SessionHooks struct {
-	OnBranch         func(fromEntryID, label string) (string, error)
-	OnRewind         func(toEntryID string) error
-	OnCompact        func() error
-	OnHandoff        func(localOnly bool) (string, string, error)
-	OnQueueFollowUp  func(msg string)
-	OnRemoveSteering func(idx int)
-	OnRemoveFollowUp func(idx int)
-	OnApproveSession func(interruptID string)
-	OnAnswerAskUser  func(interruptID, answer string)
-	OnDenyAndSteer   func(interruptID, feedback string)
-	OnRetryLast      func(prompt string)
-	OnRefreshList    func() ([]SessionMeta, error)
-	OnSwitchSession  func(sessionID string) error
-	OnNewSession     func()
+	OnBranch            func(fromEntryID, label string) (string, error)
+	OnRewind            func(toEntryID string) error
+	OnCompact           func() error
+	OnHandoff           func(localOnly bool) (string, string, error)
+	OnQueueFollowUp     func(msg string)
+	OnRemoveSteering    func(idx int)
+	OnRemoveFollowUp    func(idx int)
+	OnApproveSession    func(interruptID string)
+	OnAnswerAskUser     func(interruptID, answer string)
+	OnDenyAndSteer      func(interruptID, feedback string)
+	OnRetryLast         func(prompt string)
+	OnRefreshList       func() ([]SessionMeta, error)
+	OnSwitchSession     func(sessionID string) error
+	OnNewSession        func()
+	OnOpenMediaArtifact func(path string)
 }
 
 // TraceSnapshot summarizes session telemetry for SectionTrace.
@@ -236,16 +249,21 @@ type ChatStore struct {
 	// Settings so modals like /login float standalone without Settings behind them.
 	OnRequestCloseHostSettings func()
 
+	// VaultRoot optionally supplies the workspace root directory so local
+	// relative image paths in Markdown resolve safely inside chatfence.
+	VaultRoot string
+
 	// Callbacks
-	Hooks               SessionHooks
-	OnInsertAsterML     func(string)
-	OnTestConnection    func(SettingsState)
-	OnPatchScene        func(sceneID, inputID string, value float64) (string, error)
-	OnPatchSceneState   func(sceneID, stateID string, value any) (string, error)
-	OnMutateScene       func(sceneID, snapshotJSON string) error
-	OnUpsertLedger      func(asternous.WorkspaceEntry) error
-	OnPatchDraftWidget  func(draftID string, patch map[string]any) (*asternous.DraftWidget, error)
-	OnCommitDraftWidget func(draftID string) (asternous.ACIResponse, error)
+	Hooks                  SessionHooks
+	OnInsertAsterML        func(string)
+	OnInsertAsterMLChecked func(string) bool
+	OnTestConnection       func(SettingsState)
+	OnPatchScene           func(sceneID, inputID string, value float64) (string, error)
+	OnPatchSceneState      func(sceneID, stateID string, value any) (string, error)
+	OnMutateScene          func(sceneID, snapshotJSON string) error
+	OnUpsertLedger         func(asternous.WorkspaceEntry) error
+	OnPatchDraftWidget     func(draftID string, patch map[string]any) (*asternous.DraftWidget, error)
+	OnCommitDraftWidget    func(draftID string) (asternous.ACIResponse, error)
 }
 
 // NewChatStore creates a reactive ChatStore ready for headless tests or MyGo rendering.
@@ -319,13 +337,82 @@ func (s *ChatStore) ensureTurnExtLocked(turnID string) *TurnExt {
 		Subagents:   ui.NewSignalFunc[[]SubagentStatus](nil, nil),
 		Compactions: ui.NewSignalFunc[[]CompactionDivider](nil, nil),
 		Artifacts:   ui.NewSignalFunc[[]chatfence.MediaArtifact](nil, nil),
+		AskAnswers:  ui.NewSignalFunc[[]AskUserEcho](nil, nil),
 		Cancelled:   ui.NewSignal(false),
 		StartedAt:   time.Now(),
 		ThinkingMs:  ui.NewSignal[int64](0),
 		TxSummary:   ui.NewSignal(""),
+		TxDiff:      ui.NewSignal(""),
 	}
 	s.turnExt[turnID] = ext
 	return ext
+}
+
+// isPendingAskUser reports whether interruptID (or the latest pending approval
+// if interruptID is empty) is an ask_user prompt.
+func (s *ChatStore) isPendingAskUser(interruptID string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := len(s.turnOrd) - 1; i >= 0; i-- {
+		tm := s.turns[s.turnOrd[i]]
+		if tm == nil || tm.Mine {
+			continue
+		}
+		if sp := tm.Approval.Peek(); sp != nil {
+			if interruptID != "" && sp.InterruptID != interruptID {
+				continue
+			}
+			return sp.URI == askUserPromptURI
+		}
+	}
+	return false
+}
+
+// RecordAskUserAnswer echoes the user's selected/typed answer (or skip) on the
+// turn that requested interruptID so it stays visible in the chat transcript.
+func (s *ChatStore) RecordAskUserAnswer(interruptID, answer string, skipped bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var targetTurn *agent.TurnModel
+	var question string
+	for i := len(s.turnOrd) - 1; i >= 0; i-- {
+		tm := s.turns[s.turnOrd[i]]
+		if tm == nil || tm.Mine {
+			continue
+		}
+		if sp := tm.Approval.Peek(); sp != nil && (interruptID == "" || sp.InterruptID == interruptID) && sp.URI == askUserPromptURI {
+			targetTurn = tm
+			question = parseAskUserPrompt(sp.DiffPreview).Question
+			break
+		}
+	}
+	if targetTurn == nil {
+		for i := len(s.turnOrd) - 1; i >= 0; i-- {
+			if tm := s.turns[s.turnOrd[i]]; tm != nil && !tm.Mine {
+				targetTurn = tm
+				break
+			}
+		}
+	}
+	if targetTurn == nil {
+		return
+	}
+	ext := s.ensureTurnExtLocked(targetTurn.ID)
+	cur := append([]AskUserEcho(nil), ext.AskAnswers.Peek()...)
+	if interruptID != "" {
+		for _, existing := range cur {
+			if existing.InterruptID == interruptID {
+				return
+			}
+		}
+	}
+	cur = append(cur, AskUserEcho{
+		InterruptID: interruptID,
+		Question:    strings.TrimSpace(question),
+		Answer:      strings.TrimSpace(answer),
+		Skipped:     skipped,
+	})
+	ext.AskAnswers.Set(cur)
 }
 
 // TurnExtOf returns reactive extensions for turnID (safe for rendering).

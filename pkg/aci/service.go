@@ -9,6 +9,7 @@ import (
 	"os"
 	"regexp"
 	"strings"
+	"sync"
 
 	"github.com/LLLin000/AsterCore/asterdoc"
 	"github.com/LLLin000/AsterNous/pkg/host"
@@ -32,7 +33,8 @@ type Config struct {
 // Service implements the 13 Scientific ACI actions strictly backed by
 // AsterCore (asterdoc/astercmd/scimath/analysis), Host, and HarnessGate.
 type Service struct {
-	cfg Config
+	cfg   Config
+	selMu sync.RWMutex
 }
 
 // NewService constructs a Scientific ACI Service.
@@ -47,9 +49,18 @@ func (s *Service) Advisor() SemanticAdvisor { return s.cfg.Advisor }
 
 func (s *Service) SetAdvisor(a SemanticAdvisor) { s.cfg.Advisor = a }
 
-func (s *Service) SetActiveSelection(id string) { s.cfg.ActiveSelection = strings.TrimSpace(id) }
+func (s *Service) SetActiveSelection(id string) {
+	s.selMu.Lock()
+	s.cfg.ActiveSelection = strings.TrimSpace(id)
+	s.selMu.Unlock()
+}
 
-func (s *Service) ActiveSelection() string { return strings.TrimSpace(s.cfg.ActiveSelection) }
+func (s *Service) ActiveSelection() string {
+	s.selMu.RLock()
+	out := strings.TrimSpace(s.cfg.ActiveSelection)
+	s.selMu.RUnlock()
+	return out
+}
 
 func (s *Service) Drafts() *DraftStore { return s.cfg.Drafts }
 

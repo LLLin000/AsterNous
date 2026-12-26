@@ -126,7 +126,7 @@ var builtinCardSpecs = []CardHelpSpec{
 		Purpose:        "Circadian 08:00–22:00 day-grouped agenda with proportional time bars and automatic same-day overlap highlighting.",
 		RequiredFields: []string{"kind", "events (or days: [{date, events}]) with date + title + start_time/start_hour + end_time/end_hour"},
 		OptionalFields: []string{"title", "window_start_hour (default 8)", "window_end_hour (default 22)", "source_uri (default calendar://upcoming)", "events[].weekday", "events[].domain (experiment|vivarium|reagent|equipment|meeting)", "events[].overlap (bool, also auto-detected)", "events[].overlap_note (or conflict_note|note)", "events[].uri"},
-		CardActions:    []string{"打开日历 -> ui.open(source_uri|calendar://upcoming)", "click row -> ui.open(event.uri|source_uri)", "插入笔记"},
+		CardActions:    []string{"打开日历 -> ui.open(source_uri|calendar://upcoming)", "click row -> ui.open(event.uri|source_uri)"},
 		Template: "```asterlab\n" +
 			"kind: calendar_agenda\n" +
 			"title: 周末实验日程冲突检查\n" +
@@ -154,7 +154,7 @@ var builtinCardSpecs = []CardHelpSpec{
 		Purpose:        "Editorial antibody/reagent datasheet card with brand/cat#/RRID pills, 2x2 spec grid, application dilution chips, and bench notes.",
 		RequiredFields: []string{"kind", "at least one of: brand, catalog_no, rrid, applications, notes"},
 		OptionalFields: []string{"title (or name)", "brand (or vendor|manufacturer)", "catalog_no (or catalog|cat_no|sku)", "rrid", "clone (or clonality)", "storage (or storage_temp)", "host", "reactivity (or species_reactivity)", "mw (or predicted_mw)", "size (or spec)", "concentration (or conc)", "lot (or batch)", "applications (map {IF: 1:200} or list [{app, dilution}])", "antigen_retrieval", "blocking", "caution", "notes (or bench_notes|tips)", "source_url (or product_url|url)", "source_uri"},
-		CardActions:    []string{"收入储藏室 -> ui.prefill_new(pantry://items, {from_reagent, name, catalog_no, vendor})", "原始说明书 -> ui.open(source_url)", "插入笔记"},
+		CardActions:    []string{"收入储藏室 -> ui.prefill_new(pantry://items, {from_reagent, name, catalog_no, vendor})", "原始说明书 -> ui.open(source_url)"},
 		Template: "```asterlab\n" +
 			"kind: antibody\n" +
 			"title: Anti-Ki67 兔多抗\n" +
@@ -201,7 +201,7 @@ var builtinCardSpecs = []CardHelpSpec{
 		Purpose:        "Animal cage screening cohort card with filter chips, per-cage individual male/female dot arrays (GB 14925 capacity), and IACUC status.",
 		RequiredFields: []string{"kind", "cages (or items|results): [{cage_code, strain, male_count|female_count|count}]"},
 		OptionalFields: []string{"title", "source_uri (default vivarium://cages/<codes>)", "filter_tags (or strain/sex/age_wk/grade)", "grade", "iacuc_id", "iacuc_status (valid|expiring)", "total_animals", "total_cages", "cages[].species", "cages[].room", "cages[].rack_pos", "cages[].genotype", "cages[].age_wk", "cages[].weight_g", "cages[].capacity (default 5)", "cages[].uri"},
-		CardActions:    []string{"高亮选中 -> ui.select(source_uri, {cages: [...]})", "打开动物房 -> ui.open(vivarium://cages)", "click cage -> ui.open(cage.uri)", "插入笔记"},
+		CardActions:    []string{"高亮选中 -> ui.select(source_uri, {cages: [...]})", "打开动物房 -> ui.open(vivarium://cages)", "click cage -> ui.open(cage.uri)"},
 		Template: "```asterlab\n" +
 			"kind: vivarium\n" +
 			"title: SPF 雄性 C57BL/6J 筛选结果\n" +
@@ -249,7 +249,7 @@ var builtinCardSpecs = []CardHelpSpec{
 		Purpose:        "STAR Methods Key Resources Table (4-column bordered table with automatic missing-RRID / vendor warning pills).",
 		RequiredFields: []string{"kind", "rows (or items|resources): [{category, name, vendor, catalog_no, rrid}]"},
 		OptionalFields: []string{"title", "source_uri (default krt://rows)"},
-		CardActions:    []string{"打开 KRT -> ui.open(source_uri|krt://rows)", "插入笔记"},
+		CardActions:    []string{"打开 KRT -> ui.open(source_uri|krt://rows)"},
 		Template: "```asterlab\n" +
 			"kind: krt_table\n" +
 			"title: 关键资源表 (KRT)\n" +

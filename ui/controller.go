@@ -102,17 +102,22 @@ type LiveController struct {
 	mu             sync.Mutex
 	headlessPostMu sync.Mutex
 	sess           *asternous.Session
-	unsub  func()
-	ctx    context.Context
-	cancel context.CancelFunc
-	closed bool
-	wg     sync.WaitGroup
+	unsub          func()
+	contextDirty   bool
+	ctx            context.Context
+	cancel         context.CancelFunc
+	closed         bool
+	wg             sync.WaitGroup
 }
 
 // NewLiveController creates a controller wired to store, auth.Store, skills, and MCP.
 func NewLiveController(store *ChatStore, cfg ControllerConfig) *LiveController {
+	cfg.VaultRoot = strings.TrimSpace(cfg.VaultRoot)
 	if cfg.VaultRoot == "" {
 		cfg.VaultRoot = "."
+	}
+	if store != nil {
+		store.VaultRoot = cfg.VaultRoot
 	}
 	if cfg.SessionID == "" {
 		cfg.SessionID = "default"
@@ -261,15 +266,33 @@ func (c *LiveController) UpdateContext(ctx LiveContext) {
 	c.cfg.DocID = docID
 	c.cfg.DocPath = docPath
 	c.cfg.ActiveSelection = activeSel
+	if c.store != nil {
+		c.store.VaultRoot = vaultRoot
+	}
 
 	var oldSess *asternous.Session
 	var oldUnsub func()
 	if c.sess != nil {
+		streaming := c.store != nil && c.store.Streaming.Peek()
+		hasPending := c.sess.PendingApproval() != nil
 		if vaultChanged || docChanged || docPathChanged {
-			oldSess, oldUnsub = c.sess, c.unsub
-			c.sess, c.unsub = nil, nil
+			if streaming || hasPending {
+				// Defer full session reopen until idle so switching tabs during
+				// streaming or pending ask_user/ForceApproval never drops the
+				// interrupt or severs EventBus delivery.
+				c.contextDirty = true
+				if c.sess.Harness != nil && c.sess.Harness.ACI != nil {
+					c.sess.Harness.ACI.SetActiveSelection(activeSel)
+				}
+			} else {
+				oldSess, oldUnsub = c.sess, c.unsub
+				c.sess, c.unsub = nil, nil
+				c.contextDirty = false
+			}
 		} else {
-			c.sess.Config.ActiveSelection = activeSel
+			if !streaming {
+				c.sess.Config.ActiveSelection = activeSel
+			}
 			if c.sess.Harness != nil && c.sess.Harness.ACI != nil {
 				c.sess.Harness.ACI.SetActiveSelection(activeSel)
 			}
@@ -362,16 +385,28 @@ func cloneHeaders(in map[string]string) map[string]string {
 	return out
 }
 
-func (c *LiveController) resolveCredentialFor(st SettingsState) (string, map[string]string) {
-	if k := c.store.APIKey(); k != "" {
-		return k, nil
+func allowLegacyKeyFallback(pid string, st SettingsState, hasAuthStore bool) bool {
+	if !hasAuthStore {
+		return true
 	}
+	if pid == model.OpenCodeGoProviderID || strings.Contains(strings.ToLower(st.BaseURL), "opencode.ai") {
+		return false
+	}
+	if spec, ok := auth.LookupProvider(pid); ok {
+		if spec.AuthKind == auth.AuthOAuthPKCE || spec.AuthKind == auth.AuthDeviceCode {
+			return false
+		}
+	}
+	return true
+}
+
+func (c *LiveController) resolveCredentialFor(st SettingsState) (string, map[string]string) {
+	pid := providerIDForSettings(st)
 	as := c.authStore
 	if as == nil {
 		as = c.store.AuthStore()
 	}
 	if as != nil {
-		pid := providerIDForSettings(st)
 		if cred, ok := as.Resolve(c.ctx, pid); ok {
 			if tok := cred.Token(); tok != "" {
 				return tok, cloneHeaders(cred.ExtraHeaders)
@@ -394,6 +429,12 @@ func (c *LiveController) resolveCredentialFor(st SettingsState) (string, map[str
 			strings.EqualFold(strings.TrimRight(cred.BaseURL, "/"), strings.TrimRight(st.BaseURL, "/")) {
 			return cred.Token(), cloneHeaders(cred.ExtraHeaders)
 		}
+	}
+	if !allowLegacyKeyFallback(pid, st, as != nil) {
+		return "", nil
+	}
+	if k := c.store.APIKey(); k != "" {
+		return k, nil
 	}
 	if k := strings.TrimSpace(os.Getenv("ASTERNOUS_API_KEY")); k != "" {
 		return k, nil
@@ -454,9 +495,11 @@ func (c *LiveController) ApplySettings(ctx context.Context, st SettingsState) er
 		if oldSess != nil {
 			oldSess.Close()
 		}
-		c.store.Settings.Set(st)
-		c.store.ModeLab.Set(st.ModeLabShield)
-		c.store.SelectedModel.Set(st.ModelID)
+		c.postFn()(func() {
+			c.store.Settings.Set(st)
+			c.store.ModeLab.Set(st.ModeLabShield)
+			c.store.SelectedModel.Set(st.ModelID)
+		})
 		_ = SaveSettingsFile(cfg.VaultRoot, st)
 		return errNoAPIKey
 	}
@@ -527,6 +570,7 @@ func (c *LiveController) ApplySettings(ctx context.Context, st SettingsState) er
 	prof := asternous.DefaultModelProfile(st.Dialect, st.ModelID)
 	if cw := asternous.ContextWindowFor(st.Dialect, st.ModelID); cw > 0 {
 		prof.ContextWindow = cw
+		prof.CompactThresholdTokens = 0
 	}
 	sess, err := asternous.OpenSession(ctx, asternous.SessionConfig{
 		VaultRoot:                cfg.VaultRoot,
@@ -563,6 +607,7 @@ func (c *LiveController) ApplySettings(ctx context.Context, st SettingsState) er
 	}
 	oldSess, oldUnsub := c.sess, c.unsub
 	c.sess, c.unsub = sess, nil
+	c.contextDirty = false
 	c.mu.Unlock()
 	if oldUnsub != nil {
 		oldUnsub()
@@ -571,11 +616,11 @@ func (c *LiveController) ApplySettings(ctx context.Context, st SettingsState) er
 		oldSess.Close()
 	}
 
-	c.store.Settings.Set(st)
-	c.store.ModeLab.Set(st.ModeLabShield)
-	c.store.SelectedModel.Set(st.ModelID)
 	_ = SaveSettingsFile(cfg.VaultRoot, st)
 	c.postFn()(func() {
+		c.store.Settings.Set(st)
+		c.store.ModeLab.Set(st.ModeLabShield)
+		c.store.SelectedModel.Set(st.ModelID)
 		unsub := c.store.BindBus(sess.Harness.Bus, c.postFn())
 		c.store.HydratePending(sess.PendingApproval())
 		c.store.Ledger.Set(sess.LedgerSnapshot())
@@ -655,6 +700,9 @@ func (c *LiveController) TestConnection(ctx context.Context, st SettingsState) (
 				err = rerr
 			} else {
 				req.Header.Set("Authorization", "Bearer "+key)
+				if pid == model.OpenCodeGoProviderID {
+					req.Header.Set("User-Agent", model.OpenCodeUserAgent)
+				}
 				cl := &http.Client{Timeout: 8 * time.Second}
 				resp, derr := cl.Do(req)
 				if derr != nil {
@@ -690,13 +738,33 @@ func (c *LiveController) Send(prompt string, atts []asternous.Attachment) {
 	if len(atts) == 0 {
 		atts = c.store.DrainAttachments()
 	}
+	// Apply any deferred tab/context switch now that the previous turn is idle.
+	c.mu.Lock()
+	var staleSess *asternous.Session
+	var staleUnsub func()
+	if c.contextDirty && c.sess != nil && c.sess.PendingApproval() == nil {
+		staleSess, staleUnsub = c.sess, c.unsub
+		c.sess, c.unsub = nil, nil
+		c.contextDirty = false
+	}
+	c.mu.Unlock()
+	if staleUnsub != nil {
+		staleUnsub()
+	}
+	if staleSess != nil {
+		staleSess.Close()
+	}
 	curEffort := c.store.Effort.Peek()
 	curSettings := c.store.Settings.Peek()
 	if curEffort != "" && curSettings.Effort != curEffort {
 		curSettings.Effort = curEffort
-		c.store.Settings.Set(curSettings)
 		if c.session() != nil {
 			_ = c.ApplySettings(c.ctx, curSettings)
+		} else {
+			updated := curSettings
+			c.postFn()(func() {
+				c.store.Settings.Set(updated)
+			})
 		}
 	}
 	sess, err := c.ensureSession()
@@ -928,6 +996,9 @@ func (c *LiveController) finishTurn(asst *agent.TurnModel, sess *asternous.Sessi
 	case asst != nil:
 		asst.Done.Set(true)
 		asst.Status.Set(agent.StatusCompleted)
+		c.store.Streaming.Set(false)
+	default:
+		c.store.Streaming.Set(false)
 	}
 }
 
@@ -986,8 +1057,27 @@ func (c *LiveController) RespondApproval(interruptID string, approved bool) {
 // RespondApprovalWithAnswer clears the card immediately and resumes the session
 // with an explicit answer payload (used by ask_user option clicks and freeform replies).
 func (c *LiveController) RespondApprovalWithAnswer(interruptID string, approved bool, answer string) {
-	c.postFn()(func() { c.store.ClearApproval(interruptID) })
 	sess := c.session()
+	var ensureErr error
+	if sess == nil {
+		sess, ensureErr = c.ensureSession()
+	}
+	c.postFn()(func() {
+		if strings.TrimSpace(answer) != "" || c.store.isPendingAskUser(interruptID) {
+			c.store.RecordAskUserAnswer(interruptID, answer, !approved)
+		}
+		c.store.ClearApproval(interruptID)
+		if sess != nil {
+			c.store.Streaming.Set(true)
+		} else {
+			c.store.Streaming.Set(false)
+			msg := "当前无活跃会话，无法提交审批结果"
+			if ensureErr != nil {
+				msg = ensureErr.Error()
+			}
+			c.store.SetLastError("SESSION", msg)
+		}
+	})
 	if sess == nil {
 		return
 	}
@@ -1004,8 +1094,24 @@ func (c *LiveController) ApproveForSession(interruptID string) {
 	if c.store.IsApprovalForced(interruptID) {
 		return
 	}
-	c.postFn()(func() { c.store.ClearApproval(interruptID) })
 	sess := c.session()
+	var ensureErr error
+	if sess == nil {
+		sess, ensureErr = c.ensureSession()
+	}
+	c.postFn()(func() {
+		c.store.ClearApproval(interruptID)
+		if sess != nil {
+			c.store.Streaming.Set(true)
+		} else {
+			c.store.Streaming.Set(false)
+			msg := "当前无活跃会话，无法提交审批结果"
+			if ensureErr != nil {
+				msg = ensureErr.Error()
+			}
+			c.store.SetLastError("SESSION", msg)
+		}
+	})
 	if sess == nil {
 		return
 	}

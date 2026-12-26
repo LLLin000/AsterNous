@@ -222,6 +222,12 @@ func ValidateCredential(ctx context.Context, cred Credential) error {
 			req.Header.Set(k, v)
 		}
 	}
+	if strings.EqualFold(strings.TrimSpace(cred.ProviderID), model.OpenCodeGoProviderID) ||
+		strings.Contains(strings.ToLower(base), "opencode.ai") {
+		if strings.TrimSpace(req.Header.Get("User-Agent")) == "" {
+			req.Header.Set("User-Agent", model.OpenCodeUserAgent)
+		}
+	}
 	req.Header.Set("Accept", "application/json")
 
 	client := &http.Client{Timeout: 8 * time.Second}

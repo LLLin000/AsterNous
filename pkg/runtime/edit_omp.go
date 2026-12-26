@@ -1433,20 +1433,20 @@ func resolveOMPTarget(et *EditTool, vaultRoot, rawURI string) (ompTarget, error)
 	if useActive {
 		if et.Docs != nil {
 			if et.Docs.ModeLab() {
-				return ompTarget{}, tx.ErrModeLabShield
+				return ompTarget{}, fmt.Errorf("[MODE_LAB_WRITE_SHIELD] %w | hint: active document is locked read-only in Run mode; use act(\"run.check\"|\"run.actual\"|\"run.exclude_wells\", ...) for bench execution updates or ask the user to switch back to Design mode", tx.ErrModeLabShield)
 			}
 			if et.Docs.Dirty() {
-				return ompTarget{}, tx.ErrUnsavedDraft
+				return ompTarget{}, fmt.Errorf("[UNSAVED_DRAFT] %w | hint: the user has unsaved edits in the open editor; ask the user to save first (Ctrl+S) or emit a fenced ```asterlab snippet they can insert manually", tx.ErrUnsavedDraft)
 			}
 			if _, err := et.Docs.RefreshContext(); err != nil {
 				return ompTarget{}, err
 			}
 		} else if et.Doc != nil {
 			if et.Gate != nil && et.Gate.ModeLab {
-				return ompTarget{}, tx.ErrModeLabShield
+				return ompTarget{}, fmt.Errorf("[MODE_LAB_WRITE_SHIELD] %w | hint: active document is locked read-only in Run mode; use act(\"run.check\"|\"run.actual\"|\"run.exclude_wells\", ...) for bench execution updates or ask the user to switch back to Design mode", tx.ErrModeLabShield)
 			}
 			if et.Doc.Dirty {
-				return ompTarget{}, tx.ErrUnsavedDraft
+				return ompTarget{}, fmt.Errorf("[UNSAVED_DRAFT] %w | hint: the user has unsaved edits in the open editor; ask the user to save first (Ctrl+S) or emit a fenced ```asterlab snippet they can insert manually", tx.ErrUnsavedDraft)
 			}
 			if _, err := et.Doc.RefreshContext(); err != nil {
 				return ompTarget{}, err

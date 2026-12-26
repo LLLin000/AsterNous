@@ -58,10 +58,60 @@ func ReadBuiltinWorkspace(vaultRoot, uri, query string, offset, limit int) (stri
 		if hostPart == "index" || hostPart == "files" {
 			return readVaultIndex(vaultRoot, qParam, offset, limit)
 		}
+		if hostPart == "file" && strings.TrimSpace(pathPart) != "" {
+			return readVaultFile(vaultRoot, pathPart, offset, limit)
+		}
 		return "", fmt.Errorf("unsupported vault workspace URI %q", uri)
 	default:
 		return "", fmt.Errorf("unsupported workspace scheme %q", scheme)
 	}
+}
+
+func readVaultFile(vaultRoot, rawRel string, offset, limit int) (string, error) {
+	if strings.TrimSpace(vaultRoot) == "" {
+		return "", fmt.Errorf("vault root is not configured")
+	}
+	rel := filepath.ToSlash(filepath.Clean(strings.TrimLeft(strings.TrimSpace(rawRel), "/")))
+	if rel == "" || rel == "." || rel == ".." || strings.HasPrefix(rel, "../") || filepath.IsAbs(rawRel) {
+		return "", fmt.Errorf("[INVALID_ARGS] unsafe vault file path %q", rawRel)
+	}
+	absRoot, err := filepath.Abs(vaultRoot)
+	if err != nil {
+		return "", err
+	}
+	abs := filepath.Clean(filepath.Join(absRoot, filepath.FromSlash(rel)))
+	checkRel, err := filepath.Rel(absRoot, abs)
+	if err != nil || strings.HasPrefix(checkRel, "..") || filepath.IsAbs(checkRel) {
+		return "", fmt.Errorf("[SECURITY_BLOCKED] path %q escapes vault root", rawRel)
+	}
+	raw, err := os.ReadFile(abs)
+	if err != nil {
+		return "", fmt.Errorf("[NOT_FOUND] vault file %q: %w", rel, err)
+	}
+	content := string(raw)
+	truncated := false
+	if offset > 0 || limit > 0 {
+		lines := strings.Split(strings.ReplaceAll(content, "\r\n", "\n"), "\n")
+		start := offset
+		if start < 0 {
+			start = 0
+		}
+		if start > len(lines) {
+			start = len(lines)
+		}
+		end := len(lines)
+		if limit > 0 && start+limit < end {
+			end = start + limit
+			truncated = true
+		}
+		content = strings.Join(lines[start:end], "\n")
+	}
+	return marshalWorkspaceJSON(map[string]any{
+		"engine":    "astercore",
+		"rel_path":  rel,
+		"content":   content,
+		"truncated": truncated,
+	})
 }
 
 func readCmdURI(hostPart, pathPart string, vals url.Values, query string) (string, error) {

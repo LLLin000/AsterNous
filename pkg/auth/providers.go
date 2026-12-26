@@ -83,9 +83,10 @@ func modelsByProvider(reg *model.Registry, providerID string) []model.CatalogEnt
 	return cloneModels(reg.ModelsForProvider(providerID))
 }
 
-// Catalog returns the ordered omp-style provider catalog (22 entries covering
-// featured Chinese & global providers, verified subscription OAuth/Device-Code
-// flows, honest API-Key-only providers, local runtimes, and custom endpoints).
+// Catalog returns the ordered omp-style provider catalog (23 entries covering
+// featured Chinese & global providers, OpenCode Go, verified subscription
+// OAuth/Device-Code flows, honest API-Key-only providers, local runtimes, and
+// custom endpoints).
 func Catalog() []ProviderSpec {
 	reg := model.NewDefaultRegistry()
 	openaiModels := modelsByProvider(reg, "openai")
@@ -120,6 +121,19 @@ func Catalog() []ProviderSpec {
 			Models:         modelsByProvider(reg, "deepseek"),
 			Subtitle:       "高性价比中文与推理旗舰（推荐）",
 			Order:          1,
+		},
+		{
+			ID:             model.OpenCodeGoProviderID,
+			Name:           "OpenCode Go",
+			AuthKind:       AuthAPIKey,
+			Dialect:        model.DialectOpenAI,
+			DefaultBaseURL: model.OpenCodeGoDefaultBaseURL,
+			DefaultModel:   "deepseek-v4.1-flash",
+			ConsoleURL:     "https://opencode.ai/go",
+			EnvVars:        []string{"OPENCODE_API_KEY"},
+			Models:         modelsByProvider(reg, model.OpenCodeGoProviderID),
+			Subtitle:       "DeepSeek V4.1 Flash 1214 / Muse Ember 1.1",
+			Order:          2,
 		},
 		{
 			ID:                     "openai-codex",

@@ -1755,7 +1755,6 @@ func renderCalmMarkdownTable(tok tokens.Tokens, d *parser.Document, idx int) boo
 	// Compute calm wrap-first, scroll-second column widths on the 4px grid.
 	colWidths := make([]float32, cols)
 	colMinWidths := make([]float32, cols)
-	var sumW, sumMin float32
 	for c := 0; c < cols; c++ {
 		maxUnits := 0
 		for _, r := range rows {
@@ -1794,13 +1793,6 @@ func renderCalmMarkdownTable(tok tokens.Tokens, d *parser.Document, idx int) boo
 			mw = w
 		}
 		colMinWidths[c] = mw
-		sumW += w
-		sumMin += mw
-	}
-	if cols > 1 {
-		rules := float32(cols - 1)
-		sumW += rules
-		sumMin += rules
 	}
 
 	var tsvLines []string
@@ -1825,7 +1817,7 @@ func renderCalmMarkdownTable(tok tokens.Tokens, d *parser.Document, idx int) boo
 		})
 
 		scrollState := ui.NewScrollState()
-		ui.Box().Style(
+		outer := ui.Box().Style(
 			s.Position(s.Relative),
 			s.Width(s.Fill),
 			s.MinWidth(0),
@@ -1834,23 +1826,52 @@ func renderCalmMarkdownTable(tok tokens.Tokens, d *parser.Document, idx int) boo
 			s.BorderColor(tok.Line1),
 			s.Background(tok.Surface),
 			s.Overflow(s.Clip),
-		).Children(func() {
-			scrollEl := ui.Row().
+		)
+		outerSize := outer.Size()
+
+		type resolvedChatTable struct {
+			cols      []float32
+			totalW    float32
+			overflows bool
+		}
+		resolved := ui.NewMemoFunc(func() resolvedChatTable {
+			availW := outerSize.Get().Width - 2
+			cw, tw, over := resolveChatTableColWidths(colWidths, colMinWidths, availW)
+			return resolvedChatTable{cols: cw, totalW: tw, overflows: over}
+		}, func(a, b resolvedChatTable) bool {
+			return a.totalW == b.totalW && a.overflows == b.overflows && slices.Equal(a.cols, b.cols)
+		})
+
+		outer.Children(func() {
+			scrollEl := ui.ScrollView().
 				TrackScroll(scrollState).
+				ScrollbarAxes(true, false).
+				KeepScrollbars(true).
+				ScrollbarStyle(ui.ScrollbarStyle{
+					TrackWidth: 8,
+					ThumbWidth: 4,
+					MinLength:  24,
+					Thumb:      tok.TextMuted.Alpha(0.28),
+					Hover:      tok.TextMuted.Alpha(0.50),
+					Active:     tok.TextMuted.Alpha(0.70),
+				}).
 				Style(
+					s.Direction(s.Horizontal),
+					s.Overflow(s.ScrollX),
 					s.Width(s.Fill),
 					s.MinWidth(0),
 					s.AlignSelf(s.Stretch),
-					s.Overflow(s.ScrollX),
 					s.Align(s.Start),
 				)
 			scrollEl.Children(func() {
-				ui.Column().Role(ui.RoleTable).Style(
-					s.Grow(1),
-					s.Basis(sumW),
-					s.Shrink(1),
-					s.MinWidth(sumMin),
-				).Children(func() {
+				ui.Column().Role(ui.RoleTable).Style(s.Dynamic(func() s.Attr {
+					st := resolved.Get()
+					attrs := s.Of(s.Width(st.totalW), s.NoShrink(true))
+					if st.overflows || scrollState.MaxX() > 1 {
+						attrs = s.Of(attrs, s.Padding(0, 0, float32(tok.Spacing8), 0))
+					}
+					return attrs
+				})).Children(func() {
 					for rIdx, r := range rows {
 						if rIdx > 0 {
 							ruleCol := tok.Line1
@@ -1871,6 +1892,7 @@ func renderCalmMarkdownTable(tok tokens.Tokens, d *parser.Document, idx int) boo
 							s.Background(rowBg),
 						).Children(func() {
 							for cIdx, cellText := range r.cells {
+								cIdx := cIdx
 								if cIdx > 0 {
 									ui.Box().Style(s.Width(1), s.NoShrink(true), s.Background(tok.Line1))
 								}
@@ -1887,13 +1909,18 @@ func renderCalmMarkdownTable(tok tokens.Tokens, d *parser.Document, idx int) boo
 										align = s.End
 									}
 								}
-								ui.Box().Role(role).Style(
-									s.Grow(colWidths[cIdx]),
-									s.Basis(colWidths[cIdx]),
-									s.Shrink(colWidths[cIdx]),
-									s.MinWidth(colMinWidths[cIdx]),
-									s.Padding(float32(tok.Spacing8), float32(tok.Spacing8)),
-								).Children(func() {
+								ui.Box().Role(role).Style(s.Dynamic(func() s.Attr {
+									st := resolved.Get()
+									cw := colWidths[cIdx]
+									if cIdx < len(st.cols) {
+										cw = st.cols[cIdx]
+									}
+									return s.Of(
+										s.Width(cw),
+										s.NoShrink(true),
+										s.Padding(float32(tok.Spacing8), float32(tok.Spacing8)),
+									)
+								})).Children(func() {
 									txtCol := tok.Text
 									weight := s.Regular
 									fontSz := float32(tok.TextData)
@@ -1971,6 +1998,77 @@ func renderCalmMarkdownTable(tok tokens.Tokens, d *parser.Document, idx int) boo
 }
 
 const markdownTableFadeScrimWidth float32 = 20
+
+// resolveChatTableColWidths computes wrap-first, scroll-second column widths
+// accounting for 1px vertical rules between columns so narrow chat drawers
+// (330px–380px) wrap fitting tables cleanly and scroll overflowing tables
+// without overflowing drawer bounds.
+func resolveChatTableColWidths(widths, mins []float32, availW float32) (resolved []float32, totalW float32, overflows bool) {
+	cols := len(widths)
+	if cols == 0 {
+		return nil, 0, false
+	}
+	rules := float32(0)
+	if cols > 1 {
+		rules = float32(cols - 1)
+	}
+	var sumW, sumMin float32
+	for i := 0; i < cols; i++ {
+		sumW += widths[i]
+		sumMin += mins[i]
+	}
+	out := make([]float32, cols)
+	if availW <= 0 {
+		copy(out, widths)
+		return out, sumW + rules, false
+	}
+	contentAvail := availW - rules
+	if contentAvail <= 0 {
+		copy(out, mins)
+		return out, sumMin + rules, true
+	}
+	if sumW <= contentAvail {
+		if sumW <= 0 {
+			each := contentAvail / float32(cols)
+			for i := range out {
+				out[i] = each
+			}
+			return out, availW, false
+		}
+		scale := contentAvail / sumW
+		var acc float32
+		for i := range out {
+			if i == cols-1 {
+				out[i] = contentAvail - acc
+			} else {
+				w := float32(int(widths[i] * scale))
+				out[i] = w
+				acc += w
+			}
+		}
+		return out, availW, false
+	}
+	if sumMin <= contentAvail {
+		denom := sumW - sumMin
+		ratio := float32(0)
+		if denom > 0 {
+			ratio = (contentAvail - sumMin) / denom
+		}
+		var acc float32
+		for i := range out {
+			if i == cols-1 {
+				out[i] = contentAvail - acc
+			} else {
+				w := float32(int(mins[i] + ratio*(widths[i]-mins[i])))
+				out[i] = w
+				acc += w
+			}
+		}
+		return out, availW, false
+	}
+	copy(out, mins)
+	return out, sumMin + rules, true
+}
 
 // markdownTableFadeVisibility gates horizontal table edge scrims strictly on
 // real scroll state (matching AsterCore/vizui/chatfence/table_scroll.go):

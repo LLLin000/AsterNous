@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/LLLin000/AsterUI/agent"
 	"github.com/LLLin000/AsterUI/components"
@@ -48,6 +49,9 @@ func renderComposer(tok tokens.Tokens, store *ChatStore, cb ChatCallbacks, mobil
 
 	hasPayload := func() bool {
 		if strings.TrimSpace(store.Input.Get()) != "" {
+			return true
+		}
+		if store.DraftRefTokens != nil && len(store.DraftRefTokens.Get()) > 0 {
 			return true
 		}
 		return len(store.AttachmentChips.Get()) > 0
@@ -112,7 +116,8 @@ func renderComposer(tok tokens.Tokens, store *ChatStore, cb ChatCallbacks, mobil
 	send := func() {
 		txt := strings.TrimSpace(store.Input.Peek())
 		hasAtts := len(store.AttachmentChips.Peek()) > 0
-		if txt == "" && !hasAtts {
+		hasRefs := store.DraftRefTokens != nil && len(store.DraftRefTokens.Peek()) > 0
+		if txt == "" && !hasAtts && !hasRefs {
 			return
 		}
 		// Intercept slash commands before sending to LLM.
@@ -187,10 +192,25 @@ func renderComposer(tok tokens.Tokens, store *ChatStore, cb ChatCallbacks, mobil
 
 	var ta *ui.TextAreaElement
 	restoreComposerFocus := func() {
-		if ta != nil {
-			ta.Focus()
-			cur := store.Input.Peek()
-			ta.SetTextSelection(len(cur), len(cur))
+		if ta == nil {
+			return
+		}
+		cur := store.Input.Peek()
+		endRune := utf8.RuneCountInString(cur)
+		ta.Focus()
+		// Flush the new text synchronously into MyGo's textEdit buffer before
+		// placing the caret; otherwise the Signal->textEdit Effect runs later
+		// and clamps caret to the pre-completion rune count (e.g. right after "@").
+		ta.ReplaceText(0, 1<<30, cur)
+		ta.SetTextSelection(endRune, endRune)
+		if c := tryCurrentUIContext(); c != nil {
+			c.Post(func() {
+				if ta == nil || store.Input.Peek() != cur {
+					return
+				}
+				ta.Focus()
+				ta.SetTextSelection(endRune, endRune)
+			})
 		}
 	}
 
@@ -357,12 +377,13 @@ func renderComposer(tok tokens.Tokens, store *ChatStore, cb ChatCallbacks, mobil
 									return false
 								}
 								cur := store.Input.Peek()
+								runes := []rune(cur)
 								if k.Key == ui.KeyUp {
 									atFirstLine := cur == "" || !strings.Contains(cur, "\n")
 									if !atFirstLine && ta != nil {
 										start, _ := ta.TextSelection()
-										if start <= len(cur) {
-											atFirstLine = !strings.Contains(cur[:start], "\n")
+										if start >= 0 && start <= len(runes) {
+											atFirstLine = !strings.Contains(string(runes[:start]), "\n")
 										}
 									}
 									if atFirstLine {
@@ -373,8 +394,8 @@ func renderComposer(tok tokens.Tokens, store *ChatStore, cb ChatCallbacks, mobil
 									atLastLine := cur == "" || !strings.Contains(cur, "\n")
 									if !atLastLine && ta != nil {
 										_, end := ta.TextSelection()
-										if end <= len(cur) {
-											atLastLine = !strings.Contains(cur[end:], "\n")
+										if end >= 0 && end <= len(runes) {
+											atLastLine = !strings.Contains(string(runes[end:]), "\n")
 										}
 									}
 									if atLastLine {
@@ -417,6 +438,16 @@ func renderComposer(tok tokens.Tokens, store *ChatStore, cb ChatCallbacks, mobil
 						s.TextColor(tok.Text),
 						s.PlaceholderColor(tok.TextPlaceholder),
 					)
+					if store.FocusComposerSeq != nil {
+						ui.Effect(func() {
+							seq := store.FocusComposerSeq.Get()
+							if seq <= 0 || int64(seq) == store.lastHandledFocusSeq.Load() || ta == nil {
+								return
+							}
+							store.lastHandledFocusSeq.Store(int64(seq))
+							restoreComposerFocus()
+						})
+					}
 				}, func() {
 					ui.Text("请从上方选项中选择（按 Esc 可跳过）").Style(
 						s.FontSize(float32(tok.TextMeta)),
@@ -1257,6 +1288,7 @@ func renderTopEdgeContextMeter(tok tokens.Tokens, store *ChatStore) {
 		if store.ActiveContextTokens != nil {
 			_ = store.ActiveContextTokens.Get()
 		}
+		_ = store.Streaming.Get()
 		_ = store.Settings.Get()
 		_ = store.Turns.Get()
 		return store.ContextFraction()
@@ -1279,6 +1311,8 @@ func renderTopEdgeContextMeter(tok tokens.Tokens, store *ChatStore) {
 			pct := frac * 100
 			if streaming && pct < 24 {
 				pct = 24
+			} else if frac > 0 && pct < 1 {
+				pct = 1
 			}
 			col := tok.Text.Alpha(0.42)
 			if streaming {
@@ -1385,7 +1419,23 @@ func renderActivePageContextPill(tok tokens.Tokens, store *ChatStore) {
 		if store.ContextDetached != nil && store.ContextDetached.Get() {
 			return false
 		}
-		return !store.ActivePageContext.Get().IsZero()
+		page := store.ActivePageContext.Get()
+		if page.IsZero() {
+			return false
+		}
+		// Avoid showing the same filename twice within 100px when SendFileToNous
+		// has already staged this exact file URI as a DraftRefTokens chip.
+		if store.DraftRefTokens != nil && strings.TrimSpace(page.SelectedSummary) == "" && strings.TrimSpace(page.FocusStep) == "" && len(page.SelectedURIs) == 1 {
+			pageURI := strings.TrimSpace(page.SelectedURIs[0])
+			if pageURI != "" {
+				for _, ref := range store.DraftRefTokens.Get() {
+					if strings.EqualFold(strings.TrimSpace(ref.URI), pageURI) {
+						return false
+					}
+				}
+			}
+		}
+		return true
 	})
 	ui.Show(showPill, func() {
 		ui.Dynamic(func() {
@@ -1461,10 +1511,11 @@ func renderContextRingPopover(tok tokens.Tokens, store *ChatStore, cb ChatCallba
 			if store.ActiveContextTokens != nil {
 				_ = store.ActiveContextTokens.Get()
 			}
+			_ = store.Streaming.Get()
 			cw := store.ContextWindow()
 			used := store.EstimateSessionTokens()
 			frac := store.ContextFraction()
-			pct := int(frac * 100)
+			pctLabel := formatContextPercent(frac, used)
 			threshPct := store.EffectiveCompactThresholdPct()
 			thresh := int(float64(cw) * float64(threshPct) / 100.0)
 			cacheWrite := 0
@@ -1501,7 +1552,7 @@ func renderContextRingPopover(tok tokens.Tokens, store *ChatStore, cb ChatCallba
 							s.FontWeight(s.Semibold),
 							s.TextColor(tok.Text),
 						)
-						ui.Text(fmt.Sprintf("%d%%", pct)).Style(
+						ui.Text(pctLabel).Style(
 							s.FontSize(float32(tok.TextMeta)),
 							s.FontWeight(s.Semibold),
 							s.FontFeatures("tnum"),
@@ -1598,12 +1649,17 @@ func renderAlmaContextRingChip(tok tokens.Tokens, store *ChatStore, minHAttr s.A
 		if store.ActiveContextTokens != nil {
 			_ = store.ActiveContextTokens.Get()
 		}
+		_ = store.Streaming.Get()
 		_ = store.Settings.Get()
 		_ = store.Turns.Get()
 		return store.ContextFraction()
 	})
 	pctMemo := ui.NewMemo(func() int {
 		return int(fracMemo.Get() * 100)
+	})
+	pctLabelMemo := ui.NewMemo(func() string {
+		f := fracMemo.Get()
+		return formatContextPercent(f, store.EstimateSessionTokens())
 	})
 	warnMemo := ui.NewMemo(func() bool {
 		if mobileStreaming.Get() {
@@ -1681,9 +1737,7 @@ func renderAlmaContextRingChip(tok tokens.Tokens, store *ChatStore, minHAttr s.A
 					)
 				})
 				ui.Show(func() bool { return !mobileStreaming.Get() }, func() {
-					ui.Text(func() string {
-						return fmt.Sprintf("%d%%", pctMemo.Get())
-					}).Style(
+					ui.Text(pctLabelMemo).Style(
 						s.FontSize(float32(tok.TextMeta)),
 						s.FontFeatures("tnum"),
 						s.Dynamic(func() s.Attr {
@@ -1737,21 +1791,20 @@ func effortRingFrac(lv agent.EffortLevel) float32 {
 }
 
 // compactMobileModelAlias returns a concise model alias for narrow mobile
-// composer widths (especially 402px while streaming with 插话 + 排队 + Stop)
+// composer widths while streaming (with 插话 + 排队 + Stop sharing the row)
 // so the combined [深度环 | 模型名 ▾] chip stays readable instead of collapsing
-// to an empty `◯ | ▾`.
+// to an empty `◯ | ▾`. When idle, keep the full model name so flexbox only
+// ellipsizes if space genuinely runs out (never prematurely chopping
+// "Muse Ember 1.1" to "Muse Embe…").
 func compactMobileModelAlias(label string, streaming bool) string {
 	trimmed := strings.TrimSpace(label)
 	if trimmed == "" {
 		return ""
 	}
-	runes := []rune(trimmed)
 	if !streaming {
-		if len(runes) > 10 {
-			return string(runes[:9]) + "…"
-		}
 		return trimmed
 	}
+	runes := []rune(trimmed)
 	if len(runes) <= 7 {
 		return trimmed
 	}

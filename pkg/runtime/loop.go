@@ -1263,31 +1263,44 @@ func invokeModelWithOpts(ctx context.Context, m einomodel.ToolCallingChatModel, 
 			var streamIn, streamCached, streamCacheWrite, streamOut int
 			var streamCost float64
 			var lastFinish string
+			var outFallback fallbackTokenCounter
 			var runawayGuard control.RunawayArgsDetector
 			var reasoningGuard control.ReasoningLoopDetector
 			flushStreamUsage := func(completed bool) {
-				out.InputTokens += streamIn
-				out.CachedTokens += streamCached
-				out.CacheWriteTokens += streamCacheWrite
-				out.OutputTokens += streamOut
+				hasAPIUsage := streamIn > 0 || streamOut > 0
+				if hasAPIUsage {
+					out.InputTokens += streamIn
+					out.CachedTokens += streamCached
+					out.CacheWriteTokens += streamCacheWrite
+					out.OutputTokens += streamOut
+					if streamCost > 0 {
+						out.CostUSD += streamCost
+					} else {
+						modelID := strings.TrimSpace(out.ResolvedModel)
+						if modelID == "" && cfg.ModelProfile != nil {
+							modelID = strings.TrimSpace(cfg.ModelProfile.Name)
+						}
+						if est := modelpkg.EstimateCostUSD(modelID, streamIn, streamCached, streamOut); est > 0 {
+							out.CostUSD += est
+						}
+					}
+					sample = CacheUsageSample{
+						PromptTokens: streamIn,
+						CachedTokens: streamCached,
+						CacheWrite:   streamCacheWrite,
+					}
+					if completed {
+						recordStepContext(streamIn, streamOut, streamCached, streamCacheWrite)
+					}
+					return
+				}
 				if streamCost > 0 {
 					out.CostUSD += streamCost
-				} else if streamIn > 0 || streamOut > 0 {
-					modelID := strings.TrimSpace(out.ResolvedModel)
-					if modelID == "" && cfg.ModelProfile != nil {
-						modelID = strings.TrimSpace(cfg.ModelProfile.Name)
-					}
-					if est := modelpkg.EstimateCostUSD(modelID, streamIn, streamCached, streamOut); est > 0 {
-						out.CostUSD += est
-					}
 				}
-				sample = CacheUsageSample{
-					PromptTokens: streamIn,
-					CachedTokens: streamCached,
-					CacheWrite:   streamCacheWrite,
-				}
-				if completed && (streamIn > 0 || streamOut > 0) {
-					recordStepContext(streamIn, streamOut, streamCached, streamCacheWrite)
+				if completed && outFallback.tokens() > 0 {
+					estIn := estimateMessagesTokensFallback(msgs)
+					estOut := outFallback.tokens()
+					recordStepContext(estIn, estOut, 0, 0)
 				}
 			}
 			for {
@@ -1308,9 +1321,11 @@ func invokeModelWithOpts(ctx context.Context, m einomodel.ToolCallingChatModel, 
 					wd.TouchActivity(true)
 				}
 				if chunk.Content != "" {
+					outFallback.add(chunk.Content)
 					appendSubTurnText(out, cfg, chunk.Content, &needSubTurnSep)
 				}
 				if chunk.ReasoningContent != "" {
+					outFallback.add(chunk.ReasoningContent)
 					out.Reasoning += chunk.ReasoningContent
 					publishLoopEvent(cfg, control.HarnessEvent{Kind: control.EventThinkingDelta, Text: chunk.ReasoningContent})
 					if reasoningGuard.Feed(chunk.ReasoningContent) {
@@ -1319,9 +1334,15 @@ func invokeModelWithOpts(ctx context.Context, m einomodel.ToolCallingChatModel, 
 					}
 				}
 				for _, tc := range chunk.ToolCalls {
-					if tc.Function.Arguments != "" && runawayGuard.Feed(tc.Function.Arguments) {
-						flushStreamUsage(false)
-						return nil, sample, control.ErrRunawayToolArgs
+					if tc.Function.Name != "" {
+						outFallback.add(tc.Function.Name)
+					}
+					if tc.Function.Arguments != "" {
+						outFallback.add(tc.Function.Arguments)
+						if runawayGuard.Feed(tc.Function.Arguments) {
+							flushStreamUsage(false)
+							return nil, sample, control.ErrRunawayToolArgs
+						}
 					}
 				}
 				if chunk.ResponseMeta != nil {
@@ -1416,7 +1437,9 @@ func invokeModelWithOpts(ctx context.Context, m einomodel.ToolCallingChatModel, 
 			out.ResolvedModel = rm
 		}
 	}
-	if msg.ResponseMeta != nil && msg.ResponseMeta.Usage != nil {
+	hasGenUsage := msg.ResponseMeta != nil && msg.ResponseMeta.Usage != nil &&
+		(msg.ResponseMeta.Usage.PromptTokens > 0 || msg.ResponseMeta.Usage.CompletionTokens > 0)
+	if hasGenUsage {
 		u := msg.ResponseMeta.Usage
 		out.InputTokens += u.PromptTokens
 		out.CachedTokens += u.PromptTokenDetails.CachedTokens
@@ -1427,21 +1450,87 @@ func invokeModelWithOpts(ctx context.Context, m einomodel.ToolCallingChatModel, 
 			CachedTokens: u.PromptTokenDetails.CachedTokens,
 			CacheWrite:   u.PromptTokenDetails.CacheWriteTokens,
 		}
-		if u.PromptTokens > 0 || u.CompletionTokens > 0 {
-			recordStepContext(u.PromptTokens, u.CompletionTokens, u.PromptTokenDetails.CachedTokens, u.PromptTokenDetails.CacheWriteTokens)
-		}
-		if stepCost <= 0 && (u.PromptTokens > 0 || u.CompletionTokens > 0) {
+		recordStepContext(u.PromptTokens, u.CompletionTokens, u.PromptTokenDetails.CachedTokens, u.PromptTokenDetails.CacheWriteTokens)
+		if stepCost <= 0 {
 			modelID := strings.TrimSpace(out.ResolvedModel)
 			if modelID == "" && cfg.ModelProfile != nil {
 				modelID = strings.TrimSpace(cfg.ModelProfile.Name)
 			}
 			stepCost = modelpkg.EstimateCostUSD(modelID, u.PromptTokens, u.PromptTokenDetails.CachedTokens, u.CompletionTokens)
 		}
+	} else if msg.Content != "" || msg.ReasoningContent != "" || len(msg.ToolCalls) > 0 {
+		var outFallback fallbackTokenCounter
+		outFallback.add(msg.Content)
+		outFallback.add(msg.ReasoningContent)
+		for _, tc := range msg.ToolCalls {
+			outFallback.add(tc.Function.Name)
+			outFallback.add(tc.Function.Arguments)
+		}
+		estIn := estimateMessagesTokensFallback(msgs)
+		estOut := outFallback.tokens()
+		if estIn > 0 || estOut > 0 {
+			recordStepContext(estIn, estOut, 0, 0)
+		}
 	}
 	if stepCost > 0 {
 		out.CostUSD += stepCost
 	}
 	return msg, sample, nil
+}
+
+type fallbackTokenCounter struct {
+	nonASCII int
+	ascii    int
+}
+
+func (c *fallbackTokenCounter) add(s string) {
+	for _, r := range s {
+		if r > 0x7f {
+			c.nonASCII++
+		} else {
+			c.ascii++
+		}
+	}
+}
+
+func (c fallbackTokenCounter) tokens() int {
+	if c.nonASCII == 0 && c.ascii == 0 {
+		return 0
+	}
+	// ~2 chars/token for CJK/non-ASCII, ~4 chars/token for ASCII prose/code.
+	est := (c.nonASCII+1)/2 + (c.ascii+3)/4
+	if est < 1 {
+		return 1
+	}
+	return est
+}
+
+func estimateMessagesTokensFallback(msgs []*schema.Message) int {
+	var c fallbackTokenCounter
+	overhead := 0
+	for _, msg := range msgs {
+		if msg == nil {
+			continue
+		}
+		overhead += 4
+		c.add(msg.Content)
+		c.add(msg.ReasoningContent)
+		for _, tc := range msg.ToolCalls {
+			c.add(tc.Function.Name)
+			c.add(tc.Function.Arguments)
+		}
+		for _, part := range msg.UserInputMultiContent {
+			c.add(part.Text)
+			if part.Image != nil {
+				overhead += 256
+			}
+		}
+	}
+	total := overhead + c.tokens()
+	if total < 1 && len(msgs) > 0 {
+		return 1
+	}
+	return total
 }
 
 func drainSteeringIntoTurn(cfg LoopConfig, msgs *[]*schema.Message) {

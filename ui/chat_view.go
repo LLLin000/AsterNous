@@ -125,7 +125,7 @@ func RenderChat(store *ChatStore, cb ChatCallbacks) ui.Element {
 				s.Radius(float32(tok.ControlRadius)),
 				s.Background(tok.Fill1),
 			).Children(func() {
-				ui.Text(formatted).Selectable().Style(
+				ui.Text(formatted).Style(
 					s.FontSize(float32(tok.TextBody)),
 					s.FontFeatures("tnum"),
 					s.TextColor(tok.Text),
@@ -135,8 +135,15 @@ func RenderChat(store *ChatStore, cb ChatCallbacks) ui.Element {
 		Reveal:         &markdown.Reveal{Unit: markdown.ByWord},
 		ShareSelection: true,
 	}, chatfence.Config{
-		Tokens:                 tok,
-		OnInsertAsterML:        cb.OnInsertAsterML,
+		Tokens: tok,
+		OnInsertAsterML: func(md string) {
+			if store != nil && !store.CanInsertIntoActiveNote() {
+				return
+			}
+			if cb.OnInsertAsterML != nil {
+				cb.OnInsertAsterML(md)
+			}
+		},
 		OnInsertAsterMLChecked: insertChecked,
 		OnZoomSVG:              cb.OnZoomSVG,
 		OnAct:                  cb.OnAct,
@@ -215,13 +222,20 @@ func RenderChat(store *ChatStore, cb ChatCallbacks) ui.Element {
 						if scrollOffset == nil {
 							scrollOffset = store.ScrollOffset
 						}
+						forceBottom := false
+						if store.ScrollToBottomSeq != nil {
+							if seq := store.ScrollToBottomSeq.Peek(); seq > 0 && int64(seq) != store.lastHandledScrollBottomSeq.Load() {
+								store.lastHandledScrollBottomSeq.Store(int64(seq))
+								forceBottom = true
+							}
+						}
 						prevY := ui.Untrack(scrollState.Y)
 						prevMaxY := ui.Untrack(scrollState.MaxY)
 						restoreY := prevY
 						if restoreY <= 0 && scrollOffset != nil {
 							restoreY = scrollOffset.Peek()
 						}
-						restoreMidFeed := restoreY > 0 && (prevMaxY <= 0 || restoreY < prevMaxY-4)
+						restoreMidFeed := !forceBottom && restoreY > 0 && (prevMaxY <= 0 || restoreY < prevMaxY-32)
 
 						list := ui.List(store.Turns, func(t *agent.TurnModel) string {
 							if t == nil {
@@ -232,18 +246,29 @@ func RenderChat(store *ChatStore, cb ChatCallbacks) ui.Element {
 							if t == nil {
 								return
 							}
-							ui.Column().Style(
+							ext := store.TurnExtOf(t.ID)
+							rowWrap := ui.Column().Style(
 								s.Width(s.Fill),
 								s.MinWidth(0),
 								s.Align(s.Center),
-							).Children(func() {
+								s.Dynamic(func() s.Attr {
+									turns := store.Turns.Get()
+									if len(turns) > 0 && turns[len(turns)-1] == t {
+										return s.Padding(0, 0, float32(tok.Spacing24), 0)
+									}
+									return s.Padding(0)
+								}),
+							)
+							if !t.Mine {
+								attachAssistantTurnMenu(tok, rowWrap, t, ext, store, cb)
+							}
+							rowWrap.Children(func() {
 								ui.Column().Style(
 									s.Width(s.Fill),
 									s.MinWidth(0),
 									s.MaxWidth(760),
 									s.Gap(float32(tok.Spacing4)),
 								).Children(func() {
-									ext := store.TurnExtOf(t.ID)
 									if t.Mine {
 										renderUserBubbleZH(tok, t, ext, store, cb)
 										return
@@ -271,6 +296,31 @@ func RenderChat(store *ChatStore, cb ChatCallbacks) ui.Element {
 						list.Element.TrackScroll(scrollState)
 						if restoreMidFeed {
 							scrollState.ScrollTo(0, restoreY)
+						} else if c := tryCurrentUIContext(); c != nil {
+							c.Post(func() {
+								if list.Valid() {
+									list.ScrollToEnd()
+								}
+							})
+						}
+						if store.ScrollToBottomSeq != nil {
+							ui.Effect(func() {
+								seq := store.ScrollToBottomSeq.Get()
+								if seq <= 0 || int64(seq) == store.lastHandledScrollBottomSeq.Load() {
+									return
+								}
+								store.lastHandledScrollBottomSeq.Store(int64(seq))
+								if list.Valid() {
+									list.ScrollToEnd()
+								}
+								if c := tryCurrentUIContext(); c != nil {
+									c.Post(func() {
+										if list.Valid() {
+											list.ScrollToEnd()
+										}
+									})
+								}
+							})
 						}
 						if scrollOffset != nil {
 							ui.Watch(scrollState.Y, func(y, _ float32) {
@@ -289,9 +339,8 @@ func RenderChat(store *ChatStore, cb ChatCallbacks) ui.Element {
 									motion.TactilePress(),
 									ui.Animate(&ui.Transition{Animation: motion.Snappy, Opacity: true, Pose: true, Colors: true}),
 									craft.ElevationStyle(tok, craft.LevelFloating),
-									s.Position(s.Absolute),
+									s.Attach(s.AnchorBottom, s.AnchorBottom),
 									s.Bottom(float32(tok.Spacing12)),
-									s.AlignSelf(s.Center),
 									s.ZIndex(20),
 									s.Direction(s.Horizontal),
 									s.Align(s.Center),
@@ -576,12 +625,20 @@ func renderUserBubbleZH(tok tokens.Tokens, turn *agent.TurnModel, ext *TurnExt, 
 	})
 }
 
-func renderAssistantTurnZH(tok tokens.Tokens, turn *agent.TurnModel, ext *TurnExt, store *ChatStore, cb ChatCallbacks, opts agent.TurnOptions, onOpenMedia func(string)) {
-	c := tryCurrentUIContext()
-	mdOpts := opts.Markdown
-	if mdOpts == nil {
-		mdOpts = &markdown.Options{ShareSelection: true}
+func resolveTurnEntryID(ext *TurnExt) string {
+	if ext == nil {
+		return ""
 	}
+	if ext.EntryIDSig != nil {
+		if sigID := strings.TrimSpace(ext.EntryIDSig.Peek()); sigID != "" {
+			return sigID
+		}
+	}
+	return strings.TrimSpace(ext.EntryID)
+}
+
+func attachAssistantTurnMenu(tok tokens.Tokens, target ui.Element, turn *agent.TurnModel, ext *TurnExt, store *ChatStore, cb ChatCallbacks) {
+	c := tryCurrentUIContext()
 	insertChecked := cb.OnInsertAsterMLChecked
 	if insertChecked == nil && store != nil {
 		insertChecked = store.OnInsertAsterMLChecked
@@ -590,14 +647,7 @@ func renderAssistantTurnZH(tok tokens.Tokens, turn *agent.TurnModel, ext *TurnEx
 	if insertFn == nil && store != nil {
 		insertFn = store.OnInsertAsterML
 	}
-	orbPadTop := float32(tok.Spacing4) * 0.5
-	turnRow := ui.Row().Style(
-		s.Width(s.Fill),
-		s.MaxWidth(760),
-		s.Align(s.Start),
-		s.Gap(float32(tok.Spacing12)),
-	)
-	craft.ContextMenu(tok, turnRow, func(m *craft.Menu) {
+	craft.ContextMenu(tok, target, func(m *craft.Menu) {
 		rawMD := strings.TrimRight(turn.Text.Peek(), "\r\n")
 		empty := strings.TrimSpace(rawMD) == ""
 		m.Item("复制 Markdown").Disabled(empty).OnClick(func() {
@@ -614,25 +664,53 @@ func renderAssistantTurnZH(tok tokens.Tokens, turn *agent.TurnModel, ext *TurnEx
 			writeChatClipboard(c, plain)
 		})
 		if insertChecked != nil || insertFn != nil {
+			canInsert := !empty && (store == nil || store.CanInsertIntoActiveNote())
 			m.Separator()
-			m.Item("插入当前笔记").Disabled(empty).OnClick(func() {
+			m.Item("插入当前笔记").Disabled(!canInsert).OnClick(func() {
 				trimmed := strings.TrimSpace(rawMD)
 				if trimmed == "" {
 					return
 				}
+				if store != nil && !store.CanInsertIntoActiveNote() {
+					return
+				}
 				if insertChecked != nil {
-					if insertChecked(trimmed) && store != nil && store.GlobalStatus != nil {
-						store.GlobalStatus.Set("已插入当前笔记")
-					}
+					_ = insertChecked(trimmed)
 					return
 				}
 				insertFn(trimmed)
-				if store != nil && store.GlobalStatus != nil {
-					store.GlobalStatus.Set("已插入当前笔记")
-				}
 			})
 		}
+		entryID := resolveTurnEntryID(ext)
+		canBranch := store != nil && store.Hooks.OnBranch != nil && entryID != ""
+		canRewind := store != nil && store.Hooks.OnRewind != nil && entryID != ""
+		m.Separator()
+		m.Item("从此分叉").Disabled(!canBranch).OnClick(func() {
+			if canBranch {
+				_, _ = store.Hooks.OnBranch(entryID, "分叉试验")
+			}
+		})
+		m.Item("回退到此").Disabled(!canRewind).OnClick(func() {
+			if canRewind {
+				_ = store.Hooks.OnRewind(entryID)
+			}
+		})
 	})
+}
+
+func renderAssistantTurnZH(tok tokens.Tokens, turn *agent.TurnModel, ext *TurnExt, store *ChatStore, cb ChatCallbacks, opts agent.TurnOptions, onOpenMedia func(string)) {
+	mdOpts := opts.Markdown
+	if mdOpts == nil {
+		mdOpts = &markdown.Options{ShareSelection: true}
+	}
+	orbPadTop := float32(tok.Spacing4) * 0.5
+	turnRow := ui.Row().Style(
+		s.Width(s.Fill),
+		s.MaxWidth(760),
+		s.Align(s.Start),
+		s.Gap(float32(tok.Spacing12)),
+	)
+	attachAssistantTurnMenu(tok, turnRow, turn, ext, store, cb)
 	turnRow.Children(func() {
 		ui.Box().Style(s.Padding(orbPadTop, 0, 0, 0), s.NoShrink(true)).Children(func() {
 			ui.DynamicOn(turn.OrbState, func(st agent.OrbState) {
@@ -897,7 +975,7 @@ func renderThinkingPillZH(tok tokens.Tokens, turn *agent.TurnModel, ext *TurnExt
 				s.Gap(float32(tok.Spacing8)),
 			).Children(func() {
 				ui.Box().Style(s.Width(1), s.Background(tok.Line2))
-				ui.Text(func() string { return strings.TrimSpace(turn.Thinking.Get()) }).Selectable().Style(
+				ui.Text(func() string { return strings.TrimSpace(turn.Thinking.Get()) }).Style(
 					s.FontSize(float32(tok.TextMeta)),
 					s.TextColor(tok.TextMuted),
 					s.Grow(1),
@@ -1124,7 +1202,7 @@ func renderCollapsibleDiffBox(tok tokens.Tokens, diffText string) {
 				s.Radius(float32(tok.Spacing4)/2),
 				s.Background(bg),
 			).Children(func() {
-				ui.Text(line).Selectable().Style(
+				ui.Text(line).Style(
 					s.FontSize(float32(tok.TextMeta)),
 					s.TextColor(col),
 				)
@@ -1175,7 +1253,7 @@ func renderAskUserAnswerEchoes(tok tokens.Tokens, echoes []AskUserEcho) {
 					s.SingleLine(true),
 					s.NoShrink(true),
 				)
-				ui.Text(body).Selectable().Style(
+				ui.Text(body).Style(
 					s.FontSize(float32(tok.TextMeta)),
 					s.TextColor(tok.Text),
 					s.Grow(1),
@@ -1366,7 +1444,7 @@ func renderCompactionDivider(tok tokens.Tokens, div CompactionDivider) {
 					)
 				}
 				if strings.TrimSpace(div.Summary) != "" {
-					ui.Text(div.Summary).Selectable().Style(
+					ui.Text(div.Summary).Style(
 						s.FontSize(float32(tok.TextMeta)),
 						s.TextColor(tok.TextMuted),
 					)
@@ -1575,7 +1653,7 @@ func renderQuietTurnActions(tok tokens.Tokens, turn *agent.TurnModel, ext *TurnE
 					if summary == "" {
 						return
 					}
-					ui.Text(summary).Selectable().Style(
+					ui.Text(summary).Style(
 						s.FontSize(float32(tok.TextMeta)),
 						s.FontFeatures("tnum"),
 						s.TextColor(tok.TextPlaceholder),
@@ -1925,7 +2003,7 @@ func renderNarrationRowZH(tok tokens.Tokens, act agent.ActivityItem) {
 			s.Background(tok.Line2),
 			s.NoShrink(true),
 		)
-		ui.Text(body).Selectable().Style(
+		ui.Text(body).Style(
 			s.FontSize(float32(tok.TextMeta)),
 			s.TextColor(tok.TextMuted),
 			s.Grow(1),
@@ -2144,7 +2222,7 @@ func renderCalmMarkdownTable(tok tokens.Tokens, d *parser.Document, idx int) boo
 										weight = s.Semibold
 										fontSz = float32(tok.TextMeta)
 									}
-									ui.Text(cellText).Selectable().Style(
+									ui.Text(cellText).Style(
 										s.FontSize(fontSz),
 										s.FontWeight(weight),
 										s.FontFeatures("tnum"),
@@ -2432,7 +2510,7 @@ func renderTimelineRowZH(tok tokens.Tokens, act agent.ActivityItem, meta ToolCal
 		})
 		if act.Error != "" {
 			errTxt := humanizeToolErrorZH(act.Error)
-			ui.Text(errTxt).Selectable().Style(
+			ui.Text(errTxt).Style(
 				s.FontSize(float32(tok.TextMeta)),
 				s.TextColor(tok.DangerText),
 			)
@@ -2443,7 +2521,7 @@ func renderTimelineRowZH(tok tokens.Tokens, act agent.ActivityItem, meta ToolCal
 				s.Gap(float32(tok.Spacing8)),
 			).Children(func() {
 				ui.Box().Style(s.Width(1), s.Background(tok.Line2))
-				ui.Text(act.Output).Selectable().Style(
+				ui.Text(act.Output).Style(
 					s.FontSize(float32(tok.TextMeta)),
 					s.TextColor(tok.TextMuted),
 					s.Grow(1),

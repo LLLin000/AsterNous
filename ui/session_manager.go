@@ -102,6 +102,8 @@ type SessionManager struct {
 	ActiveID       *ui.Signal[string]
 	AggregateState *ui.Signal[AttentionState]
 	Version        *ui.Signal[int]
+	renamingID     *ui.Signal[string]
+	renameDraft    *ui.Signal[string]
 }
 
 // NewSessionManager creates a multi-session manager anchored to baseCfg.
@@ -123,6 +125,8 @@ func NewSessionManager(baseCfg ControllerConfig) *SessionManager {
 		ActiveID:       ui.NewSignal(initialID),
 		AggregateState: ui.NewSignal(AttentionIdle),
 		Version:        ui.NewSignal(0),
+		renamingID:     ui.NewSignal(""),
+		renameDraft:    ui.NewSignal(""),
 	}
 	m.OpenOrActivateSession(initialID)
 	return m
@@ -412,6 +416,14 @@ func (m *SessionManager) OpenOrActivateSession(sessionID string) *ManagedSession
 		m.OpenTabIDs.Set(tabs)
 		m.ActiveID.Set(sid)
 		m.MarkSessionRead(sid)
+		if ms != nil && ms.Store != nil {
+			ss := ms.Store.ChatScrollState()
+			curY := ui.Untrack(ss.Y)
+			maxY := ui.Untrack(ss.MaxY)
+			if curY <= 0 || (maxY > 0 && curY >= maxY-32) {
+				ms.Store.RequestScrollToBottom()
+			}
+		}
 		m.Version.Set(m.Version.Peek() + 1)
 	})
 	return ms
@@ -957,7 +969,7 @@ func RenderSessionTabBar(tok tokens.Tokens, mgr *SessionManager, cb ChatCallback
 							continue
 						}
 						isActive := sid == activeID
-						renderSessionTabItem(tok, mgr, ms, isActive, len(ids) > 1)
+						renderSessionTabItem(tok, mgr, ms, isActive, len(ids) > 1, cb)
 					}
 				})
 			})
@@ -995,7 +1007,50 @@ func RenderSessionTabBar(tok tokens.Tokens, mgr *SessionManager, cb ChatCallback
 				}
 			})
 		})
+		ui.Show(func() bool { return mgr.renamingID != nil && mgr.renamingID.Get() != "" }, func() {
+			renderSessionTabInlineRename(tok, mgr)
+		})
 		components.HairlineDivider()
+	})
+}
+
+func renderSessionTabInlineRename(tok tokens.Tokens, mgr *SessionManager) {
+	if mgr == nil || mgr.renamingID == nil || mgr.renameDraft == nil {
+		return
+	}
+	commit := func() {
+		sid := strings.TrimSpace(mgr.renamingID.Peek())
+		next := strings.TrimSpace(mgr.renameDraft.Peek())
+		mgr.renamingID.Set("")
+		if sid == "" || next == "" {
+			return
+		}
+		if err := mgr.RenameSession(sid, next); err != nil {
+			mgr.updateSessionTitle(sid, next, "user")
+		}
+	}
+	cancel := func() {
+		mgr.renamingID.Set("")
+	}
+	ui.Row().Style(
+		s.Width(s.Fill),
+		s.Align(s.Center),
+		s.Gap(float32(tok.Spacing4)),
+		s.Padding(float32(tok.Spacing4), float32(tok.Spacing8)),
+		s.Background(tok.Fill1),
+	).Children(func() {
+		tb := components.TextBox(mgr.renameDraft, components.TextBoxOptions{
+			Placeholder: "输入会话名称…",
+		}).Style(s.Grow(1), s.MinWidth(0))
+		tb.OnShortcut(0, ui.KeyEnter, commit)
+		tb.OnShortcut(0, ui.KeyEscape, cancel)
+
+		components.ButtonWith("保存", components.ButtonOptions{
+			Variant: components.ButtonPrimary,
+		}).Style(s.Radius(float32(tok.ControlRadius))).OnClick(commit)
+		components.ButtonWith("取消", components.ButtonOptions{
+			Variant: components.ButtonGhost,
+		}).Style(s.Radius(float32(tok.ControlRadius))).OnClick(cancel)
 	})
 }
 
@@ -1051,7 +1106,7 @@ func clearManagedSession(mgr *SessionManager, ms *ManagedSession) {
 	}
 }
 
-func renderSessionTabItem(tok tokens.Tokens, mgr *SessionManager, ms *ManagedSession, isActive, showClose bool) {
+func renderSessionTabItem(tok tokens.Tokens, mgr *SessionManager, ms *ManagedSession, isActive, showClose bool, cb ChatCallbacks) {
 	bg := s.Transparent
 	fg := tok.TextMuted
 	weight := s.Medium
@@ -1078,6 +1133,21 @@ func renderSessionTabItem(tok tokens.Tokens, mgr *SessionManager, ms *ManagedSes
 		m.Item("新建会话").OnClick(func() {
 			mgr.NewSessionTab()
 		})
+		m.Item("重命名会话").OnClick(func() {
+			if mgr.renameDraft == nil {
+				mgr.renameDraft = ui.NewSignal("")
+			}
+			if mgr.renamingID == nil {
+				mgr.renamingID = ui.NewSignal("")
+			}
+			mgr.renameDraft.Set(ms.Title.Peek())
+			mgr.renamingID.Set(ms.ID)
+		})
+		if cb.OnExpandSessionTab != nil {
+			m.Item("在新标签页展开").OnClick(func() {
+				cb.OnExpandSessionTab(ms.ID)
+			})
+		}
 		if ms.Store != nil {
 			m.Item("清空当前会话").OnClick(func() {
 				clearManagedSession(mgr, ms)

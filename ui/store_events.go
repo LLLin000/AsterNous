@@ -1625,7 +1625,7 @@ func (s *ChatStore) applySceneUpdatedLocked(ev control.HarnessEvent) {
 		Kind: agent.PartScene,
 		Size: string(sc.Spec.WidgetSize),
 		Render: func() {
-			RenderInteractiveSceneCard(components.Tokens(), cardState, s.OnInsertAsterML)
+			RenderInteractiveSceneCard(components.Tokens(), cardState, s.safeSceneInsertFn())
 		},
 	})
 }
@@ -1718,6 +1718,9 @@ func (s *ChatStore) applyDraftWidgetUpdatedLocked(ev control.HarnessEvent) {
 		return s.OnPatchDraftWidget(draftID, patch)
 	}
 	card.OnCommit = func(draftID string) (asternous.ACIResponse, error) {
+		if !s.CanInsertIntoActiveNote() {
+			return asternous.ACIResponse{}, fmt.Errorf("当前页为只读文件，请先切换到实验笔记再插入")
+		}
 		if s.OnCommitDraftWidget == nil {
 			return asternous.ACIResponse{}, fmt.Errorf("draft commit handler not configured")
 		}
@@ -1890,9 +1893,27 @@ func (s *ChatStore) AttachInteractiveScene(turnID string, sc *asterviz.Interacti
 		Kind: agent.PartScene,
 		Size: string(sc.Spec.WidgetSize),
 		Render: func() {
-			RenderInteractiveSceneCard(components.Tokens(), cardState, s.OnInsertAsterML)
+			RenderInteractiveSceneCard(components.Tokens(), cardState, s.safeSceneInsertFn())
 		},
 	})
+}
+
+func (s *ChatStore) safeSceneInsertFn() func(string) {
+	if s == nil || (s.OnInsertAsterMLChecked == nil && s.OnInsertAsterML == nil) {
+		return nil
+	}
+	return func(aml string) {
+		if s.OnInsertAsterMLChecked != nil {
+			_ = s.OnInsertAsterMLChecked(aml)
+			return
+		}
+		if !s.CanInsertIntoActiveNote() {
+			return
+		}
+		if s.OnInsertAsterML != nil {
+			s.OnInsertAsterML(aml)
+		}
+	}
 }
 
 // AttachInteractiveSceneWithPatch is AttachInteractiveScene with OnPatchScene wired.

@@ -1160,9 +1160,14 @@ func (a *Adapter) decode(data []byte) (*schema.Message, error) {
 				Input        int `json:"input_tokens"`
 				Output       int `json:"output_tokens"`
 				Total        int `json:"total_tokens"`
+				Prompt       int `json:"prompt_tokens"`
+				Completion   int `json:"completion_tokens"`
 				InputDetails struct {
 					Cached int `json:"cached_tokens"`
 				} `json:"input_tokens_details"`
+				PromptDetails struct {
+					Cached int `json:"cached_tokens"`
+				} `json:"prompt_tokens_details"`
 				Cost float64 `json:"cost"`
 			} `json:"usage"`
 		}
@@ -1201,9 +1206,21 @@ func (a *Adapter) decode(data []byte) (*schema.Message, error) {
 		if m.Content == "" && r.OutputText != "" {
 			m.Content = r.OutputText
 		}
+		inTok := r.Usage.Input
+		if inTok == 0 {
+			inTok = r.Usage.Prompt
+		}
+		outTok := r.Usage.Output
+		if outTok == 0 {
+			outTok = r.Usage.Completion
+		}
+		cachedTok := r.Usage.InputDetails.Cached
+		if cachedTok == 0 {
+			cachedTok = r.Usage.PromptDetails.Cached
+		}
 		total := r.Usage.Total
 		if total == 0 {
-			total = r.Usage.Input + r.Usage.Output
+			total = inTok + outTok
 		}
 		finish := r.Status
 		if finish == "" && len(m.ToolCalls) > 0 {
@@ -1212,10 +1229,10 @@ func (a *Adapter) decode(data []byte) (*schema.Message, error) {
 		m.ResponseMeta = &schema.ResponseMeta{
 			FinishReason: finish,
 			Usage: &schema.TokenUsage{
-				PromptTokens:       r.Usage.Input,
-				CompletionTokens:   r.Usage.Output,
+				PromptTokens:       inTok,
+				CompletionTokens:   outTok,
 				TotalTokens:        total,
-				PromptTokenDetails: schema.PromptTokenDetails{CachedTokens: r.Usage.InputDetails.Cached},
+				PromptTokenDetails: schema.PromptTokenDetails{CachedTokens: cachedTok},
 			},
 		}
 		setOpenAIExtra(&m, r.Usage.Cost, "", r.Model)
@@ -1455,14 +1472,29 @@ func (a *Adapter) streamEventWithState(raw []byte, eventName string, respState *
 			setOpenAIExtra(&m, 0, r.Provider, r.Model)
 		}
 	case DialectOpenAIResponses:
+		type responsesUsage struct {
+			Input        int `json:"input_tokens"`
+			Output       int `json:"output_tokens"`
+			Total        int `json:"total_tokens"`
+			Prompt       int `json:"prompt_tokens"`
+			Completion   int `json:"completion_tokens"`
+			InputDetails struct {
+				Cached int `json:"cached_tokens"`
+			} `json:"input_tokens_details"`
+			PromptDetails struct {
+				Cached int `json:"cached_tokens"`
+			} `json:"prompt_tokens_details"`
+			Cost float64 `json:"cost"`
+		}
 		var e struct {
-			Type        string `json:"type"`
-			OutputIndex int    `json:"output_index"`
-			ItemID      string `json:"item_id"`
-			CallID      string `json:"call_id"`
-			Name        string `json:"name"`
-			Delta       string `json:"delta"`
-			Arguments   string `json:"arguments"`
+			Type        string          `json:"type"`
+			OutputIndex int             `json:"output_index"`
+			ItemID      string          `json:"item_id"`
+			CallID      string          `json:"call_id"`
+			Name        string          `json:"name"`
+			Delta       string          `json:"delta"`
+			Arguments   string          `json:"arguments"`
+			Usage       *responsesUsage `json:"usage"`
 			Item        *struct {
 				Type      string `json:"type"`
 				ID        string `json:"id"`
@@ -1471,21 +1503,43 @@ func (a *Adapter) streamEventWithState(raw []byte, eventName string, respState *
 				Arguments string `json:"arguments"`
 			} `json:"item"`
 			Response *struct {
-				Model  string `json:"model"`
-				Status string `json:"status"`
-				Usage  *struct {
-					Input        int `json:"input_tokens"`
-					Output       int `json:"output_tokens"`
-					Total        int `json:"total_tokens"`
-					InputDetails struct {
-						Cached int `json:"cached_tokens"`
-					} `json:"input_tokens_details"`
-					Cost float64 `json:"cost"`
-				} `json:"usage"`
+				Model  string          `json:"model"`
+				Status string          `json:"status"`
+				Usage  *responsesUsage `json:"usage"`
 			} `json:"response"`
 		}
 		if err := json.Unmarshal(raw, &e); err != nil {
 			return nil, err
+		}
+		extractRespUsage := func(u *responsesUsage) (*schema.TokenUsage, float64) {
+			if u == nil {
+				return nil, 0
+			}
+			in := u.Input
+			if in == 0 {
+				in = u.Prompt
+			}
+			out := u.Output
+			if out == 0 {
+				out = u.Completion
+			}
+			total := u.Total
+			if total == 0 {
+				total = in + out
+			}
+			cached := u.InputDetails.Cached
+			if cached == 0 {
+				cached = u.PromptDetails.Cached
+			}
+			if in == 0 && out == 0 && total == 0 && cached == 0 {
+				return nil, u.Cost
+			}
+			return &schema.TokenUsage{
+				PromptTokens:       in,
+				CompletionTokens:   out,
+				TotalTokens:        total,
+				PromptTokenDetails: schema.PromptTokenDetails{CachedTokens: cached},
+			}, u.Cost
 		}
 		evType := e.Type
 		if evType == "" {
@@ -1558,24 +1612,39 @@ func (a *Adapter) streamEventWithState(raw []byte, eventName string, respState *
 					Function: schema.FunctionCall{Name: e.Name, Arguments: e.Arguments},
 				})
 			}
-		case "response.completed":
+		case "response.completed", "response.done", "response.incomplete":
+			status := ""
+			modelName := ""
+			var usageSrc *responsesUsage
 			if e.Response != nil {
-				m.ResponseMeta = &schema.ResponseMeta{FinishReason: e.Response.Status}
+				status = e.Response.Status
+				modelName = e.Response.Model
+				usageSrc = e.Response.Usage
+			}
+			if usageSrc == nil {
+				usageSrc = e.Usage
+			}
+			if status != "" || usageSrc != nil || modelName != "" {
+				m.ResponseMeta = &schema.ResponseMeta{FinishReason: status}
 				var costUSD float64
-				if e.Response.Usage != nil {
-					total := e.Response.Usage.Total
-					if total == 0 {
-						total = e.Response.Usage.Input + e.Response.Usage.Output
-					}
-					m.ResponseMeta.Usage = &schema.TokenUsage{
-						PromptTokens:       e.Response.Usage.Input,
-						CompletionTokens:   e.Response.Usage.Output,
-						TotalTokens:        total,
-						PromptTokenDetails: schema.PromptTokenDetails{CachedTokens: e.Response.Usage.InputDetails.Cached},
-					}
-					costUSD = e.Response.Usage.Cost
+				if tu, c := extractRespUsage(usageSrc); tu != nil {
+					m.ResponseMeta.Usage = tu
+					costUSD = c
 				}
-				setOpenAIExtra(&m, costUSD, "", e.Response.Model)
+				setOpenAIExtra(&m, costUSD, "", modelName)
+			}
+		default:
+			usageSrc := e.Usage
+			if usageSrc == nil && e.Response != nil {
+				usageSrc = e.Response.Usage
+			}
+			if tu, costUSD := extractRespUsage(usageSrc); tu != nil {
+				m.ResponseMeta = &schema.ResponseMeta{Usage: tu}
+				modelName := ""
+				if e.Response != nil {
+					modelName = e.Response.Model
+				}
+				setOpenAIExtra(&m, costUSD, "", modelName)
 			}
 		}
 	case DialectAnthropic:

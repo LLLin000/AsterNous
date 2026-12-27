@@ -825,3 +825,69 @@ func TestHelpCardsMassVolumeAndUTF8SafeTruncation(t *testing.T) {
 		}
 	}
 }
+
+type usageOmittedStreamModel struct {
+	chunks []string
+}
+
+func (m *usageOmittedStreamModel) Generate(_ context.Context, _ []*schema.Message, _ ...einomodel.Option) (*schema.Message, error) {
+	return schema.AssistantMessage(strings.Join(m.chunks, ""), nil), nil
+}
+
+func (m *usageOmittedStreamModel) Stream(_ context.Context, _ []*schema.Message, _ ...einomodel.Option) (*schema.StreamReader[*schema.Message], error) {
+	sr, sw := schema.Pipe[*schema.Message](len(m.chunks) + 1)
+	go func() {
+		defer sw.Close()
+		for _, ch := range m.chunks {
+			sw.Send(schema.AssistantMessage(ch, nil), nil)
+		}
+	}()
+	return sr, nil
+}
+
+func (m *usageOmittedStreamModel) WithTools(_ []*schema.ToolInfo) (einomodel.ToolCallingChatModel, error) {
+	return m, nil
+}
+
+func TestRuntime_StreamOmittedUsageFallbackContextTokens(t *testing.T) {
+	ctx := context.Background()
+	mdl := &usageOmittedStreamModel{
+		chunks: []string{"结合流式细胞术杀伤实验数据，", "在 10:1 效靶比下 CAR-T 组的特异裂解率达到 84.3%。"},
+	}
+	sess, err := OpenSession(ctx, SessionConfig{
+		VaultRoot:       t.TempDir(),
+		SessionID:       "s-omitted-usage-fallback",
+		Model:           mdl,
+		EnableStreaming: true,
+		EvalPolicy:      EvalPolicy{MobileMode: true},
+	})
+	if err != nil {
+		t.Fatalf("OpenSession: %v", err)
+	}
+	defer sess.Close()
+
+	evCh, unsub := sess.Harness.Bus.Subscribe(64)
+	defer unsub()
+
+	res, err := sess.SendContent(ctx, "请分析 CAR-T 24h 杀伤数据并计算不同效靶比下的裂解率均值。", nil, "")
+	if err != nil {
+		t.Fatalf("SendContent: %v", err)
+	}
+	if res.ActiveContextTokens <= 0 {
+		t.Fatalf("expected non-zero ActiveContextTokens fallback when provider omits usage, got %d", res.ActiveContextTokens)
+	}
+	// Billing counters must remain honest (0) when no API usage was reported.
+	if res.InputTokens != 0 || res.OutputTokens != 0 || res.CostUSD != 0 {
+		t.Fatalf("expected API billing counters to remain 0 when provider omits usage, got in=%d out=%d cost=%v", res.InputTokens, res.OutputTokens, res.CostUSD)
+	}
+	sess.Harness.Bus.Close()
+	sawCtxEvent := false
+	for ev := range evCh {
+		if ev.Kind == control.EventContextUsage && ev.ContextTokens > 0 {
+			sawCtxEvent = true
+		}
+	}
+	if !sawCtxEvent {
+		t.Fatal("expected EventContextUsage with ContextTokens > 0 emitted on bus when stream omits usage")
+	}
+}

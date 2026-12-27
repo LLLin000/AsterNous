@@ -199,3 +199,45 @@ func TestEstimateCostUSD(t *testing.T) {
 		}
 	}
 }
+
+func TestOpenAIResponses_UsageAliasesAndDoneEvent(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"结果正常\"}\n\n")
+		_, _ = io.WriteString(w, "event: response.done\ndata: {\"type\":\"response.done\",\"usage\":{\"prompt_tokens\":3200,\"completion_tokens\":480,\"prompt_tokens_details\":{\"cached_tokens\":600}}}\n\n")
+	}))
+	defer srv.Close()
+
+	a, err := NewAdapter(Config{
+		Dialect: DialectOpenAIResponses,
+		BaseURL: srv.URL + "/v1",
+		APIKey:  "test-key",
+		Model:   "muse-ember-1.1",
+	})
+	if err != nil {
+		t.Fatalf("NewAdapter: %v", err)
+	}
+	sr, err := a.Stream(context.Background(), []*schema.Message{schema.UserMessage("分析数据")})
+	if err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+	defer sr.Close()
+	var gotIn, gotOut, gotCached int
+	for {
+		ch, rerr := sr.Recv()
+		if rerr == io.EOF {
+			break
+		}
+		if rerr != nil {
+			t.Fatalf("Recv: %v", rerr)
+		}
+		if ch != nil && ch.ResponseMeta != nil && ch.ResponseMeta.Usage != nil {
+			gotIn = ch.ResponseMeta.Usage.PromptTokens
+			gotOut = ch.ResponseMeta.Usage.CompletionTokens
+			gotCached = ch.ResponseMeta.Usage.PromptTokenDetails.CachedTokens
+		}
+	}
+	if gotIn != 3200 || gotOut != 480 || gotCached != 600 {
+		t.Fatalf("expected response.done prompt/completion/cached = 3200/480/600, got %d/%d/%d", gotIn, gotOut, gotCached)
+	}
+}

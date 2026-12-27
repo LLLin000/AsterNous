@@ -288,7 +288,9 @@ type ChatStore struct {
 	lastPageIdentity   string
 	recordedUsageTurns   map[string]bool
 	onAttentionChange    func()
-	lastCompactionTurnID atomic.Pointer[string]
+	lastCompactionTurnID       atomic.Pointer[string]
+	lastHandledFocusSeq        atomic.Int64
+	lastHandledScrollBottomSeq atomic.Int64
 
 	Turns                 *ui.Signal[[]*agent.TurnModel]
 	Input                 *ui.Signal[string]
@@ -350,9 +352,11 @@ type ChatStore struct {
 
 	// ScrollState persists the chat message list scroll position across Drawer <-> TabChat
 	// remounts and session switches; ScrollOffset optionally mirrors ManagedSession.ScrollOffset.
-	ScrollState     *ui.ScrollState
-	scrollStateOnce sync.Once
-	ScrollOffset    *ui.Signal[float32]
+	ScrollState       *ui.ScrollState
+	scrollStateOnce   sync.Once
+	ScrollOffset      *ui.Signal[float32]
+	FocusComposerSeq  *ui.Signal[int]
+	ScrollToBottomSeq *ui.Signal[int]
 
 	// RootOverlayMounted is set by host apps (e.g. AsterLab) that mount
 	// RenderRootOverlays at the root window layer so RenderChat and
@@ -466,6 +470,8 @@ func NewChatStore() *ChatStore {
 		ActiveSubagentID:      ui.NewSignal(""),
 		SubagentPanelExpanded: ui.NewSignal(false),
 		ScrollState:           ui.NewScrollState(),
+		FocusComposerSeq:      ui.NewSignal(0),
+		ScrollToBottomSeq:     ui.NewSignal(0),
 	}
 	return s
 }
@@ -1605,6 +1611,99 @@ func (s *ChatStore) EffectiveActivePageContext() runtime.ActivePageContext {
 	return s.ActivePageContext.Peek()
 }
 
+// FocusComposer requests focus on the active composer input box (both when
+// already mounted and on initial mount after opening the drawer/sheet).
+func (s *ChatStore) FocusComposer() {
+	if s == nil || s.FocusComposerSeq == nil {
+		return
+	}
+	s.FocusComposerSeq.Set(s.FocusComposerSeq.Peek() + 1)
+}
+
+// RequestScrollToBottom requests the chat feed to scroll cleanly to its bottom
+// clearance (e.g. after collapsing TabChat -> Drawer, switching sessions, or
+// opening the Mobile Sheet).
+func (s *ChatStore) RequestScrollToBottom() {
+	if s == nil || s.ScrollToBottomSeq == nil {
+		return
+	}
+	s.ScrollToBottomSeq.Set(s.ScrollToBottomSeq.Peek() + 1)
+}
+
+// CanInsertIntoActiveNote reports whether the active host tab is an editable
+// Markdown experiment note (.md) safe to receive "插入当前笔记" writes.
+// Read-only previews (.csv/.tsv/.pdf/.png), Gallery, Pantry, Calendar, Home,
+// KRT, and Settings return false so non-note files are never corrupted.
+func (s *ChatStore) CanInsertIntoActiveNote() bool {
+	if s == nil || s.ActivePageContext == nil {
+		return true
+	}
+	page := s.ActivePageContext.Peek()
+	if page.IsZero() {
+		// Standalone AsterNous or unit tests without ActivePageContext wired.
+		return true
+	}
+	kind := strings.ToLower(strings.TrimSpace(page.PageKind))
+	switch kind {
+	case "", "editor", "doc", "run":
+		// Allowed only if the target file (when known) is a Markdown note.
+	default:
+		return false
+	}
+	if docPath := strings.TrimSpace(page.DocPath); docPath != "" {
+		return strings.EqualFold(filepath.Ext(docPath), ".md")
+	}
+	if len(page.SelectedURIs) == 1 && strings.HasPrefix(strings.ToLower(page.SelectedURIs[0]), "vault://") {
+		raw := strings.TrimPrefix(page.SelectedURIs[0], "vault://")
+		return strings.EqualFold(filepath.Ext(raw), ".md")
+	}
+	return kind == "editor" || kind == "doc" || kind == "run"
+}
+
+// formatContextPercent formats active context utilization so small non-zero
+// usage on 1M-window models (e.g. 5,000 / 1,048,576 = 0.48%) never falsely
+// truncates to "0%".
+func formatContextPercent(frac float32, usedTokens int) string {
+	if usedTokens <= 0 || frac <= 0 {
+		return "0%"
+	}
+	pct := float64(frac) * 100.0
+	if pct >= 1.0 {
+		return fmt.Sprintf("%d%%", int(pct))
+	}
+	if pct >= 0.95 {
+		return "1%"
+	}
+	if pct >= 0.1 {
+		return fmt.Sprintf("%.1f%%", pct)
+	}
+	return "<0.1%"
+}
+
+// StageDraftRef stages a canonical reference chip in DraftRefTokens without
+// injecting raw "@Label" text into Input (used by host actions like
+// SendFileToNous so the filename isn't visually repeated across chips and text).
+func (s *ChatStore) StageDraftRef(cand ReferenceCandidate) {
+	if s == nil {
+		return
+	}
+	label := strings.TrimSpace(cand.Label)
+	uri := strings.TrimSpace(cand.URI)
+	if label == "" || uri == "" {
+		return
+	}
+	token := "@" + label
+	s.mu.Lock()
+	if s.draftRefs == nil {
+		s.draftRefs = make(map[string]ReferenceCandidate)
+	}
+	cand.Label = label
+	cand.URI = uri
+	s.draftRefs[token] = cand
+	s.syncDraftRefsLocked()
+	s.mu.Unlock()
+}
+
 // InsertAtReference inserts a calm inline @Label reference token into Input
 // and registers its canonical URI in the per-draft reference map so Send
 // materializes @[Label](uri) for backend ResolveInlineURIReferences.
@@ -1685,10 +1784,11 @@ func (s *ChatStore) syncDraftRefsLocked() {
 }
 
 // MaterializePromptWithRefs rewrites inline @Label tokens backed by the
-// per-draft reference map into canonical @[Label](uri) tokens so backend
-// runtime.ResolveInlineURIReferences resolves them natively via ReadWorkspace.
+// per-draft reference map into canonical @[Label](uri) tokens (and prepends any
+// staged chip refs not written inline) so backend ResolveInlineURIReferences
+// resolves them natively via ReadWorkspace.
 func (s *ChatStore) MaterializePromptWithRefs(raw string) string {
-	if s == nil || raw == "" {
+	if s == nil {
 		return raw
 	}
 	s.mu.Lock()
@@ -1706,16 +1806,32 @@ func (s *ChatStore) MaterializePromptWithRefs(raw string) string {
 
 	// Longest labels first so "@MTT-Assay-2" is replaced before "@MTT".
 	sort.Slice(refs, func(i, j int) bool {
-		return len([]rune(refs[i].Label)) > len([]rune(refs[j].Label))
+		if len([]rune(refs[i].Label)) != len([]rune(refs[j].Label)) {
+			return len([]rune(refs[i].Label)) > len([]rune(refs[j].Label))
+		}
+		return refs[i].Label < refs[j].Label
 	})
 	out := raw
+	var stagedPrefix []string
 	for _, rc := range refs {
 		needle := "@" + rc.Label
 		canonical := fmt.Sprintf("@[%s](%s)", rc.Label, rc.URI)
 		if strings.Contains(out, canonical) {
 			continue
 		}
-		out = replaceAtTokenOutsideCanonical(out, needle, canonical)
+		replaced := replaceAtTokenOutsideCanonical(out, needle, canonical)
+		if replaced != out {
+			out = replaced
+			continue
+		}
+		stagedPrefix = append(stagedPrefix, canonical)
+	}
+	if len(stagedPrefix) > 0 {
+		prefix := strings.Join(stagedPrefix, " ")
+		if strings.TrimSpace(out) == "" {
+			return prefix
+		}
+		return prefix + " " + out
 	}
 	return out
 }

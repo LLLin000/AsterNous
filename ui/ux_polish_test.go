@@ -3,6 +3,7 @@ package ui
 import (
 	"encoding/json"
 	"fmt"
+	"math"
 	"strings"
 	"testing"
 	"time"
@@ -574,4 +575,324 @@ func TestUXPolish_SessionTabContextMenu(t *testing.T) {
 	}
 
 	assertNoUntracked(t, "session tab context menu", tt)
+}
+
+func TestUXPolish_ChinesePrefixAtCompletionCaretAndChaining(t *testing.T) {
+	store := NewChatStore()
+	cands := []ReferenceCandidate{
+		{Kind: "vault", Label: "exp_note.md", Subtitle: "CAR-T/exp_note.md", URI: "vault://CAR-T/exp_note.md"},
+		{Kind: "vault", Label: "cart_killing_facs_20261227.csv", Subtitle: "CAR-T/data/cart_killing_facs_20261227.csv", URI: "vault://CAR-T/data/cart_killing_facs_20261227.csv"},
+	}
+
+	tt := ui.NewTesterWith(func() {
+		RenderChat(store, ChatCallbacks{
+			StaticOrb: true,
+			OnQueryReferences: func(_, _ string) []ReferenceCandidate {
+				return cands
+			},
+		})
+	}, 720, 560, ui.TesterOptions{})
+	defer tt.Close()
+	tt.Frame()
+
+	// Focus composer via FocusComposer() and type Chinese prefix "结合@".
+	store.FocusComposer()
+	tt.Frame()
+	tt.Type("结合@")
+	tt.Frame()
+	if !store.SlashOpen.Peek() || store.SlashMode.Peek() != "@" {
+		t.Fatalf("expected @ popover open after typing 结合@, open=%v mode=%q input=%q", store.SlashOpen.Peek(), store.SlashMode.Peek(), store.Input.Peek())
+	}
+
+	// Press ↓ to highlight cart_killing_facs_20261227.csv, then Tab to insert.
+	tt.Key(0, ui.KeyDown)
+	tt.Frame()
+	tt.Key(0, ui.KeyTab)
+	tt.Frame()
+
+	wantAfterFirst := "结合@cart_killing_facs_20261227.csv "
+	if got := store.Input.Peek(); got != wantAfterFirst {
+		t.Fatalf("after ↓+Tab got %q, want %q", got, wantAfterFirst)
+	}
+	if store.SlashOpen.Peek() {
+		t.Fatal("expected @ popover closed immediately after Tab completion")
+	}
+
+	// Type "以及@" immediately without moving the cursor: caret MUST be at the end
+	// after the trailing space (NEVER stuck right after "@" producing "结合@以及@cart_...").
+	tt.Type("以及@")
+	tt.Frame()
+	wantChained := wantAfterFirst + "以及@"
+	if got := store.Input.Peek(); got != wantChained {
+		t.Fatalf("caret was NOT placed at end after Chinese @ completion!\ngot:  %q\nwant: %q", got, wantChained)
+	}
+	if !store.SlashOpen.Peek() || store.SlashMode.Peek() != "@" {
+		t.Fatalf("expected @ popover to reopen for chained 以及@, open=%v mode=%q", store.SlashOpen.Peek(), store.SlashMode.Peek())
+	}
+	assertNoUntracked(t, "chinese @ caret chaining", tt)
+}
+
+func TestUXPolish_ContextRingSubOnePercentAndMobileIdleModelName(t *testing.T) {
+	// 1. Unit assertions for formatContextPercent on 1M-window model (muse-ember-1.1).
+	if got := formatContextPercent(0, 0); got != "0%" {
+		t.Fatalf("zero usage got %q, want 0%%", got)
+	}
+	if got := formatContextPercent(float32(4800)/float32(1048576), 4800); got != "0.5%" {
+		t.Fatalf("4800/1M got %q, want 0.5%%", got)
+	}
+	if got := formatContextPercent(float32(400)/float32(1048576), 400); got != "<0.1%" {
+		t.Fatalf("400/1M got %q, want <0.1%%", got)
+	}
+	if got := formatContextPercent(float32(43200)/float32(1048576), 43200); got != "4%" {
+		t.Fatalf("43200/1M got %q, want 4%%", got)
+	}
+
+	// 2. Render mobile idle composer (402px): Muse Ember 1.1 MUST NOT truncate to "Muse Embe…"
+	// and Context Ring MUST render "0.5%" (NOT "0%").
+	store := NewChatStore()
+	store.SetAPIKey("sk-test-mobile-idle")
+	store.SelectModel("muse-ember-1.1")
+	store.MobilePreview.Set(true)
+	store.ActiveContextTokens.Set(4800)
+
+	tt := ui.NewTesterWith(func() {
+		RenderChat(store, ChatCallbacks{StaticOrb: true})
+	}, 402, 700, ui.TesterOptions{})
+	defer tt.Close()
+	tt.Frame()
+
+	if !tt.HasText("0.5%") {
+		t.Fatalf("expected non-zero sub-1%% context ring label '0.5%%' on 1M-window muse-ember-1.1, texts=%v", tt.Texts())
+	}
+	if !tt.HasText("Muse Ember 1.1") {
+		t.Fatalf("expected full 'Muse Ember 1.1' in mobile idle sheet instead of premature truncation, texts=%v", tt.Texts())
+	}
+	if tt.HasText("Muse Embe…") {
+		t.Fatalf("unexpected premature truncation 'Muse Embe…' in mobile idle sheet, texts=%v", tt.Texts())
+	}
+	assertNoUntracked(t, "context ring and mobile idle model name", tt)
+}
+
+func TestUXPolish_JumpToLatestCenteredInWideTabChat(t *testing.T) {
+	store := NewChatStore()
+	for i := 1; i <= 18; i++ {
+		tid := fmt.Sprintf("t-jump-%d", i)
+		store.BeginUserTurn(fmt.Sprintf("实验记录问题 #%d", i), tid)
+		store.ApplyEvent(control.HarnessEvent{
+			Kind:   control.EventTextDelta,
+			TurnID: tid,
+			Text:   fmt.Sprintf("第 %d 轮回复：CAR-T 24h 杀伤数据与对照孔 OD450 均符合预期范围。", i),
+		})
+		store.ApplyEvent(control.HarnessEvent{Kind: control.EventTurnCompleted, TurnID: tid})
+	}
+
+	tt := ui.NewTesterWith(func() {
+		RenderChat(store, ChatCallbacks{StaticOrb: true})
+	}, 1100, 560, ui.TesterOptions{})
+	defer tt.Close()
+	tt.Advance(400 * time.Millisecond)
+
+	// Scroll up away from the bottom so the floating 跳至最新 ↓ pill appears.
+	for range 6 {
+		tt.Scroll(ui.Point{X: 550, Y: 240}, 0, -240)
+		tt.Frame()
+	}
+	rect, ok := tt.Find("跳至最新 ↓")
+	if !ok {
+		t.Fatalf("expected floating '跳至最新 ↓' pill after scrolling up, texts=%v", tt.Texts())
+	}
+	if diff := math.Abs(float64(rect.Center().X) - 550.0); diff > 30 {
+		t.Fatalf("expected '跳至最新 ↓' horizontally centered near x=550 in 1100px TabChat, got rect=%+v (centerX=%.1f)", rect, rect.Center().X)
+	}
+	assertNoUntracked(t, "centered jump to latest pill", tt)
+}
+
+func TestUXPolish_AssistantBubbleFullMenuOnTableAndReadOnlyNoteGuard(t *testing.T) {
+	store := NewChatStore()
+	mdWithTable := strings.Join([]string{
+		"### 杀伤率汇总",
+		"",
+		"| 组别 | 效靶比 | 裂解率 |",
+		"| --- | ---: | ---: |",
+		"| CAR-T | 10:1 | 84.3% |",
+	}, "\n")
+	asst := store.BeginUserTurn("汇总 CAR-T 杀伤表", "turn-tbl-1")
+	asst.Text.Set(mdWithTable)
+	asst.Done.Set(true)
+	store.Streaming.Set(false)
+	ext := store.TurnExtOf(asst.ID)
+	ext.EntryID = "entry-42"
+	if ext.EntryIDSig != nil {
+		ext.EntryIDSig.Set("entry-42")
+	}
+
+	branchedID := ""
+	rewoundID := ""
+	insertCalls := 0
+	store.Hooks.OnBranch = func(entryID, _ string) (string, error) {
+		branchedID = entryID
+		return "branch-1", nil
+	}
+	store.Hooks.OnRewind = func(entryID string) error {
+		rewoundID = entryID
+		return nil
+	}
+	store.SetActivePageContext(runtime.ActivePageContext{
+		PageKind:  "editor",
+		PageTitle: "CAR-T实验.md",
+		DocPath:   "/tmp/CAR-T实验.md",
+	})
+
+	tt := ui.NewTesterWith(func() {
+		RenderChat(store, ChatCallbacks{
+			StaticOrb: true,
+			OnInsertAsterMLChecked: func(string) bool {
+				insertCalls++
+				return true
+			},
+		})
+	}, 960, 680, ui.TesterOptions{})
+	defer tt.Close()
+	tt.Advance(400 * time.Millisecond)
+
+	// Right-click INSIDE the GFM Markdown table cell ("84.3%") -> MUST show all 5 bubble actions,
+	// NOT shadowed by generic EditItems ("复制 / 全选").
+	cellRect, ok := tt.Find("84.3%")
+	if !ok {
+		t.Fatalf("expected Markdown table cell '84.3%%' rendered, texts=%v", tt.Texts())
+	}
+	tt.RightClickAt(cellRect.Center())
+	tt.Frame()
+	for _, want := range []string{"复制 Markdown", "复制纯文本", "插入当前笔记", "从此分叉", "回退到此"} {
+		if !tt.HasText(want) {
+			t.Fatalf("expected assistant menu item %q when right-clicking table cell, texts=%v", want, tt.Texts())
+		}
+	}
+
+	// Click 插入当前笔记 on editable .md note: succeeds AND does NOT leave sticky GlobalStatus banner.
+	if err := tt.Click("插入当前笔记"); err != nil {
+		t.Fatalf("Click 插入当前笔记 failed: %v", err)
+	}
+	tt.Frame()
+	if insertCalls != 1 {
+		t.Fatalf("expected insertCalls=1 on editable .md note, got %d", insertCalls)
+	}
+	if strings.Contains(store.GlobalStatus.Peek(), "已插入当前笔记") {
+		t.Fatalf("must NOT set sticky drawer banner '已插入当前笔记', got GlobalStatus=%q", store.GlobalStatus.Peek())
+	}
+
+	// Trigger 从此分叉 & 回退到此 via right-click menu.
+	tt.RightClickAt(cellRect.Center())
+	tt.Frame()
+	if err := tt.Click("从此分叉"); err != nil {
+		t.Fatalf("Click 从此分叉 failed: %v", err)
+	}
+	tt.Frame()
+	if branchedID != "entry-42" {
+		t.Fatalf("expected OnBranch called with entry-42, got %q", branchedID)
+	}
+
+	tt.RightClickAt(cellRect.Center())
+	tt.Frame()
+	if err := tt.Click("回退到此"); err != nil {
+		t.Fatalf("Click 回退到此 failed: %v", err)
+	}
+	tt.Frame()
+	if rewoundID != "entry-42" {
+		t.Fatalf("expected OnRewind called with entry-42, got %q", rewoundID)
+	}
+
+	// Switch active page to read-only CSV file_preview: 插入当前笔记 must be disabled and NOT fire.
+	store.SetActivePageContext(runtime.ActivePageContext{
+		PageKind:     "file_preview",
+		PageTitle:    "cart_killing_facs_20261227.csv",
+		SelectedURIs: []string{"vault://data/cart_killing_facs_20261227.csv"},
+	})
+	tt.Frame()
+	if store.CanInsertIntoActiveNote() {
+		t.Fatal("expected CanInsertIntoActiveNote() == false on file_preview CSV page")
+	}
+	tt.RightClickAt(cellRect.Center())
+	tt.Frame()
+	_ = tt.Click("插入当前笔记")
+	tt.Frame()
+	if insertCalls != 1 {
+		t.Fatalf("expected 插入当前笔记 disabled on read-only CSV page, insertCalls=%d", insertCalls)
+	}
+
+	// DraftWidgetCard.OnCommit must also refuse on read-only CSV page.
+	dw := asternous.DraftWidget{DraftID: "dw-ro-1", Component: "dilution", Title: "梯度稀释", Status: "ready"}
+	payload, _ := json.Marshal(dw)
+	store.ApplyEvent(control.HarnessEvent{
+		Kind:             control.EventDraftWidgetUpdated,
+		TurnID:           asst.ID,
+		DraftPayloadJSON: string(payload),
+	})
+	card := store.draftCards["dw-ro-1"]
+	if card == nil || card.OnCommit == nil {
+		t.Fatal("expected draft card OnCommit wired")
+	}
+	if _, err := card.OnCommit("dw-ro-1"); err == nil || !strings.Contains(err.Error(), "当前页为只读文件") {
+		t.Fatalf("expected DraftWidgetCard.OnCommit to refuse on read-only CSV page, got err=%v", err)
+	}
+	assertNoUntracked(t, "assistant bubble full menu and read-only guard", tt)
+}
+
+func TestUXPolish_SessionTabFullMenuExpandAndInlineRename(t *testing.T) {
+	mgr := NewSessionManager(ControllerConfig{
+		VaultRoot: t.TempDir(),
+		SessionID: "sess-rename-1",
+	})
+	defer mgr.CloseAll()
+	first := mgr.ActiveSession()
+	first.Title.Set("CAR-T初筛")
+
+	expandedID := ""
+	tt := ui.NewTesterWith(func() {
+		RenderSessionTabBar(components.Tokens(), mgr, ChatCallbacks{
+			StaticOrb: true,
+			OnExpandSessionTab: func(sid string) {
+				expandedID = sid
+			},
+		})
+	}, 720, 240, ui.TesterOptions{})
+	defer tt.Close()
+	tt.Frame()
+
+	tabRect, ok := tt.Find("CAR-T初筛")
+	if !ok {
+		t.Fatalf("expected session tab 'CAR-T初筛', texts=%v", tt.Texts())
+	}
+	tt.RightClickAt(tabRect.Center())
+	tt.Frame()
+	for _, want := range []string{"新建会话", "重命名会话", "在新标签页展开", "清空当前会话"} {
+		if !tt.HasText(want) {
+			t.Fatalf("expected session tab menu item %q, texts=%v", want, tt.Texts())
+		}
+	}
+	if err := tt.Click("在新标签页展开"); err != nil {
+		t.Fatalf("Click 在新标签页展开 failed: %v", err)
+	}
+	tt.Frame()
+	if expandedID != "sess-rename-1" {
+		t.Fatalf("expected OnExpandSessionTab('sess-rename-1'), got %q", expandedID)
+	}
+
+	// Open inline rename via context menu and save new title.
+	tt.RightClickAt(tabRect.Center())
+	tt.Frame()
+	if err := tt.Click("重命名会话"); err != nil {
+		t.Fatalf("Click 重命名会话 failed: %v", err)
+	}
+	tt.Frame()
+	mgr.renameDraft.Set("CAR-T 24h 复盘")
+	tt.Frame()
+	if err := tt.Click("保存"); err != nil {
+		t.Fatalf("Click 保存 failed: %v", err)
+	}
+	tt.Frame()
+	if got := first.Title.Peek(); got != "CAR-T 24h 复盘" {
+		t.Fatalf("expected renamed session tab title 'CAR-T 24h 复盘', got %q", got)
+	}
+	assertNoUntracked(t, "session tab full menu and rename", tt)
 }

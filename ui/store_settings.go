@@ -119,6 +119,10 @@ func (s *ChatStore) BumpAuthVersion() {
 	if s.AuthVersion == nil {
 		return
 	}
+	if s.initializing {
+		s.AuthVersion = ui.NewSignal(s.AuthVersion.Peek() + 1)
+		return
+	}
 	if c := tryCurrentUIContext(); c != nil {
 		c.Post(func() {
 			s.AuthVersion.Set(s.AuthVersion.Peek() + 1)

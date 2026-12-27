@@ -335,6 +335,17 @@ func renderComposer(tok tokens.Tokens, store *ChatStore, cb ChatCallbacks, mobil
 						}).
 						OnSubmit(send).
 						OnTextKey(func(k ui.TextKey) bool {
+							if ta != nil && ta.Composing() {
+								if k.Mods&(ui.Cmd|ui.Ctrl|ui.Super) == 0 {
+									switch k.Key {
+									case ui.KeyEnter, ui.KeyEscape, ui.KeyTab, ui.KeyBackspace, ui.KeyDelete,
+										ui.KeyUp, ui.KeyDown, ui.KeyLeft, ui.KeyRight,
+										ui.KeyHome, ui.KeyEnd, ui.KeyPageUp, ui.KeyPageDown:
+										return true
+									}
+								}
+								return false
+							}
 							if k.Key == ui.KeyEscape {
 								if store.SlashOpen != nil && store.SlashOpen.Peek() {
 									store.SlashOpen.Set(false)
@@ -409,7 +420,7 @@ func renderComposer(tok tokens.Tokens, store *ChatStore, cb ChatCallbacks, mobil
 								return false
 							}
 							if ta != nil && ta.Composing() {
-								return false
+								return true
 							}
 							if k.Mods == ui.Ctrl && store.Streaming.Peek() {
 								queueFollowUp()
@@ -421,6 +432,24 @@ func renderComposer(tok tokens.Tokens, store *ChatStore, cb ChatCallbacks, mobil
 							send()
 							return true
 						})
+					ta.OnKey(func(k ui.KeyEvent) bool {
+						if ta == nil || !ta.Composing() {
+							return false
+						}
+						// Intercept leaked raw control/edit keys during IME composition BEFORE
+						// TextArea's default editKey (which otherwise inserts '\n' on Enter,
+						// deletes committed prefix on Backspace, or lets Escape dismiss popups).
+						if k.Mods&(ui.Cmd|ui.Ctrl|ui.Super) != 0 {
+							return false
+						}
+						switch k.Key {
+						case ui.KeyEnter, ui.KeyEscape, ui.KeyTab, ui.KeyBackspace, ui.KeyDelete,
+							ui.KeyUp, ui.KeyDown, ui.KeyLeft, ui.KeyRight,
+							ui.KeyHome, ui.KeyEnd, ui.KeyPageUp, ui.KeyPageDown:
+							return true
+						}
+						return false
+					})
 					ta.Label("实验指令输入")
 					ta.Style(
 						s.Width(s.Fill),

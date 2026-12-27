@@ -118,17 +118,21 @@ func NewSessionManager(baseCfg ControllerConfig) *SessionManager {
 		initialID = "default"
 	}
 	m := &SessionManager{
-		baseCfg:        baseCfg,
-		maxTabs:        MaxVisibleSessionTabs,
-		sessions:       make(map[string]*ManagedSession),
-		OpenTabIDs:     ui.NewSignalFunc[[]string](nil, nil),
-		ActiveID:       ui.NewSignal(initialID),
-		AggregateState: ui.NewSignal(AttentionIdle),
-		Version:        ui.NewSignal(0),
-		renamingID:     ui.NewSignal(""),
-		renameDraft:    ui.NewSignal(""),
+		baseCfg:     baseCfg,
+		maxTabs:     MaxVisibleSessionTabs,
+		sessions:    make(map[string]*ManagedSession),
+		renamingID:  ui.NewSignal(""),
+		renameDraft: ui.NewSignal(""),
 	}
-	m.OpenOrActivateSession(initialID)
+	ms := m.createSessionLocked(initialID, "")
+	m.activeID = initialID
+	ms.Unread = false
+	m.ensureInOpenOrderLocked(initialID)
+	tabs := append([]string(nil), m.openOrder...)
+	m.OpenTabIDs = ui.NewSignalFunc(tabs, nil)
+	m.ActiveID = ui.NewSignal(initialID)
+	m.AggregateState = ui.NewSignal(m.computeAggregateLocked())
+	m.Version = ui.NewSignal(1)
 	return m
 }
 
@@ -249,18 +253,20 @@ func (m *SessionManager) createSessionLocked(sid, customTitle string) *ManagedSe
 	cfg.SessionID = sid
 
 	st := NewChatStore()
+	st.initializing = true
+	defer func() { st.initializing = false }()
 	st.VaultRoot = cfg.VaultRoot
-	st.ActiveSessionID.Set(sid)
+	setStoreSignal(st, &st.ActiveSessionID, sid)
 	if m.hasShared {
-		st.Settings.Set(m.sharedPrefs)
-		st.ModeLab.Set(m.sharedPrefs.ModeLabShield)
-		st.SelectedModel.Set(m.sharedPrefs.ModelID)
-		st.Effort.Set(m.sharedPrefs.Effort)
+		setStoreSignal(st, &st.Settings, m.sharedPrefs)
+		setStoreSignal(st, &st.ModeLab, m.sharedPrefs.ModeLabShield)
+		setStoreSignal(st, &st.SelectedModel, m.sharedPrefs.ModelID)
+		setStoreSignal(st, &st.Effort, m.sharedPrefs.Effort)
 	} else if loaded, err := LoadSettingsFile(cfg.VaultRoot); err == nil {
-		st.Settings.Set(loaded)
-		st.ModeLab.Set(loaded.ModeLabShield)
-		st.SelectedModel.Set(loaded.ModelID)
-		st.Effort.Set(loaded.Effort)
+		setStoreSignal(st, &st.Settings, loaded)
+		setStoreSignal(st, &st.ModeLab, loaded.ModeLabShield)
+		setStoreSignal(st, &st.SelectedModel, loaded.ModelID)
+		setStoreSignal(st, &st.Effort, loaded.Effort)
 	}
 	// Preserve active session's shared flags (AuthStore, RootOverlayMounted, HideSessionHeader, etc.)
 	prev := m.sessions[m.activeID]
@@ -280,8 +286,8 @@ func (m *SessionManager) createSessionLocked(sid, customTitle string) *ManagedSe
 		st.OnInsertAsterMLChecked = prev.Store.OnInsertAsterMLChecked
 		st.DraftStoragePath = prev.Store.DraftStoragePath
 		st.OnSaveDraft = prev.Store.OnSaveDraft
-		st.MobilePreview.Set(prev.Store.MobilePreview.Peek())
-		st.DebugMode.Set(prev.Store.DebugMode.Peek())
+		setStoreSignal(st, &st.MobilePreview, prev.Store.MobilePreview.Peek())
+		setStoreSignal(st, &st.DebugMode, prev.Store.DebugMode.Peek())
 		st.SetActivePageContext(prev.Store.ActivePageContext.Peek())
 		if prev.Store.APIKey() != "" {
 			st.SetAPIKey(prev.Store.APIKey())
@@ -327,8 +333,11 @@ func (m *SessionManager) createSessionLocked(sid, customTitle string) *ManagedSe
 		title = m.resolveInitialTitleLocked(sid, st)
 	}
 	if st.ActiveSessionTitle != nil && title != "" {
-		st.ActiveSessionTitle.Set(title)
+		setStoreSignal(st, &st.ActiveSessionTitle, title)
 	}
+
+	// Finalize initial signal instances before exposing st/ms to callers and reactive views.
+	st.initializing = false
 
 	now := time.Now()
 	ms := &ManagedSession{
@@ -846,7 +855,11 @@ func (m *SessionManager) SetActivePageContext(page runtime.ActivePageContext) {
 		if ms.Controller != nil {
 			ms.Controller.SetActivePageContext(page)
 		} else if ms.Store != nil {
-			ms.Store.SetActivePageContext(page)
+			st := ms.Store
+			p := page
+			m.postUI(func() {
+				st.SetActivePageContext(p)
+			})
 		}
 	}
 }

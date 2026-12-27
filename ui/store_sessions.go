@@ -8,6 +8,7 @@ import (
 
 	"github.com/LLLin000/AsterCore/vizui"
 	"github.com/LLLin000/AsterUI/agent"
+	"github.com/egoist/mygo/ui"
 
 	asternous "github.com/LLLin000/AsterNous"
 	"github.com/LLLin000/AsterNous/pkg/control"
@@ -17,32 +18,32 @@ import (
 
 func (s *ChatStore) resetSessionEphemeraLocked() {
 	maxSteps := s.Settings.Peek().MaxToolSteps
-	s.Usage.Set(agent.UsageSnapshot{MaxToolSteps: maxSteps})
+	setStoreSignal(s, &s.Usage, agent.UsageSnapshot{MaxToolSteps: maxSteps})
 	if s.ActiveContextTokens != nil {
-		s.ActiveContextTokens.Set(0)
+		setStoreSignal(s, &s.ActiveContextTokens, 0)
 	}
 	if s.CacheWriteTokens != nil {
-		s.CacheWriteTokens.Set(0)
+		setStoreSignal(s, &s.CacheWriteTokens, 0)
 	}
-	s.Trace.Set(TraceSnapshot{})
-	s.Compactions.Set(nil)
+	setStoreSignal(s, &s.Trace, TraceSnapshot{})
+	setStoreSignalFunc(s, &s.Compactions, nil)
 	s.setLastCompactionTurnID("")
-	s.LastError.Set(nil)
-	s.ErrorExpanded.Set(false)
-	s.PendingSteerings.Set(nil)
-	s.PendingFollowUps.Set(nil)
-	s.GlobalStatus.Set("")
+	setStoreSignal(s, &s.LastError, nil)
+	setStoreSignal(s, &s.ErrorExpanded, false)
+	setStoreSignalFunc(s, &s.PendingSteerings, nil)
+	setStoreSignalFunc(s, &s.PendingFollowUps, nil)
+	setStoreSignal(s, &s.GlobalStatus, "")
 	if s.Subagents != nil {
-		s.Subagents.Set(nil)
+		setStoreSignalFunc(s, &s.Subagents, nil)
 	}
 	if s.ActiveSubagentID != nil {
-		s.ActiveSubagentID.Set("")
+		setStoreSignal(s, &s.ActiveSubagentID, "")
 	}
 	if s.SubagentPanelExpanded != nil {
-		s.SubagentPanelExpanded.Set(false)
+		setStoreSignal(s, &s.SubagentPanelExpanded, false)
 	}
 	if s.BranchLeaves != nil {
-		s.BranchLeaves.Set(nil)
+		setStoreSignalFunc(s, &s.BranchLeaves, nil)
 	}
 	s.draftRefs = make(map[string]ReferenceCandidate)
 	s.recordedUsageTurns = make(map[string]bool)
@@ -100,7 +101,7 @@ func (s *ChatStore) SwitchSession(id string) {
 	if prevID != "" && prevID != sid {
 		s.SaveSessionDraft(prevID, s.Input.Peek())
 	}
-	s.ActiveSessionID.Set(sid)
+	setStoreSignal(s, &s.ActiveSessionID, sid)
 	if s.ActiveSessionTitle != nil {
 		resolvedTitle := ""
 		for _, sm := range s.Sessions.Peek() {
@@ -109,10 +110,10 @@ func (s *ChatStore) SwitchSession(id string) {
 				break
 			}
 		}
-		s.ActiveSessionTitle.Set(resolvedTitle)
+		setStoreSignal(s, &s.ActiveSessionTitle, resolvedTitle)
 	}
 	if prevID != sid {
-		s.Input.Set(s.LoadSessionDraft(sid))
+		setStoreSignal(s, &s.Input, s.LoadSessionDraft(sid))
 		s.ClearDraftRefs()
 		s.ExitSubagentDrillDown()
 	}
@@ -224,7 +225,7 @@ func (s *ChatStore) LoadEntries(entries []tx.SessionEntry) {
 				}
 			}
 			if ext.Telemetry != nil && (tel.InputTokens > 0 || tel.OutputTokens > 0 || tel.CostUSD > 0 || tel.DurationMs > 0 || tel.ModelID != "") {
-				ext.Telemetry.Set(tel)
+				ext.Telemetry = ui.NewSignalFunc(tel, nil)
 			}
 			ext.usageRecorded = true
 			usage.InputTokens += e.Usage.InputTokens
@@ -246,7 +247,7 @@ func (s *ChatStore) LoadEntries(entries []tx.SessionEntry) {
 
 	finalizeLastAsst := func() {
 		if lastAsst != nil && lastExt != nil {
-			promoteLastFoldedNarrationLocked(lastAsst, lastExt)
+			promoteLastFoldedNarrationInitLocked(lastAsst, lastExt)
 		}
 	}
 
@@ -268,7 +269,7 @@ func (s *ChatStore) LoadEntries(entries []tx.SessionEntry) {
 			}
 			tm := agent.NewTurnModel(id, true, display)
 			ext := s.ensureTurnExtLocked(id)
-			setTurnEntryIDLocked(ext, e.ID)
+			setTurnEntryIDInitLocked(ext, e.ID)
 			s.turns[id] = tm
 			s.turnOrd = append(s.turnOrd, id)
 			lastAsst = nil
@@ -289,22 +290,22 @@ func (s *ChatStore) LoadEntries(entries []tx.SessionEntry) {
 				if e.Reasoning != "" {
 					prevR := strings.TrimSpace(lastAsst.Thinking.Peek())
 					if prevR != "" {
-						lastAsst.Thinking.Set(prevR + "\n\n" + e.Reasoning)
+						lastAsst.Thinking = ui.NewSignal(prevR + "\n\n" + e.Reasoning)
 					} else {
-						lastAsst.Thinking.Set(e.Reasoning)
+						lastAsst.Thinking = ui.NewSignal(e.Reasoning)
 					}
 				}
-				setTurnEntryIDLocked(lastExt, e.ID)
+				setTurnEntryIDInitLocked(lastExt, e.ID)
 				if strings.TrimSpace(e.DiffPreview) != "" {
-					lastExt.TxDiff.Set(strings.TrimSpace(e.DiffPreview))
+					lastExt.TxDiff = ui.NewSignal(strings.TrimSpace(e.DiffPreview))
 					if strings.TrimSpace(lastExt.TxSummary.Peek()) == "" {
-						lastExt.TxSummary.Set("已写入变更")
+						lastExt.TxSummary = ui.NewSignal("已写入变更")
 					}
 				}
 				applyUsageToTurn(lastExt, e)
 				if len(e.ToolCalls) > 0 {
-					foldPreToolNarrationLocked(lastAsst, lastExt, cleanText)
-					lastAsst.Text.Set("")
+					foldPreToolNarrationInitLocked(lastAsst, lastExt, cleanText)
+					lastAsst.Text = ui.NewSignal("")
 					acts := append([]agent.ActivityItem(nil), lastAsst.Activities.Peek()...)
 					for _, tc := range e.ToolCalls {
 						callID := tc.ID
@@ -324,22 +325,22 @@ func (s *ChatStore) LoadEntries(entries []tx.SessionEntry) {
 							ToolName: tc.Name,
 						}
 					}
-					lastAsst.Activities.Set(acts)
+					lastAsst.Activities = ui.NewSignalFunc(acts, nil)
 					trace.ToolCalls += len(e.ToolCalls)
 					usage.ToolSteps += len(e.ToolCalls)
 					if e.Cancelled {
-						lastAsst.Status.Set(agent.StatusCancelled)
-						lastExt.Cancelled.Set(true)
+						lastAsst.Status = ui.NewSignal(agent.StatusCancelled)
+						lastExt.Cancelled = ui.NewSignal(true)
 						lastAsstHadTools = false
 						finalizeLastAsst()
 					} else {
 						lastAsstHadTools = true
 					}
 				} else {
-					lastAsst.Text.Set(cleanText)
+					lastAsst.Text = ui.NewSignal(cleanText)
 					if e.Cancelled {
-						lastAsst.Status.Set(agent.StatusCancelled)
-						lastExt.Cancelled.Set(true)
+						lastAsst.Status = ui.NewSignal(agent.StatusCancelled)
+						lastExt.Cancelled = ui.NewSignal(true)
 					}
 					lastAsstHadTools = false
 					finalizeLastAsst()
@@ -358,31 +359,31 @@ func (s *ChatStore) LoadEntries(entries []tx.SessionEntry) {
 				initialText = ""
 			}
 			tm := agent.NewTurnModel(id, false, initialText)
-			tm.Done.Set(true)
+			tm.Done = ui.NewSignal(true)
 			if e.Cancelled {
-				tm.Status.Set(agent.StatusCancelled)
+				tm.Status = ui.NewSignal(agent.StatusCancelled)
 			} else {
-				tm.Status.Set(agent.StatusCompleted)
+				tm.Status = ui.NewSignal(agent.StatusCompleted)
 			}
-			tm.Expanded.Set(false)
+			tm.Expanded = ui.NewSignal(false)
 			if e.Reasoning != "" {
-				tm.Thinking.Set(e.Reasoning)
+				tm.Thinking = ui.NewSignal(e.Reasoning)
 			}
 			ext := s.ensureTurnExtLocked(id)
-			setTurnEntryIDLocked(ext, e.ID)
+			setTurnEntryIDInitLocked(ext, e.ID)
 			if e.Cancelled {
-				ext.Cancelled.Set(true)
+				ext.Cancelled = ui.NewSignal(true)
 			}
 			if strings.TrimSpace(e.DiffPreview) != "" {
-				ext.TxDiff.Set(strings.TrimSpace(e.DiffPreview))
+				ext.TxDiff = ui.NewSignal(strings.TrimSpace(e.DiffPreview))
 				if strings.TrimSpace(ext.TxSummary.Peek()) == "" {
-					ext.TxSummary.Set("已写入变更")
+					ext.TxSummary = ui.NewSignal("已写入变更")
 				}
 			}
 			applyUsageToTurn(ext, e)
 			trace.TotalTurns++
 			if len(e.ToolCalls) > 0 {
-				foldPreToolNarrationLocked(tm, ext, cleanText)
+				foldPreToolNarrationInitLocked(tm, ext, cleanText)
 				acts := append([]agent.ActivityItem(nil), tm.Activities.Peek()...)
 				for _, tc := range e.ToolCalls {
 					callID := tc.ID
@@ -402,7 +403,7 @@ func (s *ChatStore) LoadEntries(entries []tx.SessionEntry) {
 						ToolName: tc.Name,
 					}
 				}
-				tm.Activities.Set(acts)
+				tm.Activities = ui.NewSignalFunc(acts, nil)
 				trace.ToolCalls += len(e.ToolCalls)
 				usage.ToolSteps += len(e.ToolCalls)
 			}
@@ -439,7 +440,7 @@ func (s *ChatStore) LoadEntries(entries []tx.SessionEntry) {
 				trace.ToolCalls++
 				usage.ToolSteps++
 			}
-			lastAsst.Activities.Set(acts)
+			lastAsst.Activities = ui.NewSignalFunc(acts, nil)
 			if lastExt != nil {
 				key := e.ToolCallID
 				if key == "" {
@@ -454,13 +455,13 @@ func (s *ChatStore) LoadEntries(entries []tx.SessionEntry) {
 					if lastExt.TxDiff != nil {
 						prev := strings.TrimSpace(lastExt.TxDiff.Peek())
 						if prev == "" {
-							lastExt.TxDiff.Set(meta.DiffPreview)
+							lastExt.TxDiff = ui.NewSignal(meta.DiffPreview)
 						} else {
-							lastExt.TxDiff.Set(prev + "\n\n" + meta.DiffPreview)
+							lastExt.TxDiff = ui.NewSignal(prev + "\n\n" + meta.DiffPreview)
 						}
 					}
 					if lastExt.TxSummary != nil && strings.TrimSpace(lastExt.TxSummary.Peek()) == "" {
-						lastExt.TxSummary.Set("已写入变更")
+						lastExt.TxSummary = ui.NewSignal("已写入变更")
 					}
 				}
 				lastExt.ToolMeta[key] = meta
@@ -471,7 +472,7 @@ func (s *ChatStore) LoadEntries(entries []tx.SessionEntry) {
 						ToolOutput: e.Content,
 					}); len(arts) > 0 {
 						if next, changed := mergeDeduplicatedMediaArtifacts(lastExt.Artifacts.Peek(), arts); changed {
-							lastExt.Artifacts.Set(next)
+							lastExt.Artifacts = ui.NewSignalFunc(next, nil)
 						}
 					}
 				}
@@ -497,7 +498,7 @@ func (s *ChatStore) LoadEntries(entries []tx.SessionEntry) {
 				if targetExt != nil && targetExt.AskAnswers != nil {
 					cur := append([]AskUserEcho(nil), targetExt.AskAnswers.Peek()...)
 					cur = append(cur, echo)
-					targetExt.AskAnswers.Set(cur)
+					targetExt.AskAnswers = ui.NewSignalFunc(cur, nil)
 				}
 			}
 
@@ -526,18 +527,18 @@ func (s *ChatStore) LoadEntries(entries []tx.SessionEntry) {
 			if lastExt != nil {
 				cur := append([]CompactionDivider(nil), lastExt.Compactions.Peek()...)
 				cur = append(cur, div)
-				lastExt.Compactions.Set(cur)
+				lastExt.Compactions = ui.NewSignalFunc(cur, nil)
 				if lastAsst != nil {
 					s.setLastCompactionTurnID(lastAsst.ID)
 				}
 			} else {
 				id := "compaction-" + e.ID
 				tm := agent.NewTurnModel(id, false, "")
-				tm.Done.Set(true)
-				tm.Status.Set(agent.StatusCompleted)
+				tm.Done = ui.NewSignal(true)
+				tm.Status = ui.NewSignal(agent.StatusCompleted)
 				ext := s.ensureTurnExtLocked(id)
-				setTurnEntryIDLocked(ext, e.ID)
-				ext.Compactions.Set([]CompactionDivider{div})
+				setTurnEntryIDInitLocked(ext, e.ID)
+				ext.Compactions = ui.NewSignalFunc([]CompactionDivider{div}, nil)
 				s.turns[id] = tm
 				s.turnOrd = append(s.turnOrd, id)
 				s.setLastCompactionTurnID(id)
@@ -556,20 +557,20 @@ func (s *ChatStore) LoadEntries(entries []tx.SessionEntry) {
 	if usage.InputTokens > 0 {
 		trace.CacheHitRate = usage.CacheHitRatio()
 	}
-	s.Usage.Set(usage)
+	setStoreSignal(s, &s.Usage, usage)
 	if s.ActiveContextTokens != nil {
-		s.ActiveContextTokens.Set(activeCtxTokens)
+		setStoreSignal(s, &s.ActiveContextTokens, activeCtxTokens)
 	}
 	if s.CacheWriteTokens != nil {
-		s.CacheWriteTokens.Set(cacheWriteTotal)
+		setStoreSignal(s, &s.CacheWriteTokens, cacheWriteTotal)
 	}
-	s.Trace.Set(trace)
-	s.Compactions.Set(compactions)
-	s.Branches.Set(branches)
+	setStoreSignal(s, &s.Trace, trace)
+	setStoreSignalFunc(s, &s.Compactions, compactions)
+	setStoreSignalFunc(s, &s.Branches, branches)
 	if len(branches) > 0 {
-		s.ActiveBranch.Set(branches[len(branches)-1].Label)
+		setStoreSignal(s, &s.ActiveBranch, branches[len(branches)-1].Label)
 	} else {
-		s.ActiveBranch.Set("")
+		setStoreSignal(s, &s.ActiveBranch, "")
 	}
 	s.syncTurnsLocked()
 }
@@ -593,7 +594,7 @@ func (s *ChatStore) SwitchSessionReload(vaultRoot, sessionID string) error {
 	if title, titleSrc, docID, merr := tx.ReadSessionMeta(vaultRoot, sid); merr == nil && strings.TrimSpace(title) != "" {
 		cleanTitle := strings.TrimSpace(title)
 		if s.ActiveSessionTitle != nil {
-			s.ActiveSessionTitle.Set(cleanTitle)
+			setStoreSignal(s, &s.ActiveSessionTitle, cleanTitle)
 		}
 		cur := append([]SessionMeta(nil), s.Sessions.Peek()...)
 		updated := false
@@ -619,10 +620,10 @@ func (s *ChatStore) SwitchSessionReload(vaultRoot, sessionID string) error {
 				UpdatedAt:   time.Now(),
 			}}, cur...)
 		}
-		s.Sessions.Set(cur)
+		setStoreSignalFunc(s, &s.Sessions, cur)
 	}
 	if tree, terr := tx.OpenSessionTree(vaultRoot, sid); terr == nil && s.BranchLeaves != nil {
-		s.BranchLeaves.Set(tree.ListLeaves())
+		setStoreSignalFunc(s, &s.BranchLeaves, tree.ListLeaves())
 	}
 	if subs, serr := runtime.ListSubagentsForSession(vaultRoot, sid); serr == nil && len(subs) > 0 {
 		s.HydrateSubagents(subs)

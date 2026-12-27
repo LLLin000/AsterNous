@@ -164,7 +164,21 @@ func NewLiveController(store *ChatStore, cfg ControllerConfig) *LiveController {
 	if store != nil {
 		store.PostFn = ctrl.postFn()
 		if !cfg.ActivePageContext.IsZero() {
-			store.SetActivePageContext(cfg.ActivePageContext)
+			if store.initializing {
+				store.SetActivePageContext(cfg.ActivePageContext)
+			} else if cfg.PostFn != nil {
+				page := cfg.ActivePageContext
+				cfg.PostFn(func() {
+					store.SetActivePageContext(page)
+				})
+			} else if c := tryCurrentUIContext(); c != nil {
+				page := cfg.ActivePageContext
+				c.Post(func() {
+					store.SetActivePageContext(page)
+				})
+			} else {
+				store.SetActivePageContext(cfg.ActivePageContext)
+			}
 		}
 	}
 	store.OnPatchScene = func(sceneID, inputID string, value float64) (string, error) {

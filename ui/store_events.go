@@ -14,6 +14,7 @@ import (
 	"github.com/LLLin000/AsterCore/vizui/chatfence"
 	"github.com/LLLin000/AsterUI/agent"
 	"github.com/LLLin000/AsterUI/components"
+	"github.com/egoist/mygo/ui"
 
 	asternous "github.com/LLLin000/AsterNous"
 	"github.com/LLLin000/AsterNous/pkg/control"
@@ -199,7 +200,7 @@ func (s *ChatStore) syncTurnsLocked() {
 	for _, id := range s.turnOrd {
 		list = append(list, s.turns[id])
 	}
-	s.Turns.Set(list)
+	setStoreSignalFunc(s, &s.Turns, list)
 }
 
 func eventCallKey(ev control.HarnessEvent) string {
@@ -1471,6 +1472,14 @@ func mergeDeduplicatedMediaArtifacts(existing, incoming []chatfence.MediaArtifac
 }
 
 func foldPreToolNarrationLocked(tm *agent.TurnModel, ext *TurnExt, preamble string) {
+	foldPreToolNarration(tm, ext, preamble, false)
+}
+
+func foldPreToolNarrationInitLocked(tm *agent.TurnModel, ext *TurnExt, preamble string) {
+	foldPreToolNarration(tm, ext, preamble, true)
+}
+
+func foldPreToolNarration(tm *agent.TurnModel, ext *TurnExt, preamble string, fresh bool) {
 	if tm == nil {
 		return
 	}
@@ -1481,7 +1490,11 @@ func foldPreToolNarrationLocked(tm *agent.TurnModel, ext *TurnExt, preamble stri
 	if ext != nil && ext.PreToolNarrations != nil {
 		curN := append([]string(nil), ext.PreToolNarrations.Peek()...)
 		curN = append(curN, preamble)
-		ext.PreToolNarrations.Set(curN)
+		if fresh {
+			ext.PreToolNarrations = ui.NewSignalFunc(curN, nil)
+		} else {
+			ext.PreToolNarrations.Set(curN)
+		}
 	}
 	acts := append([]agent.ActivityItem(nil), tm.Activities.Peek()...)
 	acts = append(acts, agent.ActivityItem{
@@ -1492,7 +1505,11 @@ func foldPreToolNarrationLocked(tm *agent.TurnModel, ext *TurnExt, preamble stri
 		Output:   preamble,
 		Status:   agent.StatusCompleted,
 	})
-	tm.Activities.Set(acts)
+	if fresh {
+		tm.Activities = ui.NewSignalFunc(acts, nil)
+	} else {
+		tm.Activities.Set(acts)
+	}
 }
 
 // promoteLastFoldedNarrationLocked restores the last folded pre-tool narration
@@ -1500,6 +1517,14 @@ func foldPreToolNarrationLocked(tm *agent.TurnModel, ext *TurnExt, preamble stri
 // empty visible final text, so replies, quiet turn actions, and Markdown export
 // are never silently hidden inside a collapsed WorkFold.
 func promoteLastFoldedNarrationLocked(tm *agent.TurnModel, ext *TurnExt) {
+	promoteLastFoldedNarration(tm, ext, false)
+}
+
+func promoteLastFoldedNarrationInitLocked(tm *agent.TurnModel, ext *TurnExt) {
+	promoteLastFoldedNarration(tm, ext, true)
+}
+
+func promoteLastFoldedNarration(tm *agent.TurnModel, ext *TurnExt, fresh bool) {
 	if tm == nil || strings.TrimSpace(tm.Text.Peek()) != "" {
 		return
 	}
@@ -1510,7 +1535,11 @@ func promoteLastFoldedNarrationLocked(tm *agent.TurnModel, ext *TurnExt) {
 			if cand := strings.TrimSpace(curN[i]); cand != "" {
 				promoted = cand
 				curN = append(curN[:i], curN[i+1:]...)
-				ext.PreToolNarrations.Set(curN)
+				if fresh {
+					ext.PreToolNarrations = ui.NewSignalFunc(curN, nil)
+				} else {
+					ext.PreToolNarrations.Set(curN)
+				}
 				break
 			}
 		}
@@ -1533,10 +1562,18 @@ func promoteLastFoldedNarrationLocked(tm *agent.TurnModel, ext *TurnExt) {
 		break
 	}
 	if removedAct {
-		tm.Activities.Set(acts)
+		if fresh {
+			tm.Activities = ui.NewSignalFunc(acts, nil)
+		} else {
+			tm.Activities.Set(acts)
+		}
 	}
 	if promoted != "" {
-		tm.Text.Set(promoted)
+		if fresh {
+			tm.Text = ui.NewSignal(promoted)
+		} else {
+			tm.Text.Set(promoted)
+		}
 	}
 }
 

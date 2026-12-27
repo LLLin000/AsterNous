@@ -288,7 +288,8 @@ type ChatStore struct {
 	lastPageIdentity   string
 	recordedUsageTurns   map[string]bool
 	onAttentionChange    func()
-	lastCompactionTurnID       atomic.Pointer[string]
+	initializing         bool
+	lastCompactionTurnID atomic.Pointer[string]
 	lastHandledFocusSeq        atomic.Int64
 	lastHandledScrollBottomSeq atomic.Int64
 
@@ -476,6 +477,38 @@ func NewChatStore() *ChatStore {
 	return s
 }
 
+// setStoreSignal writes v into *dst, replacing the signal directly while s is
+// initializing (before any reactive view has observed s) so lazy store creation
+// inside a MyGo render pass triggers zero OwnedWrites.
+func setStoreSignal[T comparable](s *ChatStore, dst **ui.Signal[T], v T) {
+	if dst == nil {
+		return
+	}
+	if s != nil && s.initializing {
+		*dst = ui.NewSignal(v)
+		return
+	}
+	if *dst != nil {
+		if (*dst).Peek() == v {
+			return
+		}
+		(*dst).Set(v)
+	}
+}
+
+func setStoreSignalFunc[T any](s *ChatStore, dst **ui.Signal[T], v T) {
+	if dst == nil {
+		return
+	}
+	if s != nil && s.initializing {
+		*dst = ui.NewSignalFunc(v, nil)
+		return
+	}
+	if *dst != nil {
+		(*dst).Set(v)
+	}
+}
+
 // ChatScrollState returns the store's persistent ScrollState without acquiring s.mu
 // (safe to call from synchronous reactive flushes triggered inside syncTurnsLocked).
 func (s *ChatStore) ChatScrollState() *ui.ScrollState {
@@ -528,6 +561,16 @@ func setTurnEntryIDLocked(ext *TurnExt, entryID string) {
 	if ext.EntryIDSig != nil {
 		ext.EntryIDSig.Set(entryID)
 	}
+}
+
+// setTurnEntryIDInitLocked sets EntryID on a brand-new, unobserved TurnExt
+// without invoking Signal.Set so JSONL hydration inside a render pass emits zero OwnedWrites.
+func setTurnEntryIDInitLocked(ext *TurnExt, entryID string) {
+	if ext == nil || strings.TrimSpace(entryID) == "" {
+		return
+	}
+	ext.EntryID = entryID
+	ext.EntryIDSig = ui.NewSignal(entryID)
 }
 
 // isPendingAskUser reports whether interruptID (or the latest pending approval
@@ -836,7 +879,7 @@ func (s *ChatStore) SetComposerDraft(draft string) {
 	if s == nil || s.Input == nil {
 		return
 	}
-	s.Input.Set(draft)
+	setStoreSignal(s, &s.Input, draft)
 }
 
 // PasteMaybeCollapse checks whether pasted text exceeds PasteCollapseMaxLines
@@ -1578,9 +1621,9 @@ func (s *ChatStore) SetActivePageContext(page runtime.ActivePageContext) {
 	s.lastPageIdentity = ident
 	s.mu.Unlock()
 
-	s.ActivePageContext.Set(page)
+	setStoreSignalFunc(s, &s.ActivePageContext, page)
 	if changed && s.ContextDetached != nil {
-		s.ContextDetached.Set(false)
+		setStoreSignal(s, &s.ContextDetached, false)
 	}
 }
 
@@ -1772,7 +1815,7 @@ func (s *ChatStore) syncDraftRefsLocked() {
 		return
 	}
 	if len(s.draftRefs) == 0 {
-		s.DraftRefTokens.Set(nil)
+		setStoreSignalFunc(s, &s.DraftRefTokens, nil)
 		return
 	}
 	list := make([]ReferenceCandidate, 0, len(s.draftRefs))
@@ -1780,7 +1823,7 @@ func (s *ChatStore) syncDraftRefsLocked() {
 		list = append(list, rc)
 	}
 	sort.Slice(list, func(i, j int) bool { return list[i].Label < list[j].Label })
-	s.DraftRefTokens.Set(list)
+	setStoreSignalFunc(s, &s.DraftRefTokens, list)
 }
 
 // MaterializePromptWithRefs rewrites inline @Label tokens backed by the
@@ -2145,7 +2188,7 @@ func (s *ChatStore) OpenSubagentDrillDown(agentID string) {
 // ExitSubagentDrillDown returns to the main conversation without aborting any subagent.
 func (s *ChatStore) ExitSubagentDrillDown() {
 	if s != nil && s.ActiveSubagentID != nil {
-		s.ActiveSubagentID.Set("")
+		setStoreSignal(s, &s.ActiveSubagentID, "")
 	}
 }
 
@@ -2184,7 +2227,7 @@ func (s *ChatStore) HydrateSubagents(summaries []runtime.SubagentSummary) {
 		return
 	}
 	if len(summaries) == 0 {
-		s.Subagents.Set(nil)
+		setStoreSignalFunc(s, &s.Subagents, nil)
 		return
 	}
 	runs := make([]SubagentRun, 0, len(summaries))
@@ -2217,7 +2260,7 @@ func (s *ChatStore) HydrateSubagents(summaries []runtime.SubagentSummary) {
 			TranscriptLoaded: false,
 		})
 	}
-	s.Subagents.Set(runs)
+	setStoreSignalFunc(s, &s.Subagents, runs)
 }
 
 // HydrateSubagentTranscript replays persisted SubagentTraceEvent records into

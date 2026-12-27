@@ -9,6 +9,7 @@ import (
 
 	"github.com/LLLin000/AsterUI/agent"
 	"github.com/LLLin000/AsterUI/components"
+	"github.com/LLLin000/AsterUI/craft"
 	"github.com/LLLin000/AsterUI/geo"
 	"github.com/LLLin000/AsterUI/icons/lucide"
 	"github.com/LLLin000/AsterUI/motion"
@@ -998,6 +999,58 @@ func RenderSessionTabBar(tok tokens.Tokens, mgr *SessionManager, cb ChatCallback
 	})
 }
 
+func clearManagedSession(mgr *SessionManager, ms *ManagedSession) {
+	if ms == nil || ms.Store == nil {
+		return
+	}
+	store := ms.Store
+	sid := ms.ID
+	if store.Hooks.OnClearHistory != nil {
+		go func() {
+			err := store.Hooks.OnClearHistory()
+			store.MarshalUI(func() {
+				if err != nil {
+					store.SetLastError("CLEAR", err.Error())
+					return
+				}
+				if store.GlobalStatus != nil {
+					store.GlobalStatus.Set("已清空当前会话及上下文历史")
+				}
+				if mgr != nil {
+					mgr.RefreshAttention(sid)
+				}
+			})
+		}()
+		return
+	}
+	if ms.Controller != nil {
+		ctrl := ms.Controller
+		go func() {
+			err := ctrl.ClearHistory(context.Background())
+			store.MarshalUI(func() {
+				if err != nil {
+					store.SetLastError("CLEAR", err.Error())
+					return
+				}
+				if store.GlobalStatus != nil {
+					store.GlobalStatus.Set("已清空当前会话及上下文历史")
+				}
+				if mgr != nil {
+					mgr.RefreshAttention(sid)
+				}
+			})
+		}()
+		return
+	}
+	store.ClearTurns()
+	if store.GlobalStatus != nil {
+		store.GlobalStatus.Set("已清空当前会话显示")
+	}
+	if mgr != nil {
+		mgr.RefreshAttention(sid)
+	}
+}
+
 func renderSessionTabItem(tok tokens.Tokens, mgr *SessionManager, ms *ManagedSession, isActive, showClose bool) {
 	bg := s.Transparent
 	fg := tok.TextMuted
@@ -1007,7 +1060,7 @@ func renderSessionTabItem(tok tokens.Tokens, mgr *SessionManager, ms *ManagedSes
 		fg = tok.Text
 		weight = s.Semibold
 	}
-	ui.Row().Key("sess-tab:" + ms.ID).Style(
+	tabEl := ui.Row().Key("sess-tab:" + ms.ID).Style(
 		motion.TactilePress(),
 		ui.Animate(&ui.Transition{Animation: motion.Effective(motion.Micro), Colors: true}),
 		s.Align(s.Center),
@@ -1020,7 +1073,24 @@ func renderSessionTabItem(tok tokens.Tokens, mgr *SessionManager, ms *ManagedSes
 		s.Hover(s.Background(tok.ElementHover)),
 		s.Shrink(1),
 		s.MinWidth(0),
-	).Children(func() {
+	)
+	craft.ContextMenu(tok, tabEl, func(m *craft.Menu) {
+		m.Item("新建会话").OnClick(func() {
+			mgr.NewSessionTab()
+		})
+		if ms.Store != nil {
+			m.Item("清空当前会话").OnClick(func() {
+				clearManagedSession(mgr, ms)
+			})
+		}
+		if showClose {
+			m.Separator()
+			m.Item("关闭会话").OnClick(func() {
+				mgr.CloseTab(ms.ID)
+			})
+		}
+	})
+	tabEl.Children(func() {
 		ui.ButtonBase().
 			Label("切换到会话 " + ms.Title.Peek()).
 			Style(

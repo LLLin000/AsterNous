@@ -24,7 +24,7 @@ func TestOpenAIResponsesInput_FiltersUnpairedCallsAndOutputs(t *testing.T) {
 			Role:    schema.Assistant,
 			Content: "Inspecting resources.",
 			ToolCalls: []schema.ToolCall{
-				{ID: "call_valid_1", Type: "function", Function: schema.FunctionCall{Name: "read", Arguments: `{"uri":"vault://exp.asterml"}`}},
+				{ID: "call_valid_1", Type: "function", Function: schema.FunctionCall{Name: "read", Arguments: `{"uri":"vault://exp.md"}`}},
 				{ID: "call_unmatched", Type: "function", Function: schema.FunctionCall{Name: "edit", Arguments: `{}`}},
 				{ID: "", Type: "function", Function: schema.FunctionCall{Name: "read", Arguments: `{}`}},
 				{ID: "call_valid_2", Type: "function", Function: schema.FunctionCall{Name: "calc", Arguments: ""}},

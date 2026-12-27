@@ -16,8 +16,8 @@ import (
 // DraftWidgetCard, citations, and inline unified-diff approval).
 func SeedDemoTranscript(store *ChatStore) {
 	store.Sessions.Set([]SessionMeta{
-		{ID: "default", Title: "免疫荧光染色方案", DocID: "exp-if.asterml", TurnCount: 1, UpdatedAt: time.Now()},
-		{ID: "sess-biofilm", Title: "生物膜 MIC 孔板", DocID: "biofilm.asterml", TurnCount: 3, UpdatedAt: time.Now().Add(-2 * time.Hour)},
+		{ID: "default", Title: "免疫荧光染色方案", DocID: "exp-if.md", TurnCount: 1, UpdatedAt: time.Now()},
+		{ID: "sess-biofilm", Title: "生物膜 MIC 孔板", DocID: "biofilm.md", TurnCount: 3, UpdatedAt: time.Now().Add(-2 * time.Hour)},
 	})
 	store.ActiveSessionID.Set("default")
 	store.SelectedModel.Set("deepseek-chat")
@@ -33,7 +33,7 @@ func SeedDemoTranscript(store *ChatStore) {
 	store.ApplyEvent(control.HarnessEvent{
 		Kind:   control.EventThinkingDelta,
 		TurnID: "demo-1",
-		Text:   "先读取当前 AsterML 实验文档确认现有分组与复孔数，再执行量纲安全配液计算并生成写入预览。",
+		Text:   "先读取当前实验笔记确认现有分组与复孔数，再执行量纲安全配液计算并生成写入预览。",
 	})
 	store.ApplyEvent(control.HarnessEvent{Kind: control.EventToolStarted, TurnID: "demo-1", ToolName: "read"})
 	store.ApplyEvent(control.HarnessEvent{Kind: control.EventToolResult, TurnID: "demo-1", ToolName: "read"})
@@ -42,7 +42,7 @@ func SeedDemoTranscript(store *ChatStore) {
 
 	// Enrich trajectory rows with realistic timings and targets.
 	asst.Activities.Set([]agent.ActivityItem{
-		{ID: "read-1", ToolName: "read", Detail: "exp-if.asterml", Status: agent.StatusCompleted, DurationMs: 38},
+		{ID: "read-1", ToolName: "read", Detail: "exp-if.md", Status: agent.StatusCompleted, DurationMs: 38},
 		{ID: "prep-2", ToolName: "prepare_solution", Detail: "1:200 · 16 孔 × 100 µL × 1.2", Status: agent.StatusCompleted, DurationMs: 4},
 	})
 
@@ -85,18 +85,18 @@ func SeedDemoTranscript(store *ChatStore) {
 	}})
 
 	asst.Citations.Set([]agent.CitationItem{
-		{ID: "c1", Label: "exp-if.asterml", URI: "asterml://current/objects"},
+		{ID: "c1", Label: "exp-if.md", URI: "asterml://current/objects"},
 		{ID: "c2", Label: "实验设计规范", URI: "skill://experimental-design"},
 	})
 	store.ApplyEvent(control.HarnessEvent{
 		Kind:        control.EventApprovalRequired,
 		TurnID:      "demo-1",
 		InterruptID: "demo-int-1",
-		DiffPreview: "--- exp-if.asterml\n+++ exp-if.asterml\n@@ -12,1 +12,1 @@\n-replicates: 3\n+replicates: 4\n",
+		DiffPreview: "--- exp-if.md\n+++ exp-if.md\n@@ -12,1 +12,1 @@\n-replicates: 3\n+replicates: 4\n",
 	})
 	if ap := asst.Approval.Peek(); ap != nil {
 		cp := *ap
-		cp.URI = "exp-if.asterml"
+		cp.URI = "exp-if.md"
 		cp.ExpectedHash = "a8f3c210e4b1"
 		asst.Approval.Set(&cp)
 	}

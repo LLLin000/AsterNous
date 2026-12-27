@@ -1,4 +1,4 @@
-// Package asterml provides a read-only native inspector for .asterml
+// Package asterml provides a read-only native inspector for .md scientific
 // documents: Markdown prose mixed with fenced ```<kind> blocks.
 package asterml
 
@@ -12,7 +12,7 @@ import (
 	"github.com/LLLin000/AsterNous/pkg/tx"
 )
 
-// Block is one fenced ```<kind> block in a .asterml document.
+// Block is one fenced ```<kind> block in a .md scientific document.
 type Block struct {
 	ID        string            `json:"id"`
 	Kind      string            `json:"kind"`
@@ -22,7 +22,7 @@ type Block struct {
 	Raw       string            `json:"raw,omitempty"`
 }
 
-// Document is a parsed .asterml source.
+// Document is a parsed .md scientific notebook source.
 type Document struct {
 	Headings         []string `json:"headings"`
 	Blocks           []Block  `json:"blocks"`

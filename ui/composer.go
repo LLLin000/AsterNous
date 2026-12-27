@@ -185,6 +185,15 @@ func renderComposer(tok tokens.Tokens, store *ChatStore, cb ChatCallbacks, mobil
 		return st.has && st.spec.URI == askUserPromptURI && !askUserAllowsFreeform(st.spec.DiffPreview)
 	})
 
+	var ta *ui.TextAreaElement
+	restoreComposerFocus := func() {
+		if ta != nil {
+			ta.Focus()
+			cur := store.Input.Peek()
+			ta.SetTextSelection(len(cur), len(cur))
+		}
+	}
+
 	return ui.Column().Style(
 		s.Width(s.Fill),
 		s.Gap(float32(tok.Spacing4)),
@@ -209,7 +218,7 @@ func renderComposer(tok tokens.Tokens, store *ChatStore, cb ChatCallbacks, mobil
 		renderContextRingPopover(tok, store, cb)
 
 		// 6. Drop-up `/` command & URI-native `@` reference picker popover.
-		renderSlashPopover(tok, store, cb, isMobile)
+		renderSlashPopover(tok, store, cb, isMobile, restoreComposerFocus)
 
 		// 7. Floating Composer Card with 1px->2px real-window top-edge context meter
 		//    and integrated Obsidian-calm Action Dock (Approval / ask_user).
@@ -277,7 +286,6 @@ func renderComposer(tok tokens.Tokens, store *ChatStore, cb ChatCallbacks, mobil
 				})
 
 				ui.Show(func() bool { return !askFreeformHidden.Get() }, func() {
-					var ta *ui.TextAreaElement
 					ta = ui.TextArea(store.Input).
 						Lines(1, 8).
 						Placeholder(func() string {
@@ -288,12 +296,12 @@ func renderComposer(tok tokens.Tokens, store *ChatStore, cb ChatCallbacks, mobil
 								return "输入修改意见将拒绝并引导重写…"
 							}
 							if store.LearnedHints != nil && store.LearnedHints.Get()["slash"] < 3 {
-								return "输入实验指令，或键入 / 使用命令、@ 引用对象…"
+								return "输入指令，/ 命令，@ 引用..."
 							}
 							if isMobile() {
-								return "输入实验设计、配液或分析问题…"
+								return "输入指令，/ 命令，@ 引用..."
 							}
-							return "输入实验设计、配液或文献指令…"
+							return "输入实验指令，/ 命令，@ 引用..."
 						}).
 						OnChange(func() {
 							cur := store.Input.Peek()
@@ -333,6 +341,15 @@ func renderComposer(tok tokens.Tokens, store *ChatStore, cb ChatCallbacks, mobil
 									return true
 								}
 								return false
+							}
+							// `/` and `@` popover keyboard navigation (↑/↓ moves selection, Enter/Tab picks without sending).
+							if (ta == nil || !ta.Composing()) && store.SlashOpen != nil && store.SlashOpen.Peek() {
+								if HandleSlashPopoverKey(store, cb, k.Key, k.Mods) {
+									if k.Key == ui.KeyEnter || k.Key == ui.KeyTab {
+										restoreComposerFocus()
+									}
+									return true
+								}
 							}
 							// ↑ / ↓ prompt history navigation when input is empty or on first/last line.
 							if k.Mods == 0 && (k.Key == ui.KeyUp || k.Key == ui.KeyDown) {
@@ -470,14 +487,14 @@ func renderComposer(tok tokens.Tokens, store *ChatStore, cb ChatCallbacks, mobil
 										s.Radius(float32(tok.ControlRadius)),
 									).OnClick(queueFollowUp)
 								})
-								composerCircleAction(tok, lucide.Square(), "停止生成", tok.DangerBg, tok.DangerText, hitMin, func() bool { return false }, func() {
+								composerCircleAction(tok, lucide.Square(), "停止生成", tok.DangerBg, tok.Danger.Alpha(0.24), tok.DangerText, hitMin, func() bool { return false }, func() {
 									if cb.OnStop != nil {
 										cb.OnStop()
 									}
 								})
 							})
 						}, func() {
-							composerCircleAction(tok, lucide.ArrowUp(), "发送", tok.Accent, tok.AccentText, hitMin, func() bool {
+							composerCircleAction(tok, lucide.ArrowUp(), "发送", tok.Accent, tok.AccentHover, tok.AccentText, hitMin, func() bool {
 								return !hasPayload()
 							}, send)
 						})
@@ -1281,6 +1298,16 @@ func renderTopEdgeContextMeter(tok tokens.Tokens, store *ChatStore) {
 	})
 }
 
+func isSelfPageContextURI(pageKind, rawURI string) bool {
+	k := strings.ToLower(strings.TrimSpace(pageKind))
+	switch k {
+	case "editor", "run", "doc", "file_preview", "krt", "home", "settings":
+		return true
+	}
+	u := strings.ToLower(strings.TrimSpace(rawURI))
+	return strings.HasPrefix(u, "vault://") || strings.HasPrefix(u, "krt://")
+}
+
 // FormatActivePageContextLabel builds a concise, pure Chinese researcher label
 // for the KV-cache-safe Active Page Context Pill above the composer.
 func FormatActivePageContextLabel(page runtime.ActivePageContext) string {
@@ -1310,6 +1337,8 @@ func FormatActivePageContextLabel(page runtime.ActivePageContext) string {
 			base = "关键资源表"
 		case "run":
 			base = "台面执行"
+		case "file_preview":
+			base = "文件预览"
 		default:
 			base = "当前页面"
 		}
@@ -1318,7 +1347,7 @@ func FormatActivePageContextLabel(page runtime.ActivePageContext) string {
 	parts = append(parts, base)
 	if sum := strings.TrimSpace(page.SelectedSummary); sum != "" {
 		parts = append(parts, sum)
-	} else if len(page.SelectedURIs) > 0 {
+	} else if len(page.SelectedURIs) > 1 || (len(page.SelectedURIs) == 1 && !isSelfPageContextURI(page.PageKind, page.SelectedURIs[0])) {
 		parts = append(parts, fmt.Sprintf("已选 %d 项", len(page.SelectedURIs)))
 	}
 	if step := strings.TrimSpace(page.FocusStep); step != "" {
@@ -1341,6 +1370,8 @@ func activePageContextIcon(page runtime.ActivePageContext) *ui.SVG {
 		return lucide.Table2()
 	case "run":
 		return lucide.Play()
+	case "file_preview":
+		return lucide.FileText()
 	default:
 		return lucide.FileText()
 	}
@@ -1382,12 +1413,19 @@ func renderActivePageContextPill(tok tokens.Tokens, store *ChatStore) {
 					s.MinWidth(0),
 				).Children(func() {
 					components.IconBoxSized(activePageContextIcon(page), tok.IconSm, tok.TextMuted)
+					ui.Text("当前页 ·").Style(
+						s.FontSize(float32(tok.TextMeta)),
+						s.TextColor(tok.TextPlaceholder),
+						s.SingleLine(true),
+						s.NoShrink(true),
+					)
 					ui.Text(lbl).Style(
 						s.FontSize(float32(tok.TextMeta)),
 						s.FontWeight(s.Medium),
 						s.TextColor(tok.TextMuted),
 						s.SingleLine(true),
 						s.Ellipsis("…"),
+						s.Shrink(1),
 						s.MinWidth(0),
 					)
 					ui.ButtonBase().
@@ -2046,7 +2084,7 @@ func renderComposerAttachments(tok tokens.Tokens, store *ChatStore, cb ChatCallb
 	})
 }
 
-func composerCircleAction(tok tokens.Tokens, icon *ui.SVG, label string, bg, fg s.Color, sizeFn func() float32, disabled func() bool, onClick func()) {
+func composerCircleAction(tok tokens.Tokens, icon *ui.SVG, label string, bg, hoverBg, fg s.Color, sizeFn func() float32, disabled func() bool, onClick func()) {
 	btn := ui.ButtonBase().
 		Label(label).
 		Disabled(disabled).
@@ -2060,7 +2098,7 @@ func composerCircleAction(tok tokens.Tokens, icon *ui.SVG, label string, bg, fg 
 			s.Justify(s.Center),
 			s.Background(bg),
 			s.BorderWidth(0),
-			s.Hover(s.Background(tok.AccentHover)),
+			s.Hover(s.Background(hoverBg)),
 			s.FocusVisible(s.BorderWidth(1), s.BorderColor(tok.Line4)),
 			s.Disabled(s.Background(tok.ElementDisabled)),
 			s.Cursor(s.CursorPointer),
@@ -2070,7 +2108,7 @@ func composerCircleAction(tok tokens.Tokens, icon *ui.SVG, label string, bg, fg 
 		).
 		Children(func() {
 			ui.Show(disabled, func() {
-				components.IconBoxSized(icon, tok.IconSm, tok.TextDisabled)
+				components.IconBoxSized(icon, tok.IconSm, tok.TextMuted.Alpha(0.65))
 			}, func() {
 				components.IconBoxSized(icon, tok.IconSm, fg)
 			})

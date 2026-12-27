@@ -158,7 +158,7 @@ func TestLiveControllerApprovalAndCancel(t *testing.T) {
 	// Approval: RespondApproval without a session clears the card.
 	var uiMu sync.Mutex
 	store := NewChatStore()
-	store.HydratePending(&asternous.ApprovalReq{InterruptID: "int-42", URI: "vault://exp.asterml", DiffPreview: "--- a\n+++ b\n-x\n+y\n"})
+	store.HydratePending(&asternous.ApprovalReq{InterruptID: "int-42", URI: "vault://exp.md", DiffPreview: "--- a\n+++ b\n-x\n+y\n"})
 	ctrl := NewLiveController(store, ControllerConfig{VaultRoot: t.TempDir(), SessionID: "appr", PostFn: makeTestPostFn(&uiMu)})
 	defer func() { _ = ctrl.Close() }()
 	turns := store.Turns.Peek()
@@ -217,7 +217,7 @@ func TestLiveControllerWave3A_LedgerSceneMutateRestoreAndEnvFallback(t *testing.
 	t.Setenv("ASTERNOUS_API_KEY", "env-fallback-key")
 
 	vault := t.TempDir()
-	docPath := filepath.Join(vault, "exp.asterml")
+	docPath := filepath.Join(vault, "exp.md")
 	if err := os.WriteFile(docPath, []byte("title: Test\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}

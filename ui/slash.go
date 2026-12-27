@@ -3,6 +3,8 @@ package ui
 import (
 	"fmt"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/LLLin000/AsterUI/agent"
 	"github.com/LLLin000/AsterUI/craft"
@@ -251,30 +253,62 @@ func refKindIcon(kind string) *ui.SVG {
 	}
 }
 
+func isAtTriggerBoundary(r rune) bool {
+	if unicode.IsSpace(r) {
+		return true
+	}
+	if unicode.Is(unicode.Han, r) || unicode.Is(unicode.Hiragana, r) || unicode.Is(unicode.Katakana, r) || unicode.Is(unicode.Hangul, r) {
+		return true
+	}
+	if unicode.IsPunct(r) || strings.ContainsRune(",，。、；;：:（(【[「『《〈\"'—–-/?!？！", r) {
+		return true
+	}
+	return false
+}
+
 // syncSlashAutocomplete updates SlashOpen/SlashMode/SlashQuery reactively when
 // composer text changes. Safe to call from event handlers (never inside render).
 func syncSlashAutocomplete(store *ChatStore, input string) {
 	if store == nil || store.SlashOpen == nil {
 		return
 	}
+	prevOpen := store.SlashOpen.Peek()
+	prevMode := store.SlashMode.Peek()
+	prevQuery := store.SlashQuery.Peek()
+
+	resetIdxIfChanged := func(mode, query string) {
+		if store.SlashIndex != nil && (!prevOpen || prevMode != mode || prevQuery != query) {
+			store.SlashIndex.Set(0)
+		}
+	}
+
 	trimmed := strings.TrimLeft(input, " \t")
 	if strings.HasPrefix(trimmed, "/") && !strings.Contains(trimmed, "\n") {
 		parts := strings.Fields(trimmed)
 		if len(parts) <= 1 && !strings.HasSuffix(trimmed, " ") {
+			resetIdxIfChanged("/", trimmed)
 			store.SlashMode.Set("/")
 			store.SlashQuery.Set(trimmed)
 			store.SlashOpen.Set(true)
 			return
 		}
 	}
-	// Check trailing @token for quick role/object reference.
+	// Check trailing @token for quick role/object reference (also triggers after CJK or punctuation, e.g. 分析@PBS / 参考，@swm).
 	if idx := strings.LastIndex(input, "@"); idx >= 0 {
 		tail := input[idx:]
-		if !strings.ContainsAny(tail, " \t\n") && (idx == 0 || input[idx-1] == ' ' || input[idx-1] == '\n') {
-			store.SlashMode.Set("@")
-			store.SlashQuery.Set(tail)
-			store.SlashOpen.Set(true)
-			return
+		if !strings.ContainsAny(tail, " \t\n\r") {
+			triggerOK := idx == 0
+			if !triggerOK {
+				prevR, _ := utf8.DecodeLastRuneInString(input[:idx])
+				triggerOK = isAtTriggerBoundary(prevR)
+			}
+			if triggerOK {
+				resetIdxIfChanged("@", tail)
+				store.SlashMode.Set("@")
+				store.SlashQuery.Set(tail)
+				store.SlashOpen.Set(true)
+				return
+			}
 		}
 	}
 	store.SlashOpen.Set(false)
@@ -559,16 +593,174 @@ func ExecuteSlashCommand(store *ChatStore, cb ChatCallbacks, raw string) bool {
 
 	case "/settings":
 		store.RecordLearnedHint("slash")
-		store.ActiveTab.Set(1)
+		if store.OnOpenSettings != nil {
+			store.OnOpenSettings()
+		} else if cb.OnOpenSettings != nil {
+			cb.OnOpenSettings()
+		} else {
+			store.ActiveTab.Set(1)
+		}
 		return true
 	}
 
 	return false
 }
 
+type slashPopoverItem struct {
+	isRef  bool
+	isRole bool
+	isCmd  bool
+	ref    ReferenceCandidate
+	role   RoleMentionItem
+	cmd    SlashCommandSpec
+}
+
+func groupAtReferences(refs []ReferenceCandidate) ([]string, map[string][]ReferenceCandidate) {
+	groupOrder := make([]string, 0)
+	grouped := make(map[string][]ReferenceCandidate)
+	for _, r := range refs {
+		g := refKindGroupTitleZH(r.Kind)
+		if _, ok := grouped[g]; !ok {
+			groupOrder = append(groupOrder, g)
+		}
+		grouped[g] = append(grouped[g], r)
+	}
+	return groupOrder, grouped
+}
+
+func buildSlashPopoverItems(store *ChatStore, cb ChatCallbacks, mode, query string) []slashPopoverItem {
+	if mode == "@" {
+		roles, refs := QueryAtReferences(store, cb, query)
+		groupOrder, grouped := groupAtReferences(refs)
+		items := make([]slashPopoverItem, 0, len(refs)+len(roles))
+		for _, g := range groupOrder {
+			for _, cand := range grouped[g] {
+				items = append(items, slashPopoverItem{isRef: true, ref: cand})
+			}
+		}
+		for _, r := range roles {
+			items = append(items, slashPopoverItem{isRole: true, role: r})
+		}
+		return items
+	}
+	cmds := FilterSlashCommands(query)
+	limit := len(cmds)
+	if limit > 8 {
+		limit = 8
+	}
+	items := make([]slashPopoverItem, 0, limit)
+	for i := 0; i < limit; i++ {
+		items = append(items, slashPopoverItem{isCmd: true, cmd: cmds[i]})
+	}
+	return items
+}
+
+func applySlashPopoverItem(store *ChatStore, cb ChatCallbacks, item slashPopoverItem) {
+	if store == nil {
+		return
+	}
+	switch {
+	case item.isRef:
+		store.RecordLearnedHint("at")
+		store.InsertAtReference(item.ref)
+		if store.SlashOpen != nil {
+			store.SlashOpen.Set(false)
+		}
+		if store.SlashIndex != nil {
+			store.SlashIndex.Set(0)
+		}
+		store.SaveSessionDraft(store.ActiveSessionID.Peek(), store.Input.Peek())
+	case item.isRole:
+		store.RecordLearnedHint("at")
+		if item.role.Role != "" {
+			if entry := model.NewDefaultRegistry().ResolveRole(item.role.Role, store.SelectedModel.Peek()); entry.ID != "" {
+				store.SelectModel(entry.ID)
+				if cb.OnSelectModel != nil {
+					cb.OnSelectModel(entry.ID)
+				}
+			}
+		}
+		cur := store.Input.Peek()
+		if idx := strings.LastIndex(cur, "@"); idx >= 0 && !strings.ContainsAny(cur[idx:], " \t\n\r") {
+			store.Input.Set(cur[:idx] + item.role.Token + " ")
+		} else if cur == "" || strings.HasSuffix(cur, " ") || strings.HasSuffix(cur, "\n") {
+			store.Input.Set(cur + item.role.Token + " ")
+		} else {
+			store.Input.Set(cur + " " + item.role.Token + " ")
+		}
+		if store.SlashOpen != nil {
+			store.SlashOpen.Set(false)
+		}
+		if store.SlashIndex != nil {
+			store.SlashIndex.Set(0)
+		}
+		store.SaveSessionDraft(store.ActiveSessionID.Peek(), store.Input.Peek())
+	case item.isCmd:
+		store.Input.Set("")
+		if store.SlashOpen != nil {
+			store.SlashOpen.Set(false)
+		}
+		if store.SlashIndex != nil {
+			store.SlashIndex.Set(0)
+		}
+		store.SaveSessionDraft(store.ActiveSessionID.Peek(), "")
+		ExecuteSlashCommand(store, cb, item.cmd.Name)
+	}
+}
+
+// HandleSlashPopoverKey processes ↑/↓/Enter/Tab/Esc while the `/` or `@` popover is open.
+// Returns true when the key event was handled by the popover.
+func HandleSlashPopoverKey(store *ChatStore, cb ChatCallbacks, key ui.Key, mods ui.Modifiers) bool {
+	if store == nil || store.SlashOpen == nil || !store.SlashOpen.Peek() {
+		return false
+	}
+	if key == ui.KeyEscape {
+		store.SlashOpen.Set(false)
+		if store.SlashIndex != nil {
+			store.SlashIndex.Set(0)
+		}
+		return true
+	}
+	if mods != 0 {
+		return false
+	}
+	if key != ui.KeyUp && key != ui.KeyDown && key != ui.KeyEnter && key != ui.KeyTab {
+		return false
+	}
+	items := buildSlashPopoverItems(store, cb, store.SlashMode.Peek(), store.SlashQuery.Peek())
+	if len(items) == 0 {
+		return false
+	}
+	idx := 0
+	if store.SlashIndex != nil {
+		idx = store.SlashIndex.Peek()
+	}
+	if idx < 0 || idx >= len(items) {
+		idx = 0
+	}
+	switch key {
+	case ui.KeyUp:
+		next := (idx - 1 + len(items)) % len(items)
+		if store.SlashIndex != nil {
+			store.SlashIndex.Set(next)
+		}
+		return true
+	case ui.KeyDown:
+		next := (idx + 1) % len(items)
+		if store.SlashIndex != nil {
+			store.SlashIndex.Set(next)
+		}
+		return true
+	case ui.KeyEnter, ui.KeyTab:
+		applySlashPopoverItem(store, cb, items[idx])
+		return true
+	}
+	return false
+}
+
 // renderSlashPopover renders the drop-up `/` command or URI-native `@` picker
 // directly above the floating composer card.
-func renderSlashPopover(tok tokens.Tokens, store *ChatStore, cb ChatCallbacks, isMobile func() bool) {
+func renderSlashPopover(tok tokens.Tokens, store *ChatStore, cb ChatCallbacks, isMobile func() bool, onPicked func()) {
 	if store == nil || store.SlashOpen == nil {
 		return
 	}
@@ -576,6 +768,10 @@ func renderSlashPopover(tok tokens.Tokens, store *ChatStore, cb ChatCallbacks, i
 		ui.Dynamic(func() {
 			mode := store.SlashMode.Get()
 			query := store.SlashQuery.Get()
+			activeIdx := 0
+			if store.SlashIndex != nil {
+				activeIdx = store.SlashIndex.Get()
+			}
 
 			ui.Column().Style(
 				craft.ElevationStyle(tok, craft.LevelFloating),
@@ -600,36 +796,37 @@ func renderSlashPopover(tok tokens.Tokens, store *ChatStore, cb ChatCallbacks, i
 						)
 						return
 					}
+					totalItems := len(refs) + len(roles)
+					if activeIdx < 0 || activeIdx >= totalItems {
+						activeIdx = 0
+					}
 					ui.ScrollView().Style(
 						s.Width(s.Fill),
 						s.MaxHeight(float32(tok.Spacing48*5)),
 					).Children(func() {
 						ui.Column().Style(s.Width(s.Fill), s.Gap(2)).Children(func() {
+							flatIdx := 0
 							// URI-backed workspace references grouped by Kind.
 							if len(refs) > 0 {
-								groupOrder := make([]string, 0)
-								grouped := make(map[string][]ReferenceCandidate)
-								for _, r := range refs {
-									g := refKindGroupTitleZH(r.Kind)
-									if _, ok := grouped[g]; !ok {
-										groupOrder = append(groupOrder, g)
-									}
-									grouped[g] = append(grouped[g], r)
-								}
+								groupOrder, grouped := groupAtReferences(refs)
 								for _, g := range groupOrder {
 									renderOverlayGroupHeader(tok, g, len(grouped[g]))
 									for _, rawCand := range grouped[g] {
 										cand := rawCand
+										selected := flatIdx == activeIdx
+										flatIdx++
 										renderSheetRow(tok, SheetRowOptions{
 											Key:      "at-ref:" + cand.URI,
 											Icon:     refKindIcon(cand.Kind),
 											Title:    "@" + cand.Label,
 											Subtitle: cand.Subtitle,
+											Selected: selected,
 											Mobile:   isMobile(),
 											OnClick: func() {
-												store.RecordLearnedHint("at")
-												store.InsertAtReference(cand)
-												store.SlashOpen.Set(false)
+												applySlashPopoverItem(store, cb, slashPopoverItem{isRef: true, ref: cand})
+												if onPicked != nil {
+													onPicked()
+												}
 											},
 										})
 									}
@@ -641,28 +838,21 @@ func renderSlashPopover(tok tokens.Tokens, store *ChatStore, cb ChatCallbacks, i
 								renderOverlayGroupHeader(tok, "推理用途", len(roles))
 								for _, it := range roles {
 									item := it
+									selected := flatIdx == activeIdx
+									flatIdx++
 									renderSheetRow(tok, SheetRowOptions{
 										Key:      "at:" + item.Token,
 										Icon:     lucide.Sparkles(),
 										Title:    item.Token,
 										Subtitle: item.Description,
 										Badge:    item.Label,
+										Selected: selected,
 										Mobile:   isMobile(),
 										OnClick: func() {
-											store.RecordLearnedHint("at")
-											if item.Role != "" {
-												if entry := model.NewDefaultRegistry().ResolveRole(item.Role, store.SelectedModel.Peek()); entry.ID != "" {
-													store.SelectModel(entry.ID)
-													if cb.OnSelectModel != nil {
-														cb.OnSelectModel(entry.ID)
-													}
-												}
+											applySlashPopoverItem(store, cb, slashPopoverItem{isRole: true, role: item})
+											if onPicked != nil {
+												onPicked()
 											}
-											cur := store.Input.Peek()
-											if idx := strings.LastIndex(cur, "@"); idx >= 0 {
-												store.Input.Set(cur[:idx] + item.Token + " ")
-											}
-											store.SlashOpen.Set(false)
 										},
 									})
 								}
@@ -681,15 +871,18 @@ func renderSlashPopover(tok tokens.Tokens, store *ChatStore, cb ChatCallbacks, i
 					)
 					return
 				}
+				limit := len(cmds)
+				if limit > 8 {
+					limit = 8
+				}
+				if activeIdx < 0 || activeIdx >= limit {
+					activeIdx = 0
+				}
 				ui.ScrollView().Style(
 					s.Width(s.Fill),
 					s.MaxHeight(float32(tok.Spacing48*5)),
 				).Children(func() {
 					ui.Column().Style(s.Width(s.Fill), s.Gap(2)).Children(func() {
-						limit := len(cmds)
-						if limit > 8 {
-							limit = 8
-						}
 						for i := 0; i < limit; i++ {
 							cmd := cmds[i]
 							renderSheetRow(tok, SheetRowOptions{
@@ -698,10 +891,13 @@ func renderSlashPopover(tok tokens.Tokens, store *ChatStore, cb ChatCallbacks, i
 								Title:    cmd.Name,
 								Subtitle: cmd.Description,
 								Badge:    cmd.Hint,
+								Selected: i == activeIdx,
 								Mobile:   isMobile(),
 								OnClick: func() {
-									store.Input.Set("")
-									ExecuteSlashCommand(store, cb, cmd.Name)
+									applySlashPopoverItem(store, cb, slashPopoverItem{isCmd: true, cmd: cmd})
+									if onPicked != nil {
+										onPicked()
+									}
 								},
 							})
 						}

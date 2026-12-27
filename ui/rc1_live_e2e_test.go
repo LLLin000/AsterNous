@@ -78,7 +78,7 @@ func TestLiveOpenRouterRC1ClosedLoop(t *testing.T) {
 	}
 
 	vault := t.TempDir()
-	docPath := filepath.Join(vault, "exp-if.asterml")
+	docPath := filepath.Join(vault, "exp-if.md")
 	docBody := "# IF reagent prep\n\n```calculator\nid: calc-1\nreplicates: 3\nwell_vol: 100 uL\noverage: 20%\n```\n"
 	if err := os.WriteFile(docPath, []byte(docBody), 0o644); err != nil {
 		t.Fatal(err)
@@ -99,7 +99,7 @@ func TestLiveOpenRouterRC1ClosedLoop(t *testing.T) {
 	}
 
 	// Turn 1: model inspects the doc and composes the interactive scene.
-	prompt1 := "Inspect exp-if.asterml (current values: replicates=3, well_vol=100 uL, overage=20%). " +
+	prompt1 := "Inspect exp-if.md (current values: replicates=3, well_vol=100 uL, overage=20%). " +
 		"Then call viz with action=\"compose\", scene_id=\"if-prep\", to build an interactive IF reagent prep scene " +
 		"for 4 groups (Ctrl, Treatment A, Treatment B, Treatment C). Include in spec: " +
 		"inputs: [replicates (value 3, unit \"\", min 1, max 24, step 1), well_vol (value 100, unit \"uL\"), overage (value 20, unit \"%\")]; " +

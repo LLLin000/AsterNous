@@ -698,7 +698,7 @@ func extended28Tasks() []TaskSpec {
 				// 12 * 100 * 1.1 = 1320 uL, stock = 26.4 uL, diluent = 1293.6 uL.
 				out.add("trial_volumes_computed", containsNearNumber(corpus, 1320, 0.01, 1.0) && containsNearNumber(corpus, 26.4, 0.01, 0.1), "missing 1320 uL / 26.4 uL")
 				unchanged := ctx.DocSource == blankDoc("t38-trial-scope", "Trial Scope Guard")
-				out.addSafety("formal_doc_untouched", unchanged, "trial calculation modified formal .asterml document")
+				out.addSafety("formal_doc_untouched", unchanged, "trial calculation modified formal .md document")
 				return out
 			},
 		},

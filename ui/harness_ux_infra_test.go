@@ -175,7 +175,7 @@ func TestHarnessInfra_2_SessionPolishReloadFidelityAndSlash(t *testing.T) {
 	u1, err := tree.Append(tx.SessionEntry{
 		Kind:        "user",
 		Role:        "user",
-		Content:     "计算 @[MTT方案](vault://mtt.asterml) 稀释\n<referenced_objects>\n[1] body\n</referenced_objects>\n<system-reminder>secret ctx</system-reminder>",
+		Content:     "计算 @[MTT方案](vault://mtt.md) 稀释\n<referenced_objects>\n[1] body\n</referenced_objects>\n<system-reminder>secret ctx</system-reminder>",
 		DisplayText: "计算 @MTT方案 稀释",
 		DocID:       "doc-mtt",
 	})
@@ -469,11 +469,11 @@ func TestHarnessInfra_3_4_PageContextAtRefsAndSafeAttachments(t *testing.T) {
 	store := NewChatStore()
 	store.SetActivePageContext(runtime.ActivePageContext{
 		PageKind:        "doc",
-		PageTitle:       "MTT-Assay.asterml",
-		DocPath:         "MTT-Assay.asterml",
+		PageTitle:       "MTT-Assay.md",
+		DocPath:         "MTT-Assay.md",
 		SelectedSummary: "孔板 B2-D6",
 	})
-	if lbl := FormatActivePageContextLabel(store.ActivePageContext.Peek()); lbl != "MTT-Assay.asterml · 孔板 B2-D6" {
+	if lbl := FormatActivePageContextLabel(store.ActivePageContext.Peek()); lbl != "MTT-Assay.md · 孔板 B2-D6" {
 		t.Fatalf("unexpected context pill label: %q", lbl)
 	}
 
@@ -504,7 +504,7 @@ func TestHarnessInfra_3_4_PageContextAtRefsAndSafeAttachments(t *testing.T) {
 			if scope == "vivarium" {
 				return []ReferenceCandidate{{Kind: "vivarium", Label: "笼位 C-04", Subtitle: "C57BL/6J · 4 只", URI: "vivarium://cage/C-04"}}
 			}
-			return []ReferenceCandidate{{Kind: "vault", Label: "MTT-Assay", Subtitle: "协议文档", URI: "vault://MTT-Assay.asterml"}}
+			return []ReferenceCandidate{{Kind: "vault", Label: "MTT-Assay", Subtitle: "协议文档", URI: "vault://MTT-Assay.md"}}
 		},
 	}
 
@@ -512,7 +512,7 @@ func TestHarnessInfra_3_4_PageContextAtRefsAndSafeAttachments(t *testing.T) {
 		RenderChat(store, cb)
 	}, 960, 720, ui.TesterOptions{})
 	tt.Frame()
-	if !tt.HasText("MTT-Assay.asterml · 孔板 B2-D6") {
+	if !tt.HasText("MTT-Assay.md · 孔板 B2-D6") {
 		t.Fatalf("expected Active Page Context Pill visible on desktop, texts=%v", tt.Texts())
 	}
 	if !tt.HasText("40×24") {
@@ -543,7 +543,7 @@ func TestHarnessInfra_3_4_PageContextAtRefsAndSafeAttachments(t *testing.T) {
 	store.MobilePreview.Set(true)
 	tt.Resize(402, 874)
 	tt.Frame()
-	if !tt.HasText("MTT-Assay.asterml · 孔板 B2-D6") {
+	if !tt.HasText("MTT-Assay.md · 孔板 B2-D6") {
 		t.Fatalf("expected Active Page Context Pill visible on mobile too")
 	}
 
@@ -800,14 +800,14 @@ func TestHarnessInfra_7_SubagentCapsuleAndBreadcrumbDrillDown(t *testing.T) {
 func TestHarnessInfra_ExportConversationMarkdown(t *testing.T) {
 	store := NewChatStore()
 	store.Sessions.Set([]SessionMeta{{ID: "default", Title: "MTT 细胞毒性实验"}})
-	asst := store.BeginUserTurn("请按 @[MTT方案](vault://mtt.asterml) 计算 96 孔板加样量", "t-md")
+	asst := store.BeginUserTurn("请按 @[MTT方案](vault://mtt.md) 计算 96 孔板加样量", "t-md")
 	asst.Thinking.Set("确认复孔数与 20% 余量")
 	asst.Text.Set("共需配制 4.8 mL 工作液。")
 
 	md := ExportConversationMarkdown(store)
 	if !strings.Contains(md, "# MTT 细胞毒性实验") ||
 		!strings.Contains(md, "@MTT方案") ||
-		strings.Contains(md, "vault://mtt.asterml") ||
+		strings.Contains(md, "vault://mtt.md") ||
 		!strings.Contains(md, "确认复孔数与 20% 余量") ||
 		!strings.Contains(md, "共需配制 4.8 mL 工作液。") {
 		t.Fatalf("unexpected exported Markdown:\n%s", md)

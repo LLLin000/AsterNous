@@ -337,7 +337,7 @@ func resolveSelector(out *ParsedURI, segs []string) error {
 		return nil
 	}
 
-	// 4. General fallback (e.g. vault://dir/exp.asterml, pantry://pbs-10x, timer://step1, asterml://current/raw)
+	// 4. General fallback (e.g. vault://dir/exp.md, pantry://pbs-10x, timer://step1, asterml://current/raw)
 	fullPath := strings.Join(segs, "/")
 	out.Path = fullPath
 	out.Collection = defNoun.collection

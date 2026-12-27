@@ -35,7 +35,7 @@ func sha256FileHex(t *testing.T, path string) string {
 func setupB4DraftFixture(t *testing.T) (vault string, docPath string, svc *aci.Service, store *ChatStore, drainBus func(minCards int)) {
 	t.Helper()
 	vault = t.TempDir()
-	docPath = filepath.Join(vault, "b4-chat-drafts.asterml")
+	docPath = filepath.Join(vault, "b4-chat-drafts.md")
 	initial := "---\nasterml: \"2.1\"\nkind: experiment\nid: exp-b4\ntitle: B4 Shared VizUI Drafts\n---\n\n#@ 1. Setup {#s1}\n\nInitial step body.\n"
 	if err := os.WriteFile(docPath, []byte(initial), 0o644); err != nil {
 		t.Fatal(err)
@@ -259,7 +259,7 @@ func TestDraftWidgetCardRenderPatchAndCommit(t *testing.T) {
 		t.Fatalf("unexpected copied summary: %q", copiedSummary)
 	}
 
-	// Patch SC-11 and SC-25 with 0 LLM calls and verify formal .asterml stays untouched!
+	// Patch SC-11 and SC-25 with 0 LLM calls and verify formal .md stays untouched!
 	patchedRatio, err := store.OnPatchDraftWidget(rRatio.DraftWidget.DraftID, map[string]any{
 		"ratio_denom": float64(100),
 	})
@@ -314,9 +314,9 @@ func TestDraftWidgetCardRenderPatchAndCommit(t *testing.T) {
 		t.Fatalf("expected expanded footer label 收起参数 ▴, texts=%v", tt.Texts())
 	}
 
-	// Verify formal .asterml is still byte-for-byte identical before commit!
+	// Verify formal .md is still byte-for-byte identical before commit!
 	if hashAfterPatch := sha256FileHex(t, docPath); hashAfterPatch != hashBefore {
-		t.Fatalf("formal .asterml changed before explicit user commit! before=%s after=%s", hashBefore, hashAfterPatch)
+		t.Fatalf("formal .md changed before explicit user commit! before=%s after=%s", hashBefore, hashAfterPatch)
 	}
 
 	// Click "确认写入文档" on a focused single-card store so the button sits cleanly inside the viewport.
@@ -347,11 +347,11 @@ func TestDraftWidgetCardRenderPatchAndCommit(t *testing.T) {
 	ttSingle.Frame()
 
 	if hashAfterCommit := sha256FileHex(t, docPathSingle); hashAfterCommit == singleHashBefore {
-		t.Fatal("expected formal .asterml SHA-256 to change after explicit user confirmation")
+		t.Fatal("expected formal .md SHA-256 to change after explicit user confirmation")
 	}
 	docBytes, _ := os.ReadFile(docPathSingle)
 	if !strings.Contains(string(docBytes), "kind: calculator") {
-		t.Fatalf("expected committed calculator block in formal .asterml:\n%s", string(docBytes))
+		t.Fatalf("expected committed calculator block in formal .md:\n%s", string(docBytes))
 	}
 	if !ttSingle.HasText("已写入文档") || !ttSingle.HasText("已写入") {
 		t.Fatalf("expected committed scope badge after confirmation, texts=%v", ttSingle.Texts())
@@ -399,9 +399,9 @@ func TestChatSurfaceDisclosureApprovalAndMobile402(t *testing.T) {
 	apprStore.MobilePreview.Set(true)
 	apprStore.HydratePending(&asternous.ApprovalReq{
 		InterruptID:  "demo-int-1",
-		URI:          "exp-if.asterml",
+		URI:          "exp-if.md",
 		ExpectedHash: "a8f3c210e4b1",
-		DiffPreview:  "--- exp-if.asterml\n+++ exp-if.asterml\n-replicates: 3\n+replicates: 4\n",
+		DiffPreview:  "--- exp-if.md\n+++ exp-if.md\n-replicates: 3\n+replicates: 4\n",
 	})
 	ttAppr := ui.NewTesterWith(func() {
 		RenderChat(apprStore, ChatCallbacks{
@@ -653,9 +653,9 @@ func TestExportB4DraftWidgetScreenshots(t *testing.T) {
 		store.Streaming.Set(false)
 		turn.Approval.Set(&agent.ApprovalSpec{
 			InterruptID:  "demo-int-1",
-			URI:          "exp-if.asterml",
+			URI:          "exp-if.md",
 			ExpectedHash: "a8f3c210e4b1",
-			DiffPreview:  "--- exp-if.asterml\n+++ exp-if.asterml\n@@ -10,5 +10,5 @@\n groups:\n   - name: Control\n-    replicates: 3\n+    replicates: 4\n   - name: Ki67-Treated\n-    replicates: 3\n+    replicates: 4\n",
+			DiffPreview:  "--- exp-if.md\n+++ exp-if.md\n@@ -10,5 +10,5 @@\n groups:\n   - name: Control\n-    replicates: 3\n+    replicates: 4\n   - name: Ki67-Treated\n-    replicates: 3\n+    replicates: 4\n",
 		})
 		tt := ui.NewTesterWith(func() {
 			RenderChat(store, ChatCallbacks{StaticOrb: true})

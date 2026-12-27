@@ -146,7 +146,7 @@ func (rs *RuntimeScene) Evaluate() error {
 	return nil
 }
 
-// CompileToAsterML losslessly projects the live scene into standard .asterml fenced blocks.
+// CompileToAsterML losslessly projects the live scene into standard .md fenced blocks.
 func (rs *RuntimeScene) CompileToAsterML() string {
 	var b strings.Builder
 	b.WriteString(fmt.Sprintf("## %s\n\n", rs.Spec.Title))

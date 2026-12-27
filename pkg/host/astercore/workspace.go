@@ -913,7 +913,7 @@ func collectDiskCalendarEvents(vaultRoot string) []schedule.Event {
 	}
 
 	if strings.TrimSpace(vaultRoot) != "" {
-		files := scanVaultAsterML(vaultRoot)
+		files := scanVaultNotes(vaultRoot)
 		for _, f := range files {
 			if f.Date == "" {
 				continue
@@ -942,7 +942,7 @@ type vaultIndexEntry struct {
 	Size    int64  `json:"size_bytes"`
 }
 
-func scanVaultAsterML(vaultRoot string) []vaultIndexEntry {
+func scanVaultNotes(vaultRoot string) []vaultIndexEntry {
 	if strings.TrimSpace(vaultRoot) == "" {
 		return nil
 	}
@@ -958,7 +958,7 @@ func scanVaultAsterML(vaultRoot string) []vaultIndexEntry {
 			}
 			return nil
 		}
-		if !strings.HasSuffix(strings.ToLower(name), ".asterml") {
+		if !strings.HasSuffix(strings.ToLower(name), ".md") {
 			return nil
 		}
 		rel, rerr := filepath.Rel(vaultRoot, p)
@@ -1002,7 +1002,7 @@ func scanVaultAsterML(vaultRoot string) []vaultIndexEntry {
 }
 
 func readVaultIndex(vaultRoot, query string, offset, limit int) (string, error) {
-	all := scanVaultAsterML(vaultRoot)
+	all := scanVaultNotes(vaultRoot)
 	q := strings.ToLower(strings.TrimSpace(query))
 	var filtered []vaultIndexEntry
 	for _, e := range all {

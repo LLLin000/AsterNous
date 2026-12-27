@@ -17,7 +17,7 @@ func setupVault(t *testing.T) (string, string, *LiveDocument) {
 	if err := os.MkdirAll(filepath.Join(vault, ".asterlab", "cache"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	docPath := filepath.Join(vault, "exp.asterml")
+	docPath := filepath.Join(vault, "exp.md")
 	if err := os.WriteFile(docPath, []byte(sampleDoc), 0o644); err != nil {
 		t.Fatal(err)
 	}

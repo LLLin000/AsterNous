@@ -41,7 +41,7 @@ type WorkspaceEntry struct {
 }
 
 // WorkspaceLedger persists the 8 scientific design states per document under
-// .asterlab/workspaces/<doc_id>.json without polluting .asterml.
+// .asterlab/workspaces/<doc_id>.json without polluting the formal .md note.
 type WorkspaceLedger struct {
 	DocID   string           `json:"doc_id"`
 	Goal    string           `json:"goal"`
@@ -241,7 +241,7 @@ func BuildStaticPrefixWithACI(skillIndex string) string {
 	var b strings.Builder
 	b.WriteString("## L0 · AsterNous Scientific Harness\n")
 	b.WriteString("Primitives: read(uri), edit(uri,...), act(action,target,params), eval(code,runtime), delegate(task), ask_user(question,options).\n")
-	b.WriteString("Notebooks (.md default; .asterml identical): #/##/### are outline only (no heading-kb); executable steps use <step day=\"0\" at=\"09:00\" duration=\"30m\" mode=\"hands_on|wait\">...</step> (attrs optional; inherit day); frontmatter date/start_time/duration (e.g. 14d). calendar.create_event+experiment_ref appends <step> in-place (0 stray files).\n")
+	b.WriteString("Notebooks (.md): #/##/### are outline only (no heading-kb); executable steps use <step day=\"0\" at=\"09:00\" duration=\"30m\" mode=\"hands_on|wait\">...</step> (attrs optional; inherit day); frontmatter date/start_time/duration (e.g. 14d). calendar.create_event+experiment_ref appends <step> in-place (0 stray files).\n")
 	b.WriteString("Progressive disclosure:\n")
 	b.WriteString("- read(\"help://cards\") / read(\"help://cards/<kind>\"): chat ```asterlab cards (protocol_brief, vivarium, krt_table, antibody, calendar_agenda, mass_volume, ratio_dilution, timer_plan are CHAT-ONLY; doc modules need id:+schema: 1). Emit ```svg/```diff/```csv/LaTeX directly.\n")
 	b.WriteString("- read(\"help://actions/<domain>\"), read(\"help://uris\"), read(\"help://edit\"), read(\"scheme://index\").\n")

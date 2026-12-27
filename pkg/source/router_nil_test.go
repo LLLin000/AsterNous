@@ -9,7 +9,7 @@ import (
 func TestNilRouter_ReadAndResolveVaultPath_NoPanic(t *testing.T) {
 	var r *Router
 
-	rec, err := r.Read(context.Background(), "vault://protocol.asterml")
+	rec, err := r.Read(context.Background(), "vault://protocol.md")
 	if err == nil {
 		t.Fatalf("expected error from (*Router)(nil).Read, got rec=%+v", rec)
 	}
@@ -17,7 +17,7 @@ func TestNilRouter_ReadAndResolveVaultPath_NoPanic(t *testing.T) {
 		t.Fatalf("expected [UNAVAILABLE] coded error from (*Router)(nil).Read, got: %v", err)
 	}
 
-	abs, err := r.resolveVaultPath("protocol.asterml")
+	abs, err := r.resolveVaultPath("protocol.md")
 	if err == nil {
 		t.Fatalf("expected error from (*Router)(nil).resolveVaultPath, got abs=%q", abs)
 	}

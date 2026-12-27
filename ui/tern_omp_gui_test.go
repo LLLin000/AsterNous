@@ -246,7 +246,7 @@ func TestTernOMP_4_AllDroppedEventsAndCallIDMatching(t *testing.T) {
 	store.ModeLab.Set(true)
 	asst.Approval.Set(&agent.ApprovalSpec{
 		InterruptID: "int-arm",
-		URI:         "exp.asterml",
+		URI:         "exp.md",
 		DiffPreview: "-a\n+b\n",
 	})
 	store.SetApprovalArmedAt("int-arm", time.Now())

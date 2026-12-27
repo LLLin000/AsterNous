@@ -160,7 +160,7 @@ func TestMyGo10ReactivityHygiene_RevealedGatingAndDiffView(t *testing.T) {
 		Kind:        control.EventApprovalRequired,
 		TurnID:      "turn-stream",
 		InterruptID: "int-diff-1",
-		DiffPreview: "--- exp-if.asterml\n+++ exp-if.asterml\n@@ -12,1 +12,1 @@\n-replicates: 3\n+replicates: 4\n",
+		DiffPreview: "--- exp-if.md\n+++ exp-if.md\n@@ -12,1 +12,1 @@\n-replicates: 3\n+replicates: 4\n",
 	})
 	tt.Advance(100 * time.Millisecond)
 	if !tt.HasText("变更预览") || !tt.HasText("等待确认") || !tt.HasText("批准一次") {
@@ -170,7 +170,7 @@ func TestMyGo10ReactivityHygiene_RevealedGatingAndDiffView(t *testing.T) {
 	// Summary-only fallback preview without +/- hunks.
 	asst.Approval.Set(&agent.ApprovalSpec{
 		InterruptID: "int-summary-2",
-		URI:         "exp-if.asterml",
+		URI:         "exp-if.md",
 		DiffPreview: "将在步骤 2 插入配液计算器模块（无文本差异摘要）",
 	})
 	tt.Frame()
@@ -259,7 +259,7 @@ func TestMyGo10ReactivityHygiene_SettingsAndFloating(t *testing.T) {
 		ui.Box().Style(s.Position(s.Relative), s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
 			RenderFloatingAssistant(store, FloatingOptions{
 				Open:      openSig,
-				DocLabel:  "exp-if.asterml",
+				DocLabel:  "exp-if.md",
 				StaticOrb: true,
 			})
 		})

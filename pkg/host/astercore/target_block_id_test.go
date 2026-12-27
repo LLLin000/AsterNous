@@ -75,7 +75,7 @@ func TestApplyHybridOpsPreservesTargetBlockIDForAsterCmd(t *testing.T) {
 
 func TestReadBuiltinWorkspaceVaultFilesAndFile(t *testing.T) {
 	dir := t.TempDir()
-	expPath := filepath.Join(dir, "elisa.asterml")
+	expPath := filepath.Join(dir, "elisa.md")
 	content := "---\nasterml: \"2.1\"\ntitle: ELISA Assay\n---\n\n# Step 1\nAdd 100 uL sample\n"
 	if err := os.WriteFile(expPath, []byte(content), 0o644); err != nil {
 		t.Fatal(err)
@@ -85,19 +85,19 @@ func TestReadBuiltinWorkspaceVaultFilesAndFile(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ReadBuiltinWorkspace(vault://files) failed: %v", err)
 	}
-	if !strings.Contains(outList, "elisa.asterml") {
-		t.Fatalf("expected elisa.asterml in vault://files response, got: %s", outList)
+	if !strings.Contains(outList, "elisa.md") {
+		t.Fatalf("expected elisa.md in vault://files response, got: %s", outList)
 	}
 
-	outFile, err := ReadBuiltinWorkspace(dir, "vault://file/elisa.asterml", "", 0, 0)
+	outFile, err := ReadBuiltinWorkspace(dir, "vault://file/elisa.md", "", 0, 0)
 	if err != nil {
-		t.Fatalf("ReadBuiltinWorkspace(vault://file/elisa.asterml) failed: %v", err)
+		t.Fatalf("ReadBuiltinWorkspace(vault://file/elisa.md) failed: %v", err)
 	}
 	var parsed map[string]any
 	if err := json.Unmarshal([]byte(outFile), &parsed); err != nil {
 		t.Fatalf("unmarshal vault://file response: %v", err)
 	}
-	if parsed["rel_path"] != "elisa.asterml" || !strings.Contains(parsed["content"].(string), "Add 100 uL sample") {
+	if parsed["rel_path"] != "elisa.md" || !strings.Contains(parsed["content"].(string), "Add 100 uL sample") {
 		t.Fatalf("unexpected vault://file payload: %+v", parsed)
 	}
 }

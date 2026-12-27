@@ -22,7 +22,7 @@ const (
 	StatusError             = "error"
 )
 
-// Scope constants separating Chat trial widgets from formal .asterml documents.
+// Scope constants separating Chat trial widgets from formal .md documents.
 const (
 	ScopeChatDraft = "chat_draft"
 	ScopeDocument  = "document"
@@ -52,7 +52,7 @@ type ErrorDetail struct {
 }
 
 // DraftWidget represents a session-scoped interactive trial scientific object
-// rendered in Chat via AsterCore/vizui (B4), strictly isolated from formal .asterml
+// rendered in Chat via AsterCore/vizui (B4), strictly isolated from formal .md
 // until explicitly confirmed by the user.
 type DraftWidget struct {
 	DraftID        string                       `json:"draft_id"`
@@ -291,7 +291,7 @@ func condenseResultForModel(action string, raw any) any {
 
 // DraftStore persists session-scoped Chat trial widgets under
 // <vaultRoot>/.asterlab/sessions/<sessionID>.drafts.json, completely separate
-// from formal .asterml documents (B4 scope isolation).
+// from formal .md documents (B4 scope isolation).
 type DraftStore struct {
 	mu      sync.Mutex
 	path    string

@@ -93,7 +93,7 @@ func (m *scriptedChatModel) Stream(ctx context.Context, input []*schema.Message,
 func openACISessionForGuardTest(t *testing.T, mode runtime.ACIMode, advisor runtime.SemanticAdvisor, m einomodel.ToolCallingChatModel) *runtime.Session {
 	t.Helper()
 	vault := t.TempDir()
-	docPath := filepath.Join(vault, "guard.asterml")
+	docPath := filepath.Join(vault, "guard.md")
 	if err := os.WriteFile(docPath, []byte("---\nasterml: \"2.1\"\nkind: experiment\nid: g1\ntitle: Guard Test\n---\n\n#@ 1. Step {#s1}\n\nReady.\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -239,7 +239,7 @@ func TestB3FiveMandatoryReverseGuards(t *testing.T) {
 	t.Run("Guard5_EqualToolsAndDescriptionsAcrossArmsAndModels", func(t *testing.T) {
 		collectToolMap := func(mode runtime.ACIMode, modelName string) map[string]string {
 			vault := t.TempDir()
-			docPath := filepath.Join(vault, "eq.asterml")
+			docPath := filepath.Join(vault, "eq.md")
 			_ = os.WriteFile(docPath, []byte("---\nasterml: \"2.1\"\nkind: experiment\nid: eq\ntitle: eq\n---\n"), 0o644)
 			doc, _ := tx.OpenLiveDocument(docPath)
 			gate := tx.NewHarnessGate(vault, func(string) bool { return true })

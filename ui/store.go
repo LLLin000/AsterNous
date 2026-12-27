@@ -22,6 +22,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/LLLin000/AsterCore/vizui"
@@ -332,6 +333,7 @@ type ChatStore struct {
 	SlashOpen             *ui.Signal[bool]
 	SlashMode             *ui.Signal[string] // "/" | "@"
 	SlashQuery            *ui.Signal[string]
+	SlashIndex            *ui.Signal[int]
 	LearnedHints          *ui.Signal[map[string]int]
 	Compactions           *ui.Signal[[]CompactionDivider]
 	GlobalStatus          *ui.Signal[string]
@@ -346,6 +348,12 @@ type ChatStore struct {
 	ActiveSubagentID      *ui.Signal[string]
 	SubagentPanelExpanded *ui.Signal[bool]
 
+	// ScrollState persists the chat message list scroll position across Drawer <-> TabChat
+	// remounts and session switches; ScrollOffset optionally mirrors ManagedSession.ScrollOffset.
+	ScrollState     *ui.ScrollState
+	scrollStateOnce sync.Once
+	ScrollOffset    *ui.Signal[float32]
+
 	// RootOverlayMounted is set by host apps (e.g. AsterLab) that mount
 	// RenderRootOverlays at the root window layer so RenderChat and
 	// RenderSettings do not render duplicate or nested overlays.
@@ -356,6 +364,9 @@ type ChatStore struct {
 	// OnRequestCloseHostSettings is invoked before opening a root overlay from
 	// Settings so modals like /login float standalone without Settings behind them.
 	OnRequestCloseHostSettings func()
+	// OnOpenSettings is invoked by /settings so host apps (e.g. AsterLab) can open
+	// their docked/modal AsterNous settings instead of flipping standalone ActiveTab.
+	OnOpenSettings func()
 
 	// PostFn optionally marshals async Signal mutations (e.g. from /compact or /handoff)
 	// back onto the UI goroutine.
@@ -440,6 +451,7 @@ func NewChatStore() *ChatStore {
 		SlashOpen:             ui.NewSignal(false),
 		SlashMode:             ui.NewSignal(""),
 		SlashQuery:            ui.NewSignal(""),
+		SlashIndex:            ui.NewSignal(0),
 		LearnedHints:          ui.NewSignalFunc[map[string]int](map[string]int{}, nil),
 		Compactions:           ui.NewSignalFunc[[]CompactionDivider](nil, nil),
 		GlobalStatus:          ui.NewSignal(""),
@@ -453,8 +465,26 @@ func NewChatStore() *ChatStore {
 		Subagents:             ui.NewSignalFunc[[]SubagentRun](nil, nil),
 		ActiveSubagentID:      ui.NewSignal(""),
 		SubagentPanelExpanded: ui.NewSignal(false),
+		ScrollState:           ui.NewScrollState(),
 	}
 	return s
+}
+
+// ChatScrollState returns the store's persistent ScrollState without acquiring s.mu
+// (safe to call from synchronous reactive flushes triggered inside syncTurnsLocked).
+func (s *ChatStore) ChatScrollState() *ui.ScrollState {
+	if s == nil {
+		return nil
+	}
+	if s.ScrollState != nil {
+		return s.ScrollState
+	}
+	s.scrollStateOnce.Do(func() {
+		if s.ScrollState == nil {
+			s.ScrollState = ui.NewScrollState()
+		}
+	})
+	return s.ScrollState
 }
 
 func (s *ChatStore) ensureTurnExtLocked(turnID string) *TurnExt {
@@ -1020,7 +1050,7 @@ func (s *ChatStore) IsApprovalForced(interruptID string) bool {
 	return forced
 }
 
-// isProtocolDocWriteURI reports whether uri targets a formal .asterml protocol
+// isProtocolDocWriteURI reports whether uri targets a formal .md protocol
 // design document protected by ModeLab during live bench execution. Benchtop
 // domain URIs (pantry://, vivarium://, run://, timer://, calendar://,
 // gallery://, krt://, ui://, cfg://, eval://, ask_user://) are never blocked.
@@ -1037,7 +1067,7 @@ func isProtocolDocWriteURI(uri string) bool {
 		if idx := strings.IndexAny(path, "?#"); idx >= 0 {
 			path = path[:idx]
 		}
-		return strings.HasSuffix(path, ".asterml")
+		return strings.HasSuffix(path, ".md")
 	}
 	if strings.Contains(u, "://") {
 		return false
@@ -1045,7 +1075,7 @@ func isProtocolDocWriteURI(uri string) bool {
 	if idx := strings.IndexAny(u, "?#"); idx >= 0 {
 		u = u[:idx]
 	}
-	return strings.HasSuffix(u, ".asterml")
+	return strings.HasSuffix(u, ".md")
 }
 
 // RecordTurnUsage accumulates cumulative billing token & prompt-cache stats
@@ -1194,7 +1224,7 @@ func (s *ChatStore) AddAttachment(att PendingAttachment) {
 
 const maxComposerFileBytes = 20 << 20 // 20 MiB guard for dropped/attached files
 
-// AddFileAttachment reads a local file (image, PDF, CSV, AsterML, text) and
+// AddFileAttachment reads a local file (image, PDF, CSV, Markdown .md, text) and
 // stages it as a PendingAttachment with image dimensions when applicable.
 func (s *ChatStore) AddFileAttachment(path string) error {
 	p := strings.TrimSpace(path)
@@ -1587,7 +1617,7 @@ func (s *ChatStore) InsertAtReference(cand ReferenceCandidate) {
 	token := "@" + label
 
 	cur := s.Input.Peek()
-	if idx := strings.LastIndex(cur, "@"); idx >= 0 {
+	if idx := strings.LastIndex(cur, "@"); idx >= 0 && !strings.ContainsAny(cur[idx:], " \t\n\r") {
 		s.Input.Set(cur[:idx] + token + " ")
 	} else if cur == "" || strings.HasSuffix(cur, " ") || strings.HasSuffix(cur, "\n") {
 		s.Input.Set(cur + token + " ")
@@ -1690,10 +1720,36 @@ func (s *ChatStore) MaterializePromptWithRefs(raw string) string {
 	return out
 }
 
+func isCJKRune(r rune) bool {
+	return unicode.Is(unicode.Han, r) || unicode.Is(unicode.Hiragana, r) || unicode.Is(unicode.Katakana, r) || unicode.Is(unicode.Hangul, r)
+}
+
+func isAtTokenLeftBoundary(r rune) bool {
+	if unicode.IsSpace(r) || isCJKRune(r) {
+		return true
+	}
+	return strings.ContainsRune(",，。、；;：:（(【[「『《〈\"'—–-/?!？！", r)
+}
+
+func isAtTokenRightBoundary(nextR, lastNeedleR rune) bool {
+	if unicode.IsSpace(nextR) {
+		return true
+	}
+	if strings.ContainsRune(",，。、；;：:）)】]」』》〉?!？！\"'/", nextR) {
+		return true
+	}
+	// Allow ASCII-ending tokens (e.g. @PBS or @plate.csv) followed directly by CJK prose (e.g. @PBS的浓度).
+	if isCJKRune(nextR) && lastNeedleR < utf8.RuneSelf && !isCJKRune(lastNeedleR) {
+		return true
+	}
+	return false
+}
+
 func replaceAtTokenOutsideCanonical(text, needle, replacement string) string {
 	if needle == "" || !strings.Contains(text, needle) {
 		return text
 	}
+	lastNeedleR, _ := utf8.DecodeLastRuneInString(needle)
 	var b strings.Builder
 	i := 0
 	for i < len(text) {
@@ -1709,18 +1765,30 @@ func replaceAtTokenOutsideCanonical(text, needle, replacement string) string {
 			i = pos + len(needle)
 			continue
 		}
-		// Ensure left boundary is start-of-string or whitespace/punctuation.
-		leftOK := pos == 0 || strings.ContainsRune(" \t\n\r,，。；;：:（(【[", rune(text[pos-1]))
+		// Ensure left boundary is start-of-string, whitespace, punctuation, or CJK (UTF-8 rune-safe).
+		leftOK := pos == 0
+		if !leftOK {
+			prevR, _ := utf8.DecodeLastRuneInString(text[:pos])
+			leftOK = isAtTokenLeftBoundary(prevR)
+		}
 		endPos := pos + len(needle)
-		rightOK := endPos >= len(text) || strings.ContainsRune(" \t\n\r,，。；;：:）)】]?!？！", rune(text[endPos]))
+		rightOK := endPos >= len(text)
+		if !rightOK {
+			nextR, _ := utf8.DecodeRuneInString(text[endPos:])
+			rightOK = isAtTokenRightBoundary(nextR, lastNeedleR)
+		}
 		if leftOK && rightOK {
 			b.WriteString(text[i:pos])
 			b.WriteString(replacement)
 			i = endPos
 			continue
 		}
-		b.WriteString(text[i : pos+1])
-		i = pos + 1
+		_, sz := utf8.DecodeRuneInString(text[pos:])
+		if sz <= 0 {
+			sz = 1
+		}
+		b.WriteString(text[i : pos+sz])
+		i = pos + sz
 	}
 	return b.String()
 }

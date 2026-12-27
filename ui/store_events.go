@@ -1723,6 +1723,84 @@ func (s *ChatStore) applyDraftWidgetUpdatedLocked(ev control.HarnessEvent) {
 		}
 		return s.OnCommitDraftWidget(draftID)
 	}
+	card.OnCopy = func(_ string) {
+		if s.GlobalStatus != nil {
+			s.GlobalStatus.Set("已复制方案结果到剪贴板")
+		}
+	}
+	card.OnAskAI = func() {
+		cur := card.Widget.Peek()
+		title := ""
+		if cur != nil {
+			title = strings.TrimSpace(stripDraftDebugTags(cur.Title, false))
+		}
+		if title == "" {
+			title = "该草稿方案"
+		}
+		s.SetComposerDraft("请帮我修改「" + title + "」：")
+		if s.GlobalStatus != nil {
+			s.GlobalStatus.Set("已填入修改草稿，可补充要求后发送")
+		}
+	}
+	card.OnDocIRAction = func(actionID string, payload map[string]any) {
+		act := strings.ToLower(strings.TrimSpace(actionID))
+		switch act {
+		case "toggle_expand", "view.toggle_expand", "expand", "view.expand", "collapse", "view.collapse":
+			return
+		case "copy", "copy_summary", "copy_result":
+			cur := card.Widget.Peek()
+			summary := FormatDraftSummary(card, cur)
+			if c := tryCurrentUIContext(); c != nil {
+				c.WriteClipboard(summary)
+			}
+			card.Copied.Set(true)
+			if card.OnCopy != nil {
+				card.OnCopy(summary)
+			}
+		case "ask_ai", "edit_with_ai":
+			if card.OnAskAI != nil {
+				card.OnAskAI()
+			}
+		case "commit", "apply":
+			cur := card.Widget.Peek()
+			if cur != nil && card.OnCommit != nil && !cur.Committed {
+				resp, err := card.OnCommit(cur.DraftID)
+				if err != nil {
+					card.ErrMsg.Set(err.Error())
+					return
+				}
+				if !resp.OK {
+					if resp.Error != nil && resp.Error.Message != "" {
+						card.ErrMsg.Set(resp.Error.Message)
+					} else {
+						card.ErrMsg.Set("写入文档被拦截，请检查实验状态与参数")
+					}
+					return
+				}
+				cp := *cur
+				cp.Committed = true
+				cp.Status = "committed"
+				card.ApplyDraftUpdate(&cp)
+				if s.GlobalStatus != nil {
+					s.GlobalStatus.Set("已写入当前实验文档")
+				}
+			}
+		default:
+			if len(payload) > 0 && card.OnPatch != nil {
+				if updated, err := card.OnPatch(card.DraftID, payload); err == nil && updated != nil {
+					card.ApplyDraftUpdate(updated)
+					if s.GlobalStatus != nil {
+						s.GlobalStatus.Set("已更新交互视图")
+					}
+					return
+				}
+			}
+			if act != "" && s.GlobalStatus != nil {
+				s.GlobalStatus.Set("已执行视图操作")
+			}
+		}
+	}
+	card.BindDocIRAction()
 	s.draftCards[w.DraftID] = card
 	tm.UpsertPart(agent.TurnPart{
 		ID:   "draft:" + w.DraftID,

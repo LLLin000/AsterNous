@@ -150,7 +150,7 @@ func TestActTool_ForcedApprovalForVaultSealAndRunUnblindEvenInAutoEditMode(t *te
 						Type: "function",
 						Function: schema.FunctionCall{
 							Name:      "act",
-							Arguments: `{"action":"vault.seal","target":"vault://exp.asterml","params":{"signer":"Dr. Lin"}}`,
+							Arguments: `{"action":"vault.seal","target":"vault://exp.md","params":{"signer":"Dr. Lin"}}`,
 						},
 					},
 				})
@@ -176,7 +176,7 @@ func TestActTool_ForcedApprovalForVaultSealAndRunUnblindEvenInAutoEditMode(t *te
 	}
 	defer sess.Close()
 
-	res1, err := sess.Send(ctx, "Seal exp.asterml", "")
+	res1, err := sess.Send(ctx, "Seal exp.md", "")
 	if err != nil {
 		t.Fatalf("Send: %v", err)
 	}

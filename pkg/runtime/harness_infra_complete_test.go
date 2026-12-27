@@ -101,15 +101,15 @@ func (m *subagentStreamingModel) Stream(ctx context.Context, _ []*schema.Message
 			return
 		}
 		if cur == 0 {
-			sw.Send(&schema.Message{Role: schema.Assistant, ReasoningContent: "Checking exp.asterml"}, nil)
+			sw.Send(&schema.Message{Role: schema.Assistant, ReasoningContent: "Checking exp.md"}, nil)
 			sw.Send(schema.AssistantMessage("", []schema.ToolCall{
-				{ID: "sub-tc-1", Type: "function", Function: schema.FunctionCall{Name: "read", Arguments: `{"uri":"vault://exp.asterml"}`}},
+				{ID: "sub-tc-1", Type: "function", Function: schema.FunctionCall{Name: "read", Arguments: `{"uri":"vault://exp.md"}`}},
 			}), nil)
 			return
 		}
 		c1 := schema.AssistantMessage(`{"summary":"Verified 100 uL `, nil)
 		sw.Send(c1, nil)
-		c2 := schema.AssistantMessage(`across 3 replicates","findings":["replicates=3"],"citations":["vault://exp.asterml"]}`, nil)
+		c2 := schema.AssistantMessage(`across 3 replicates","findings":["replicates=3"],"citations":["vault://exp.md"]}`, nil)
 		c2.ResponseMeta = &schema.ResponseMeta{
 			Usage: &schema.TokenUsage{PromptTokens: 210, CompletionTokens: 45},
 		}
@@ -560,7 +560,7 @@ func TestHarnessInfra_EventRetryAndEventSteeringDrained(t *testing.T) {
 				// Queue a steering message before the read tool finishes draining into step 1.
 				sessSteer.Steer("Focus on dilution ratio")
 				return schema.AssistantMessage("", []schema.ToolCall{
-					{ID: "tc-r1", Type: "function", Function: schema.FunctionCall{Name: "read", Arguments: `{"uri":"vault://exp.asterml"}`}},
+					{ID: "tc-r1", Type: "function", Function: schema.FunctionCall{Name: "read", Arguments: `{"uri":"vault://exp.md"}`}},
 				})
 			}
 			return schema.AssistantMessage("Adjusted for dilution ratio", nil)
@@ -618,7 +618,7 @@ func TestHarnessInfra_InlineURIRefs_ActivePageContext_And_VaultInstructions_KVCa
 
 	// Unit-verify ResolveInlineURIReferences across all 8 schemes + missing fallback + dedup + char cap.
 	promptWithAll := "Check @[PBS](pantry://item/pbs-10x), @[PBS-dup](pantry://item/pbs-10x), " +
-		"@[C101](vivarium://cage/C-101), @[Exp](vault://exp.asterml), " +
+		"@[C101](vivarium://cage/C-101), @[Exp](vault://exp.md), " +
 		"@[Harvest](calendar://event/ev-1), @[Img](gallery://photo/img-1), " +
 		"@[Ab](krt://row/ab-1), @[Step1](run://step/s1), @[T1](timer://timer/t1), " +
 		"@[Missing](pantry://item/deleted)"
@@ -760,7 +760,7 @@ func TestHarnessInfra_SubagentLiveStreaming_Cancel_And_Transcripts(t *testing.T)
 		VaultRoot:       vault,
 		ParentSessionID: "s-sub-live",
 		ParentTurnID:    "turn-parent-live",
-		TaskTitle:       "Audit exp.asterml replicates",
+		TaskTitle:       "Audit exp.md replicates",
 		Model:           subModel,
 		Router:          router,
 		Skills:          h.Skills,
@@ -769,7 +769,7 @@ func TestHarnessInfra_SubagentLiveStreaming_Cancel_And_Transcripts(t *testing.T)
 		Bus:             h.Bus,
 		Trace:           h.Trace,
 		MaxToolSteps:    4,
-		Query:           "audit exp.asterml",
+		Query:           "audit exp.md",
 		RegisterCancel:  h.registerSubagentCancel,
 	})
 	if err != nil {

@@ -69,7 +69,7 @@ func TestSession_SendApprovalResumeBranchRewindSteerTrace(t *testing.T) {
 	vault, docPath, doc, gate, router := setupRuntimeEnv(t)
 	ctx := context.Background()
 
-	editArgs := fmt.Sprintf(`{"uri":"vault://exp.asterml","expected_hash":%q,"idempotency_key":"idem-session-1","ops":[{"TargetBlockID":"calc-1","Field":"replicates","Value":"4"}]}`, doc.DiskHash)
+	editArgs := fmt.Sprintf(`{"uri":"vault://exp.md","expected_hash":%q,"idempotency_key":"idem-session-1","ops":[{"TargetBlockID":"calc-1","Field":"replicates","Value":"4"}]}`, doc.DiskHash)
 	llm := &scriptedModel{steps: []*schema.Message{
 		schema.AssistantMessage("", []schema.ToolCall{
 			{ID: "tc1", Function: schema.FunctionCall{Name: "edit", Arguments: editArgs}},
@@ -296,7 +296,7 @@ func TestPreExecutionBudgetBlock(t *testing.T) {
 func TestCrossProcessApprovalRecovery(t *testing.T) {
 	vault, docPath, doc, gate, router := setupRuntimeEnv(t)
 	ctx := context.Background()
-	editArgs := fmt.Sprintf(`{"uri":"vault://exp.asterml","expected_hash":%q,"idempotency_key":"idem-xproc-1","ops":[{"target_block_id":"calc-1","field":"replicates","value":"4"}]}`, doc.DiskHash)
+	editArgs := fmt.Sprintf(`{"uri":"vault://exp.md","expected_hash":%q,"idempotency_key":"idem-xproc-1","ops":[{"target_block_id":"calc-1","field":"replicates","value":"4"}]}`, doc.DiskHash)
 	llm1 := &scriptedModel{steps: []*schema.Message{
 		schema.AssistantMessage("", []schema.ToolCall{
 			{ID: "tc1", Function: schema.FunctionCall{Name: "edit", Arguments: editArgs}},
@@ -515,7 +515,7 @@ type spyHost struct {
 	hash          string
 }
 
-func (s *spyHost) Path() string                             { return "spy.asterml" }
+func (s *spyHost) Path() string                             { return "spy.md" }
 func (s *spyHost) DiskHash() string                         { return s.hash }
 func (s *spyHost) Dirty() bool                              { return false }
 func (s *spyHost) ModeLab() bool                            { return false }

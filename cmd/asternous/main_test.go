@@ -38,7 +38,7 @@ func newMockOpenAIServer(t *testing.T) *httptest.Server {
 
 func TestCLI_InspectCalcSkillsBench(t *testing.T) {
 	dir := t.TempDir()
-	docPath := filepath.Join(dir, "exp.asterml")
+	docPath := filepath.Join(dir, "exp.md")
 	if err := os.WriteFile(docPath, []byte("# Assay\n\n```calculator\nid: calc-1\nreplicates: 3\n```\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}

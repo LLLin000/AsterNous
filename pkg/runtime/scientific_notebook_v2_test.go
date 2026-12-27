@@ -27,7 +27,6 @@ func TestScientificNotebookV2_PromptsHelpAndMDParity(t *testing.T) {
 	}
 	for _, want := range []string{
 		".md",
-		".asterml",
 		"<step",
 		"duration",
 		"experiment_ref",
@@ -39,8 +38,12 @@ func TestScientificNotebookV2_PromptsHelpAndMDParity(t *testing.T) {
 			t.Errorf("BuildStaticPrefixWithACI missing %q:\n%s", want, prefix)
 		}
 	}
+	const retiredExt = "." + "asterml"
+	if strings.Contains(strings.ToLower(prefix), retiredExt) {
+		t.Errorf("BuildStaticPrefixWithACI must not mention retired extension:\n%s", prefix)
+	}
 
-	// 2. help://cards, help://uris, help://edit, and help://actions/calendar all reflect .md + <step> + duration + experiment_ref.
+	// 2. help://cards, help://uris, help://edit, and help://actions/calendar all reflect pure .md + <step> + duration + experiment_ref.
 	rt := &ReadTool{}
 	ctx := context.Background()
 	cardsOut, err := rt.InvokableRun(ctx, `{"uri":"help://cards"}`)
@@ -52,6 +55,9 @@ func TestScientificNotebookV2_PromptsHelpAndMDParity(t *testing.T) {
 			t.Errorf("help://cards missing %q: %s", want, cardsOut)
 		}
 	}
+	if strings.Contains(strings.ToLower(cardsOut), retiredExt) {
+		t.Errorf("help://cards must not mention retired extension: %s", cardsOut)
+	}
 
 	urisOut, err := rt.InvokableRun(ctx, `{"uri":"help://uris"}`)
 	if err != nil {
@@ -61,6 +67,9 @@ func TestScientificNotebookV2_PromptsHelpAndMDParity(t *testing.T) {
 		if !strings.Contains(urisOut, want) {
 			t.Errorf("help://uris missing %q: %s", want, urisOut)
 		}
+	}
+	if strings.Contains(strings.ToLower(urisOut), retiredExt) {
+		t.Errorf("help://uris must not mention retired extension: %s", urisOut)
 	}
 
 	editOut, err := rt.InvokableRun(ctx, `{"uri":"help://edit"}`)
@@ -72,6 +81,9 @@ func TestScientificNotebookV2_PromptsHelpAndMDParity(t *testing.T) {
 			t.Errorf("help://edit missing %q: %s", want, editOut)
 		}
 	}
+	if strings.Contains(strings.ToLower(editOut), retiredExt) {
+		t.Errorf("help://edit must not mention retired extension: %s", editOut)
+	}
 
 	calActOut, err := rt.InvokableRun(ctx, `{"uri":"help://actions/calendar"}`)
 	if err != nil {
@@ -81,7 +93,7 @@ func TestScientificNotebookV2_PromptsHelpAndMDParity(t *testing.T) {
 		t.Errorf("help://actions/calendar must document experiment_ref appending <step>: %s", calActOut)
 	}
 
-	// 3. Vault .md file read & edit parity with .asterml (hashlines, vault://file/<path>, replace edit).
+	// 3. Vault .md file read & edit (hashlines, vault://file/<path>, replace edit).
 	vault := t.TempDir()
 	mdPath := filepath.Join(vault, "hydrogel.md")
 	initialMD := "---\ntitle: Hydrogel Gelation\ndate: \"2026-12-26\"\nduration: 14d\n---\n# Hydrogel Study\n\n<step day=\"0\" at=\"09:00\" duration=\"30m\" mode=\"hands_on\">\nMix GelMA 5% w/v.\n</step>\n"

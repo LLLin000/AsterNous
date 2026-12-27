@@ -80,7 +80,7 @@ func (s *Service) PrepareAction(ctx context.Context, action, argsJSON string) (*
 			return &PreparedEdit{Action: action, ArgsJSON: argsJSON, Blocked: &previewResp}, nil
 		}
 		expHash := s.diskHash()
-		previewText := fmt.Sprintf("Commit %s calculator block to formal .asterml", action)
+		previewText := fmt.Sprintf("Commit %s calculator block to formal .md", action)
 		if previewResp.DraftWidget != nil {
 			if previewResp.DraftWidget.Title != "" {
 				previewText = fmt.Sprintf("Commit calculator %q (%s)", previewResp.DraftWidget.Title, previewResp.DraftWidget.Component)

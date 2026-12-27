@@ -145,7 +145,7 @@ func (th *TelemetryHooks) PublishDraftWidget(w *DraftWidget) {
 }
 
 // DocApprovalPrompt carries pending document-write diff preview for ACI tools
-// that commit to .asterml (reusing the exact HarnessGate approval flow).
+// that commit to .md (reusing the exact HarnessGate approval flow).
 type DocApprovalPrompt struct {
 	URI          string
 	ExpectedHash string
@@ -802,7 +802,7 @@ func (t *aciComputeTool) InvokableRun(ctx context.Context, argsJSON string, _ ..
 			}
 			expHash := t.svc.diskHash()
 			idemKey := newIdempotencyKey(t.name)
-			previewText := fmt.Sprintf("Commit %s calculator block to formal .asterml", t.name)
+			previewText := fmt.Sprintf("Commit %s calculator block to formal .md", t.name)
 			if previewResp.DraftWidget != nil {
 				if previewResp.DraftWidget.Title != "" {
 					previewText = fmt.Sprintf("Commit calculator %q (%s)", previewResp.DraftWidget.Title, previewResp.DraftWidget.Component)

@@ -319,7 +319,7 @@ func TestReadURIRoutes(t *testing.T) {
 	if _, err := ReadURI(sample, "asterml://current/bogus"); err == nil {
 		t.Error("expected error for unknown view")
 	}
-	if _, err := ReadURI(sample, "vault://exp.asterml"); err == nil {
+	if _, err := ReadURI(sample, "vault://exp.md"); err == nil {
 		t.Error("expected error for non-asterml URI")
 	}
 	if _, err := Inspect(sample, "bogus"); err == nil {

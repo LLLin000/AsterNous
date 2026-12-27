@@ -20,7 +20,7 @@ import (
 
 func TestFullStack_E2E_RetryCacheReasoningFourPrimitivesWALBranchTrace(t *testing.T) {
 	vault := t.TempDir()
-	docPath := filepath.Join(vault, "if-assay.asterml")
+	docPath := filepath.Join(vault, "if-assay.md")
 	initialDoc := "# 免疫荧光实验\n\n```calculator\nid: calc-1\nreplicates: 3\nvol_per_well: 100 uL\n```\n"
 	if err := os.WriteFile(docPath, []byte(initialDoc), 0o644); err != nil {
 		t.Fatal(err)
@@ -31,7 +31,7 @@ func TestFullStack_E2E_RetryCacheReasoningFourPrimitivesWALBranchTrace(t *testin
 	}
 
 	editArgs := fmt.Sprintf(
-		`{"uri":"vault://if-assay.asterml","expected_hash":%q,"idempotency_key":"e2e-edit-1","ops":[{"TargetBlockID":"calc-1","Field":"replicates","Value":"4"}]}`,
+		`{"uri":"vault://if-assay.md","expected_hash":%q,"idempotency_key":"e2e-edit-1","ops":[{"TargetBlockID":"calc-1","Field":"replicates","Value":"4"}]}`,
 		doc.DiskHash,
 	)
 	vizArgs := `{"action":"compose","scene_id":"dose","spec":{"ID":"dose","Title":"用量","Groups":["Control","Low"],"Inputs":[{"ID":"groups","Value":2,"Unit":"group"},{"ID":"replicates","Value":4,"Unit":"well"},{"ID":"vol","Value":100,"Unit":"uL"}],"Derived":[{"ID":"total","Expr":"groups * replicates * vol","DisplayUnit":"uL"}]}}`
@@ -144,7 +144,7 @@ func TestFullStack_E2E_RetryCacheReasoningFourPrimitivesWALBranchTrace(t *testin
 
 	gotDoc, _ := os.ReadFile(docPath)
 	if !strings.Contains(string(gotDoc), "replicates: 4") {
-		t.Fatalf("expected disk .asterml updated, got:\n%s", string(gotDoc))
+		t.Fatalf("expected disk .md updated, got:\n%s", string(gotDoc))
 	}
 
 	// Verify SessionTree Branch + Rewind works cleanly on live session.

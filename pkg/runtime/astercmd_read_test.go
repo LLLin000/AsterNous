@@ -16,7 +16,7 @@ import (
 
 func TestReadTool_BuiltinWorkspaceURIs_And_EditTool_AsterCmd(t *testing.T) {
 	vaultDir := t.TempDir()
-	docPath := filepath.Join(vaultDir, "exp.asterml")
+	docPath := filepath.Join(vaultDir, "exp.md")
 	if err := os.WriteFile(docPath, []byte("# Test Experiment\n\nInitial note.\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -48,7 +48,7 @@ func TestReadTool_BuiltinWorkspaceURIs_And_EditTool_AsterCmd(t *testing.T) {
 				Function: schema.FunctionCall{
 					Name: "edit",
 					Arguments: mustJSONObj(map[string]any{
-						"uri":             "vault://exp.asterml",
+						"uri":             "vault://exp.md",
 						"expected_hash":   doc.DiskHash,
 						"idempotency_key": "rt-astercmd-1",
 						"ops": []map[string]any{

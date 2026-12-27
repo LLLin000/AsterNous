@@ -130,7 +130,7 @@ func buildDefaultActionRegistry() *ActionRegistry {
 		{
 			Action:      "vivarium.assign_experiment",
 			Domain:      "vivarium",
-			Description: "Link one or more cages to an experiment .asterml document",
+			Description: "Link one or more cages to an experiment .md document",
 			WriteTier:   WriteTierApproval,
 			TargetHint:  "vivarium://cage/<id> or vivarium://cages/<id1,id2>",
 			ParamsHint:  "experiment_ref, status",
@@ -264,7 +264,7 @@ func buildDefaultActionRegistry() *ActionRegistry {
 		{
 			Action:      "calendar.create_event",
 			Domain:      "calendar",
-			Description: "Schedule a new experiment or lab calendar event on a date; when experiment_ref is given, appends a paired <step> into that existing .md/.asterml doc (0 stray files)",
+			Description: "Schedule a new experiment or lab calendar event on a date; when experiment_ref is given, appends a paired <step> into that existing .md doc (0 stray files)",
 			WriteTier:   WriteTierApproval,
 			TargetHint:  "calendar://events or calendar://date/<YYYY-MM-DD>",
 			ParamsHint:  "date, title, start_time, duration, mode (hands_on|wait), folder, domain, kind, experiment_ref, notes",
@@ -330,7 +330,7 @@ func buildDefaultActionRegistry() *ActionRegistry {
 		{
 			Action:      "gallery.insert_to_doc",
 			Domain:      "gallery",
-			Description: "Insert a gallery image as a figure reference into the active .asterml notebook",
+			Description: "Insert a gallery image as a figure reference into the active .md notebook",
 			WriteTier:   WriteTierApproval,
 			TargetHint:  "gallery://photo/<id>",
 			ParamsHint:  "step_id, caption, doc_uri",
@@ -451,7 +451,7 @@ func buildDefaultActionRegistry() *ActionRegistry {
 		{
 			Action:      "vault.create",
 			Domain:      "vault",
-			Description: "Create a new .md (default) or .asterml experiment document/note in the vault",
+			Description: "Create a new .md experiment document/note in the vault",
 			WriteTier:   WriteTierApproval,
 			TargetHint:  "vault://<relpath>",
 			ParamsHint:  "title, template, content, date, start_time, duration",
@@ -508,7 +508,7 @@ func buildDefaultActionRegistry() *ActionRegistry {
 		{
 			Action:      "vault.save_template",
 			Domain:      "vault",
-			Description: "Save the current or target .md/.asterml document as a reusable vault template",
+			Description: "Save the current or target .md document as a reusable vault template",
 			WriteTier:   WriteTierApproval,
 			TargetHint:  "vault://<relpath>",
 			ParamsHint:  "template_name, category",
@@ -519,7 +519,7 @@ func buildDefaultActionRegistry() *ActionRegistry {
 			Description: "Import an external local data/attachment file (CSV, TSV, XLSX, JSON, PDF, TXT, MD, PNG, etc.) into the vault's assets/ folder with SHA-256 deduplication and optional link to an experiment document",
 			WriteTier:   WriteTierAuto,
 			TargetHint:  "vault://assets",
-			ParamsHint:  "path (local file path), name? (target filename), link_to? (experiment .md/.asterml rel_path to append markdown link)",
+			ParamsHint:  "path (local file path), name? (target filename), link_to? (experiment .md rel_path to append markdown link)",
 		},
 		{
 			Action:      "vault.backup_zip",
@@ -783,7 +783,7 @@ func actToolInfo() *schema.ToolInfo {
 		Desc: `Execute a domain-scoped application control action across AsterLab (vivarium.*, pantry.*, calendar.*, gallery.*, krt.*, timer.*, run.*, vault.*, ui.*, cfg.*). Call read("help://actions") or read("help://actions/<domain>") for exact actions, targets, and params. Daily workspace actions execute directly under default ApprovalAutoEdit; irreversible/destructive actions (vault.seal, run.unblind, vault.delete, pantry.delete, pantry.box_delete, vivarium.delete, vivarium.attrition) ALWAYS require explicit approval.`,
 		ParamsOneOf: schema.NewParamsOneOfByParams(map[string]*schema.ParameterInfo{
 			"action": {Type: schema.String, Required: true, Desc: "Namespaced action verb <domain>.<verb>, e.g. vivarium.weigh, pantry.dispense, calendar.reschedule, timer.start, ui.open"},
-			"target": {Type: schema.String, Desc: "Optional workspace URI target (e.g. vivarium://cage/C-104, pantry://item/PN-012, pantry://box/B-01/slots/A1..A6, vault://exp.asterml)"},
+			"target": {Type: schema.String, Desc: "Optional workspace URI target (e.g. vivarium://cage/C-104, pantry://item/PN-012, pantry://box/B-01/slots/A1..A6, vault://exp.md)"},
 			"params": {Type: schema.Object, Desc: "Optional domain-specific parameters object for the action"},
 		}),
 	}

@@ -54,7 +54,7 @@ func NewSchemeRegistry() *SchemeRegistry {
 func NewDefaultSchemeRegistry() *SchemeRegistry {
 	r := NewSchemeRegistry()
 	defaults := []SchemeSpec{
-		{Scheme: "asterml", Backing: "docengine", WriteTier: WriteTierApproval, ReadSupersede: true, Description: "Current .asterml scientific notebook (raw/outline/objects/graph/schedule/assess)"},
+		{Scheme: "asterml", Backing: "docengine", WriteTier: WriteTierApproval, ReadSupersede: true, Description: "Current .md scientific notebook (raw/outline/objects/graph/schedule/assess)"},
 		{Scheme: "vault", Backing: "vault", WriteTier: WriteTierApproval, ReadSupersede: true, Description: "Workspace files, notes, CSV/TSV datasets, and vault index"},
 		{Scheme: "pantry", Backing: "workspace", WriteTier: WriteTierApproval, ReadSupersede: true, Description: "Reagent inventory, stock concentrations, and KRT records"},
 		{Scheme: "vivarium", Backing: "workspace", WriteTier: WriteTierApproval, ReadSupersede: true, Description: "Animal cages, cohorts, and vivarium records"},

@@ -1047,7 +1047,7 @@ func (s *Service) commitCalculatorBlock(ctx context.Context, action, stepID, tit
 }
 
 // RecomputeDraftWidget deterministically re-evaluates a stored DraftWidget with
-// patched inputs (0 LLM calls, zero formal .asterml writes) for B4 Chat editing.
+// patched inputs (0 LLM calls, zero formal .md writes) for B4 Chat editing.
 func (s *Service) RecomputeDraftWidget(draftID string, patch map[string]any) (*DraftWidget, error) {
 	if s.cfg.Drafts == nil {
 		return nil, fmt.Errorf("draft store unavailable")

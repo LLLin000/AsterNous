@@ -5,6 +5,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -40,11 +41,13 @@ type ChatCallbacks struct {
 	OnExpandSessionTab     func(sessionID string)
 	OnQueryReferences      func(scope, query string) []ReferenceCandidate
 	OnExportMarkdown       func(markdown string)
+	OnOpenSettings         func()
 	OnInsertAsterML        func(asterml string)
 	OnInsertAsterMLChecked func(asterml string) bool
 	OnZoomSVG              func(svgSource string)
 	OnAct                  func(action, targetURI string, params map[string]any)
 	LoadImage              func(url string) (ui.ImageSource, error)
+	ScrollOffset           *ui.Signal[float32]
 	StaticOrb              bool
 }
 
@@ -77,6 +80,12 @@ func RenderChat(store *ChatStore, cb ChatCallbacks) ui.Element {
 	if cb.OnInsertAsterMLChecked != nil {
 		store.OnInsertAsterMLChecked = cb.OnInsertAsterMLChecked
 	}
+	if cb.OnOpenSettings != nil {
+		store.OnOpenSettings = cb.OnOpenSettings
+	}
+	if cb.ScrollOffset != nil {
+		store.ScrollOffset = cb.ScrollOffset
+	}
 	insertChecked := cb.OnInsertAsterMLChecked
 	if insertChecked == nil {
 		insertChecked = store.OnInsertAsterMLChecked
@@ -90,7 +99,7 @@ func RenderChat(store *ChatStore, cb ChatCallbacks) ui.Element {
 	mdOpts := chatfence.Apply(&markdown.Options{
 		Theme: &markdown.Theme{
 			TableBorder:      tok.Line1,
-			TableHeader:      tok.Fill1,
+			TableHeader:      tok.Fill2,
 			TableStripe:      tok.Fill1.Alpha(0.45),
 			TableCellPadding: [2]float32{0.55, 0.4},
 			TableMaxColumn:   16,
@@ -201,6 +210,19 @@ func RenderChat(store *ChatStore, cb ChatCallbacks) ui.Element {
 							s.MinHeight(0),
 							s.Align(s.Center),
 						).Children(func() {
+						scrollState := store.ChatScrollState()
+						scrollOffset := cb.ScrollOffset
+						if scrollOffset == nil {
+							scrollOffset = store.ScrollOffset
+						}
+						prevY := ui.Untrack(scrollState.Y)
+						prevMaxY := ui.Untrack(scrollState.MaxY)
+						restoreY := prevY
+						if restoreY <= 0 && scrollOffset != nil {
+							restoreY = scrollOffset.Peek()
+						}
+						restoreMidFeed := restoreY > 0 && (prevMaxY <= 0 || restoreY < prevMaxY-4)
+
 						list := ui.List(store.Turns, func(t *agent.TurnModel) string {
 							if t == nil {
 								return ""
@@ -223,10 +245,10 @@ func RenderChat(store *ChatStore, cb ChatCallbacks) ui.Element {
 								).Children(func() {
 									ext := store.TurnExtOf(t.ID)
 									if t.Mine {
-										renderUserBubbleZH(tok, t, ext, store)
+										renderUserBubbleZH(tok, t, ext, store, cb)
 										return
 									}
-									renderAssistantTurnZH(tok, t, ext, store, agent.TurnOptions{
+									renderAssistantTurnZH(tok, t, ext, store, cb, agent.TurnOptions{
 										Markdown:       mdOpts,
 										StaticOrb:      cb.StaticOrb,
 										OnOpenCitation: cb.OnOpenCitation,
@@ -243,6 +265,18 @@ func RenderChat(store *ChatStore, cb ChatCallbacks) ui.Element {
 								s.Padding(float32(tok.Spacing12), float32(tok.Spacing16), float32(tok.Spacing48), float32(tok.Spacing16)),
 								s.Gap(float32(tok.Spacing16)),
 							)
+						if restoreMidFeed {
+							list.HoldPlace()
+						}
+						list.Element.TrackScroll(scrollState)
+						if restoreMidFeed {
+							scrollState.ScrollTo(0, restoreY)
+						}
+						if scrollOffset != nil {
+							ui.Watch(scrollState.Y, func(y, _ float32) {
+								scrollOffset.Set(y)
+							})
+						}
 						list.Element.Selectable().CopyData(markdown.CopyData)
 						motion.EdgeFadeY(list.Element, false, true)
 
@@ -389,16 +423,151 @@ func renderWelcomeHeroZH(tok tokens.Tokens, starters []agent.StarterPrompt, stat
 	})
 }
 
-func renderUserBubbleZH(tok tokens.Tokens, turn *agent.TurnModel, ext *TurnExt, store *ChatStore) {
+var (
+	reChatMDHeading    = regexp.MustCompile(`^\s{0,3}#{1,6}[ \t]+`)
+	reChatMDBlockquote = regexp.MustCompile(`^\s*>[ \t]?`)
+	reChatMDTaskList   = regexp.MustCompile(`^\s*[-*+][ \t]+\[[ xX]\][ \t]+`)
+	reChatMDUnordered  = regexp.MustCompile(`^\s*[-*+][ \t]+`)
+	reChatMDHRule      = regexp.MustCompile(`^\s*(?:[-*_]\s*){3,}$`)
+	reChatMDTableDelim = regexp.MustCompile(`^\s*\|?(?:\s*:?-{1,}:?\s*\|)+\s*:?-{1,}:?\s*\|?\s*$`)
+	reChatMDImage      = regexp.MustCompile(`!\[([^\]]*)\]\([^)]*\)`)
+	reChatMDLink       = regexp.MustCompile(`\[([^\]]+)\]\([^)]*\)`)
+	reChatMDInlineCode = regexp.MustCompile("`([^`\r\n]+)`")
+	reChatMDBoldStar   = regexp.MustCompile(`\*\*([^*\r\n]+?)\*\*`)
+	reChatMDBoldUnder  = regexp.MustCompile(`__([^_\r\n]+?)__`)
+	reChatMDStrike     = regexp.MustCompile(`~~([^~\r\n]+?)~~`)
+	reChatMDItalicStar = regexp.MustCompile(`\*([^*\r\n]+?)\*`)
+	reChatMDMultiBlank = regexp.MustCompile(`\n{3,}`)
+)
+
+func writeChatClipboard(fallbackCtx *ui.Context, text string) {
+	if ctx := tryCurrentUIContext(); ctx != nil {
+		ctx.WriteClipboard(text)
+		return
+	}
+	if fallbackCtx != nil {
+		fallbackCtx.WriteClipboard(text)
+	}
+}
+
+// stripMarkdownPlainText removes Markdown fences, headings, emphasis, links,
+// and table delimiters while preserving readable plain text and code contents.
+func stripMarkdownPlainText(md string) string {
+	norm := strings.ReplaceAll(strings.ReplaceAll(md, "\r\n", "\n"), "\r", "\n")
+	if strings.TrimSpace(norm) == "" {
+		return ""
+	}
+	stripInline := func(line string) string {
+		s := reChatMDImage.ReplaceAllString(line, "$1")
+		s = reChatMDLink.ReplaceAllString(s, "$1")
+		s = reChatMDInlineCode.ReplaceAllString(s, "$1")
+		s = reChatMDBoldStar.ReplaceAllString(s, "$1")
+		s = reChatMDBoldUnder.ReplaceAllString(s, "$1")
+		s = reChatMDStrike.ReplaceAllString(s, "$1")
+		s = reChatMDItalicStar.ReplaceAllString(s, "$1")
+		return s
+	}
+
+	rawLines := strings.Split(norm, "\n")
+	out := make([]string, 0, len(rawLines))
+	inFence := false
+	fenceChar := byte(0)
+
+	for _, line := range rawLines {
+		trimmed := strings.TrimSpace(line)
+		if !inFence {
+			if strings.HasPrefix(trimmed, "```") {
+				inFence = true
+				fenceChar = '`'
+				continue
+			}
+			if strings.HasPrefix(trimmed, "~~~") {
+				inFence = true
+				fenceChar = '~'
+				continue
+			}
+		} else {
+			if (fenceChar == '`' && strings.HasPrefix(trimmed, "```")) ||
+				(fenceChar == '~' && strings.HasPrefix(trimmed, "~~~")) {
+				inFence = false
+				fenceChar = 0
+				continue
+			}
+			out = append(out, line)
+			continue
+		}
+
+		if trimmed == "" {
+			out = append(out, "")
+			continue
+		}
+		if reChatMDHRule.MatchString(trimmed) || reChatMDTableDelim.MatchString(trimmed) {
+			continue
+		}
+		if strings.HasPrefix(trimmed, "|") && strings.Count(trimmed, "|") >= 2 {
+			body := strings.Trim(trimmed, "|")
+			parts := strings.Split(body, "|")
+			cells := make([]string, len(parts))
+			for i, p := range parts {
+				cells[i] = strings.TrimSpace(stripInline(p))
+			}
+			out = append(out, strings.Join(cells, "\t"))
+			continue
+		}
+
+		clean := reChatMDBlockquote.ReplaceAllString(line, "")
+		clean = reChatMDHeading.ReplaceAllString(clean, "")
+		clean = reChatMDTaskList.ReplaceAllString(clean, "")
+		clean = reChatMDUnordered.ReplaceAllString(clean, "")
+		clean = stripInline(clean)
+		out = append(out, strings.TrimRight(clean, " \t"))
+	}
+
+	joined := strings.Join(out, "\n")
+	joined = reChatMDMultiBlank.ReplaceAllString(joined, "\n\n")
+	return strings.TrimSpace(joined)
+}
+
+func renderUserBubbleZH(tok tokens.Tokens, turn *agent.TurnModel, ext *TurnExt, store *ChatStore, cb ChatCallbacks) {
+	c := tryCurrentUIContext()
 	ui.Column().Style(s.Width(s.Fill), s.Align(s.End), s.Gap(float32(tok.Spacing4))).Children(func() {
-		ui.Box().Style(
+		bubbleEl := ui.Box().Style(
 			s.Padding(float32(tok.Spacing8), float32(tok.Spacing16)),
 			s.Radius(float32(tok.PanelRadius)),
 			s.Background(tok.Fill2),
 			s.BorderWidth(0),
 			s.MaxWidth(520),
-		).Children(func() {
-			ui.Text(turn.Text).Selectable().Style(
+		)
+		craft.ContextMenu(tok, bubbleEl, func(m *craft.Menu) {
+			txt := strings.TrimRight(turn.Text.Peek(), "\r\n")
+			empty := strings.TrimSpace(txt) == ""
+			m.Item("复制内容").Disabled(empty).OnClick(func() {
+				if empty {
+					return
+				}
+				writeChatClipboard(c, txt)
+			})
+			canResend := cb.OnSend != nil || (store != nil && store.Hooks.OnRetryLast != nil)
+			if canResend {
+				m.Item("重新发送").Disabled(empty).OnClick(func() {
+					if empty {
+						return
+					}
+					if store != nil && store.Hooks.OnRetryLast != nil {
+						store.Hooks.OnRetryLast(txt)
+						return
+					}
+					if cb.OnSend != nil {
+						cb.OnSend(txt)
+					}
+				})
+			}
+		})
+		bubbleEl.Children(func() {
+			// Omit per-Text .Selectable() because list.Element already owns shared
+			// selection and Text.Selectable() attaches its own EditItems ContextMenu
+			// that would shadow bubbleEl's craft.ContextMenu.
+			ui.Text(turn.Text).Style(
 				s.FontSize(float32(tok.TextBody)),
 				s.TextColor(tok.Text),
 			)
@@ -407,18 +576,64 @@ func renderUserBubbleZH(tok tokens.Tokens, turn *agent.TurnModel, ext *TurnExt, 
 	})
 }
 
-func renderAssistantTurnZH(tok tokens.Tokens, turn *agent.TurnModel, ext *TurnExt, store *ChatStore, opts agent.TurnOptions, onOpenMedia func(string)) {
+func renderAssistantTurnZH(tok tokens.Tokens, turn *agent.TurnModel, ext *TurnExt, store *ChatStore, cb ChatCallbacks, opts agent.TurnOptions, onOpenMedia func(string)) {
+	c := tryCurrentUIContext()
 	mdOpts := opts.Markdown
 	if mdOpts == nil {
 		mdOpts = &markdown.Options{ShareSelection: true}
 	}
+	insertChecked := cb.OnInsertAsterMLChecked
+	if insertChecked == nil && store != nil {
+		insertChecked = store.OnInsertAsterMLChecked
+	}
+	insertFn := cb.OnInsertAsterML
+	if insertFn == nil && store != nil {
+		insertFn = store.OnInsertAsterML
+	}
 	orbPadTop := float32(tok.Spacing4) * 0.5
-	ui.Row().Style(
+	turnRow := ui.Row().Style(
 		s.Width(s.Fill),
 		s.MaxWidth(760),
 		s.Align(s.Start),
 		s.Gap(float32(tok.Spacing12)),
-	).Children(func() {
+	)
+	craft.ContextMenu(tok, turnRow, func(m *craft.Menu) {
+		rawMD := strings.TrimRight(turn.Text.Peek(), "\r\n")
+		empty := strings.TrimSpace(rawMD) == ""
+		m.Item("复制 Markdown").Disabled(empty).OnClick(func() {
+			if empty {
+				return
+			}
+			writeChatClipboard(c, rawMD)
+		})
+		m.Item("复制纯文本").Disabled(empty).OnClick(func() {
+			plain := stripMarkdownPlainText(rawMD)
+			if plain == "" {
+				return
+			}
+			writeChatClipboard(c, plain)
+		})
+		if insertChecked != nil || insertFn != nil {
+			m.Separator()
+			m.Item("插入当前笔记").Disabled(empty).OnClick(func() {
+				trimmed := strings.TrimSpace(rawMD)
+				if trimmed == "" {
+					return
+				}
+				if insertChecked != nil {
+					if insertChecked(trimmed) && store != nil && store.GlobalStatus != nil {
+						store.GlobalStatus.Set("已插入当前笔记")
+					}
+					return
+				}
+				insertFn(trimmed)
+				if store != nil && store.GlobalStatus != nil {
+					store.GlobalStatus.Set("已插入当前笔记")
+				}
+			})
+		}
+	})
+	turnRow.Children(func() {
 		ui.Box().Style(s.Padding(orbPadTop, 0, 0, 0), s.NoShrink(true)).Children(func() {
 			ui.DynamicOn(turn.OrbState, func(st agent.OrbState) {
 				agent.AsterOrb(tok, agent.OrbOptions{
@@ -1006,7 +1221,7 @@ func dispatchMediaArtifactOpen(
 // mediaFallbackCitationURI produces a safe fallback URI for media artifacts
 // when OnOpenMediaArtifact is unset — routing through gallery://file/... or
 // file://... instead of vault://<png> so binary charts are never sent into
-// the .asterml text editor.
+// the .md text editor.
 func mediaFallbackCitationURI(art chatfence.MediaArtifact) string {
 	rel := strings.TrimLeft(filepath.ToSlash(strings.TrimSpace(art.RelPath)), "/")
 	if rel != "" && !strings.HasPrefix(rel, "..") {
@@ -1851,9 +2066,9 @@ func renderCalmMarkdownTable(tok tokens.Tokens, d *parser.Document, idx int) boo
 					TrackWidth: 8,
 					ThumbWidth: 4,
 					MinLength:  24,
-					Thumb:      tok.TextMuted.Alpha(0.28),
-					Hover:      tok.TextMuted.Alpha(0.50),
-					Active:     tok.TextMuted.Alpha(0.70),
+					Thumb:      tok.Text.Alpha(0.30),
+					Hover:      tok.Text.Alpha(0.50),
+					Active:     tok.Text.Alpha(0.70),
 				}).
 				Style(
 					s.Direction(s.Horizontal),
@@ -1882,9 +2097,9 @@ func renderCalmMarkdownTable(tok tokens.Tokens, d *parser.Document, idx int) boo
 						}
 						rowBg := s.Transparent
 						if r.header {
-							rowBg = tok.Fill1
+							rowBg = tok.Fill2
 						} else if rIdx%2 == 0 {
-							rowBg = tok.Fill1.Alpha(0.35)
+							rowBg = tok.Fill1.Alpha(0.45)
 						}
 						ui.Row().Role(ui.RoleRow).Style(
 							s.Width(s.Fill),

@@ -37,7 +37,7 @@ AsterNous 致力于将 AsterLab 现有的 Pure-Go 科学基础设施（`asterdoc
 
 ### 2. 隔离 PoC 与原始实测日志（[`research/poc/`](./research/poc/) & [`research/evidence/`](./research/evidence/)）
 - [`research/poc/eino-adk-poc/`](./research/poc/eino-adk-poc/adk_poc_test.go) · [`eino-adk-poc.txt`](./research/evidence/eino-adk-poc.txt) — `eino/adk` 4 原语 + 审批恢复 + 六端编译实测
-- [`research/poc/asterviz-v2-poc/`](./research/poc/asterviz-v2-poc/scene.go) · [`asterviz-v2-poc.txt`](./research/evidence/asterviz-v2-poc.txt) — Quantity-Aware `scimath` + 3 场景 0-LLM 联动 + `.asterml` 无损编译
+- [`research/poc/asterviz-v2-poc/`](./research/poc/asterviz-v2-poc/scene.go) · [`asterviz-v2-poc.txt`](./research/evidence/asterviz-v2-poc.txt) — Quantity-Aware `scimath` + 3 场景 0-LLM 联动 + `.md` 无损编译
 - [`research/poc/intent-wal-poc/`](./research/poc/intent-wal-poc/wal.go) · [`intent-wal-poc.txt`](./research/evidence/intent-wal-poc.txt) — 混合 `edit` + 5 类 R5.1 故障注入实测
 - [`research/poc/knowledge-probe/`](./research/poc/knowledge-probe/source.go) · [`knowledge-probe.txt`](./research/evidence/knowledge-probe.txt) — 统一 `source://` 7 组真实科研 API 探测
 - [`research/poc/harness-lifecycle-poc/`](./research/poc/harness-lifecycle-poc/looprig_test.go) · [`harness-lifecycle.txt`](./research/evidence/harness-lifecycle.txt) — `looprig` vs `eino` vs 薄基线生命周期对照

@@ -235,10 +235,10 @@ func TestV2_DelegateSubagentReusesLoopAndPersistsAgentURI(t *testing.T) {
 		handler: func(step int, _ []*schema.Message) *schema.Message {
 			if step == 0 {
 				return schema.AssistantMessage("", []schema.ToolCall{
-					{ID: "sr1", Type: "function", Function: schema.FunctionCall{Name: "read", Arguments: `{"uri":"vault://exp.asterml"}`}},
+					{ID: "sr1", Type: "function", Function: schema.FunctionCall{Name: "read", Arguments: `{"uri":"vault://exp.md"}`}},
 				})
 			}
-			return schema.AssistantMessage(`{"summary":"Verified replicates=3","findings":["calc-1 uses 100 uL"],"citations":["vault://exp.asterml"]}`, nil)
+			return schema.AssistantMessage(`{"summary":"Verified replicates=3","findings":["calc-1 uses 100 uL"],"citations":["vault://exp.md"]}`, nil)
 		},
 	}
 
@@ -262,7 +262,7 @@ func TestV2_DelegateSubagentReusesLoopAndPersistsAgentURI(t *testing.T) {
 		Bus:             h.Bus,
 		Trace:           h.Trace,
 		MaxToolSteps:    4,
-		Query:           "audit exp.asterml",
+		Query:           "audit exp.md",
 	})
 	if err != nil {
 		t.Fatalf("RunDelegateSubagent: %v", err)
@@ -297,7 +297,7 @@ func TestV2_DelegateSubagentReusesLoopAndPersistsAgentURI(t *testing.T) {
 
 func TestV2_PostWriteAutoSciGraphDiagnostics(t *testing.T) {
 	vault := t.TempDir()
-	docPath := filepath.Join(vault, "diag.asterml")
+	docPath := filepath.Join(vault, "diag.md")
 	// Pseudo-replication document (independent_n=1, technical_repeats=3, p < 0.05, n=3)
 	// guarantees SciGraph / SCI-UNIT diagnostics are emitted on write.
 	src := "---\nasterml: \"2.1\"\nkind: experiment\nid: d1\ntitle: Diag\n---\n\n#@ 1. Step {#s1}\n\n" +
@@ -401,7 +401,7 @@ func TestV2_ZeroValueDefaultIsUnified_LegacyIsExplicit(t *testing.T) {
 func TestV2_UnifiedJSONApproval_RemainingCallsInBatch(t *testing.T) {
 	vault, docPath, doc, gate, router := setupRuntimeEnv(t)
 	ctx := context.Background()
-	editArgs := fmt.Sprintf(`{"uri":"vault://exp.asterml","expected_hash":%q,"idempotency_key":"idem-batch-1","ops":[{"target_block_id":"calc-1","field":"replicates","value":"5"}]}`, doc.DiskHash)
+	editArgs := fmt.Sprintf(`{"uri":"vault://exp.md","expected_hash":%q,"idempotency_key":"idem-batch-1","ops":[{"target_block_id":"calc-1","field":"replicates","value":"5"}]}`, doc.DiskHash)
 	var sawRemainingRead bool
 	llm := &hookScriptModel{
 		handler: func(step int, msgs []*schema.Message) *schema.Message {
@@ -463,7 +463,7 @@ func TestV2_ParallelToolCallIDPropagation(t *testing.T) {
 			if step == 0 {
 				return schema.AssistantMessage("", []schema.ToolCall{
 					{ID: "par-1", Type: "function", Function: schema.FunctionCall{Name: "read", Arguments: `{"uri":"asterml://current/outline"}`}},
-					{ID: "par-2", Type: "function", Function: schema.FunctionCall{Name: "read", Arguments: `{"uri":"vault://exp.asterml"}`}},
+					{ID: "par-2", Type: "function", Function: schema.FunctionCall{Name: "read", Arguments: `{"uri":"vault://exp.md"}`}},
 					{ID: "par-3", Type: "function", Function: schema.FunctionCall{Name: "read", Arguments: `{"uri":"ledger://current"}`}},
 				})
 			}
@@ -523,7 +523,7 @@ func TestV2_ApprovalModes_DefaultAutoEdit_SessionSmart_ModeLabShield(t *testing.
 	ctx := context.Background()
 
 	// 1. Default (neither AlwaysAskEdit nor ApprovalMode set) -> ApprovalAutoEdit!
-	editArgs := fmt.Sprintf(`{"uri":"vault://exp.asterml","expected_hash":%q,"idempotency_key":"idem-auto-1","ops":[{"target_block_id":"calc-1","field":"replicates","value":"4"}]}`, doc.DiskHash)
+	editArgs := fmt.Sprintf(`{"uri":"vault://exp.md","expected_hash":%q,"idempotency_key":"idem-auto-1","ops":[{"target_block_id":"calc-1","field":"replicates","value":"4"}]}`, doc.DiskHash)
 	llmAuto := &hookScriptModel{
 		handler: func(step int, _ []*schema.Message) *schema.Message {
 			if step == 0 {
@@ -565,7 +565,7 @@ func TestV2_ApprovalModes_DefaultAutoEdit_SessionSmart_ModeLabShield(t *testing.
 	gateLab := tx.NewHarnessGate(vault, nil)
 	gateLab.ModeLab = true
 	var labErrSeen bool
-	editArgsLab := fmt.Sprintf(`{"uri":"vault://exp.asterml","expected_hash":%q,"idempotency_key":"idem-lab-1","ops":[{"target_block_id":"calc-1","field":"replicates","value":"6"}]}`, docLab.DiskHash)
+	editArgsLab := fmt.Sprintf(`{"uri":"vault://exp.md","expected_hash":%q,"idempotency_key":"idem-lab-1","ops":[{"target_block_id":"calc-1","field":"replicates","value":"6"}]}`, docLab.DiskHash)
 	llmLab := &hookScriptModel{
 		handler: func(step int, msgs []*schema.Message) *schema.Message {
 			if step == 0 {
@@ -606,7 +606,7 @@ func TestV2_ApprovalModes_DefaultAutoEdit_SessionSmart_ModeLabShield(t *testing.
 		t.Fatal(err)
 	}
 	gateSmart := tx.NewHarnessGate(vault, nil)
-	editArgsSmart1 := fmt.Sprintf(`{"uri":"vault://exp.asterml","expected_hash":%q,"idempotency_key":"idem-smart-1","ops":[{"target_block_id":"calc-1","field":"replicates","value":"5"}]}`, docSmart.DiskHash)
+	editArgsSmart1 := fmt.Sprintf(`{"uri":"vault://exp.md","expected_hash":%q,"idempotency_key":"idem-smart-1","ops":[{"target_block_id":"calc-1","field":"replicates","value":"5"}]}`, docSmart.DiskHash)
 	stepNum := 0
 	llmSmart := &hookScriptModel{
 		handler: func(_ int, _ []*schema.Message) *schema.Message {
@@ -619,7 +619,7 @@ func TestV2_ApprovalModes_DefaultAutoEdit_SessionSmart_ModeLabShield(t *testing.
 			case 2:
 				return schema.AssistantMessage("first edit approved for session", nil)
 			case 3:
-				args2 := fmt.Sprintf(`{"uri":"vault://exp.asterml","expected_hash":%q,"idempotency_key":"idem-smart-2","ops":[{"target_block_id":"calc-1","field":"replicates","value":"8"}]}`, docSmart.DiskHash)
+				args2 := fmt.Sprintf(`{"uri":"vault://exp.md","expected_hash":%q,"idempotency_key":"idem-smart-2","ops":[{"target_block_id":"calc-1","field":"replicates","value":"8"}]}`, docSmart.DiskHash)
 				return schema.AssistantMessage("", []schema.ToolCall{
 					{ID: "tc-s2", Type: "function", Function: schema.FunctionCall{Name: "edit", Arguments: args2}},
 				})

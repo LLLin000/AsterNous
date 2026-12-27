@@ -45,7 +45,7 @@ func (f *rawVaultWorkspaceHost) ReadWorkspace(uri, _ string, _, _ int) (string, 
 func TestReadTool_NilRouter_VaultFallbackAndCodedError(t *testing.T) {
 	ctx := context.Background()
 	vault := t.TempDir()
-	docPath := filepath.Join(vault, "exp.asterml")
+	docPath := filepath.Join(vault, "exp.md")
 	docText := "# ELISA Assay\n\n## Step 1\nAdd 100 uL TMB substrate.\n"
 	if err := os.WriteFile(docPath, []byte(docText), 0o644); err != nil {
 		t.Fatal(err)
@@ -63,7 +63,7 @@ func TestReadTool_NilRouter_VaultFallbackAndCodedError(t *testing.T) {
 		Router:    nil,
 		Workspace: hHost.Workspace,
 	}
-	out, err := rtWithWS.InvokableRun(ctx, `{"uri":"vault://exp.asterml"}`)
+	out, err := rtWithWS.InvokableRun(ctx, `{"uri":"vault://exp.md"}`)
 	if err != nil {
 		t.Fatalf("expected vault:// fallback via WorkspaceHost to succeed without panic, got err: %v", err)
 	}
@@ -101,7 +101,7 @@ func TestReadTool_NilRouter_VaultFallbackAndCodedError(t *testing.T) {
 
 	// 3. Nil Router + nil WorkspaceHost: vault:// returns clean [UNAVAILABLE] coded error, never panics.
 	rtBare := &ReadTool{}
-	_, err = rtBare.InvokableRun(ctx, `{"uri":"vault://exp.asterml"}`)
+	_, err = rtBare.InvokableRun(ctx, `{"uri":"vault://exp.md"}`)
 	if err == nil {
 		t.Fatal("expected [UNAVAILABLE] error when both Router and Workspace are nil")
 	}
@@ -122,7 +122,7 @@ func TestReadTool_NilRouter_VaultFallbackAndCodedError(t *testing.T) {
 func TestNewScientificHarnessAndOpenSession_AutoWireRouterFromVaultRoot(t *testing.T) {
 	ctx := context.Background()
 	vault := t.TempDir()
-	protoPath := filepath.Join(vault, "protocol.asterml")
+	protoPath := filepath.Join(vault, "protocol.md")
 	if err := os.WriteFile(protoPath, []byte("# Western Blot\nTransfer at 100V for 60 min.\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -148,9 +148,9 @@ func TestNewScientificHarnessAndOpenSession_AutoWireRouterFromVaultRoot(t *testi
 	if readTool == nil {
 		t.Fatal("expected read tool in harness")
 	}
-	out, err := readTool.Run(ctx, "call-1", `{"uri":"vault://protocol.asterml"}`)
+	out, err := readTool.Run(ctx, "call-1", `{"uri":"vault://protocol.md"}`)
 	if err != nil {
-		t.Fatalf("read(vault://protocol.asterml) via auto-wired harness router failed: %v", err)
+		t.Fatalf("read(vault://protocol.md) via auto-wired harness router failed: %v", err)
 	}
 	if !strings.Contains(out, "Transfer at 100V for 60 min.") || !strings.Contains(out, `"hashlines"`) {
 		t.Fatalf("expected content + hashlines from auto-wired harness read, got: %s", out)

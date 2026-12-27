@@ -59,7 +59,7 @@ func runCLI(args []string, in io.Reader, out io.Writer) error {
 func printUsage(out io.Writer) {
 	fmt.Fprintln(out, "asternous — AsterLab Pure-Go Scientific Design Harness CLI")
 	fmt.Fprintln(out, "Usage:")
-	fmt.Fprintln(out, "  asternous inspect <file.asterml> [raw|objects|graph|schedule|assess]")
+	fmt.Fprintln(out, "  asternous inspect <file.md> [raw|objects|graph|schedule|assess]")
 	fmt.Fprintln(out, "  asternous calc [--unit <display_unit>] <expr>")
 	fmt.Fprintln(out, "  asternous skills [list|show <name>|ref <name> <file>]")
 	fmt.Fprintln(out, "  asternous bench [--synthetic | --live --dialect <d> --base-url <url> --model <id> [--api-key-env <ENV>]]")
@@ -68,7 +68,7 @@ func printUsage(out io.Writer) {
 
 func cmdInspect(args []string, out io.Writer) error {
 	if len(args) < 1 {
-		return fmt.Errorf("usage: asternous inspect <file.asterml> [raw|objects|graph|schedule|assess]")
+		return fmt.Errorf("usage: asternous inspect <file.md> [raw|objects|graph|schedule|assess]")
 	}
 	view := "raw"
 	if len(args) >= 2 {
@@ -271,7 +271,7 @@ func runLiveBench(out io.Writer, dialect model.Dialect, baseURL, modelName, apiK
 				return eval.ArmResponse{}, err
 			}
 			defer os.RemoveAll(vault)
-			docPath := filepath.Join(vault, s.ID+".asterml")
+			docPath := filepath.Join(vault, s.ID+".md")
 			docContent := scenarioDoc(s)
 			if err := os.WriteFile(docPath, []byte(docContent), 0o644); err != nil {
 				return eval.ArmResponse{}, err
@@ -330,7 +330,7 @@ func runLiveBench(out io.Writer, dialect model.Dialect, baseURL, modelName, apiK
 func cmdChat(args []string, in io.Reader, out io.Writer) error {
 	fs := flag.NewFlagSet("chat", flag.ContinueOnError)
 	vault := fs.String("vault", ".", "vault root directory")
-	docFile := fs.String("doc", "", "active .asterml document path")
+	docFile := fs.String("doc", "", "active .md document path")
 	dialect := fs.String("dialect", "openai", "openai|anthropic|gemini")
 	baseURL := fs.String("base-url", "https://api.openai.com/v1", "model API base URL")
 	modelName := fs.String("model", "gpt-4o-mini", "model ID")

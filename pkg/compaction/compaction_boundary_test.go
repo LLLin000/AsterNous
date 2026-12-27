@@ -50,7 +50,7 @@ func TestCompactor_NeverSplitsToolGroupsAcrossAllBoundaries(t *testing.T) {
 	history := []*schema.Message{
 		schema.UserMessage("Design a 7-day macrophage polarization assay with 50 ug/mL LPS"),
 		schema.AssistantMessage("", []schema.ToolCall{
-			{ID: "call-1", Type: "function", Function: schema.FunctionCall{Name: "read", Arguments: `{"uri":"vault://exp.asterml"}`}},
+			{ID: "call-1", Type: "function", Function: schema.FunctionCall{Name: "read", Arguments: `{"uri":"vault://exp.md"}`}},
 		}),
 		{Role: schema.Tool, ToolCallID: "call-1", ToolName: "read", Content: "doc contents 1"},
 		schema.AssistantMessage("Checked doc, now inspecting pantry, vivarium, and calendar in parallel.", []schema.ToolCall{

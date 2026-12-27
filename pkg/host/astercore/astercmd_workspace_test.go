@@ -15,7 +15,7 @@ import (
 
 func TestCmdDiscoveryAndInProcessBatchCommit(t *testing.T) {
 	dir := t.TempDir()
-	docPath := filepath.Join(dir, "exp.asterml")
+	docPath := filepath.Join(dir, "exp.md")
 	initial := "# IF Experiment\n\nInitial protocol note.\n"
 	if err := os.WriteFile(docPath, []byte(initial), 0o644); err != nil {
 		t.Fatal(err)
@@ -145,7 +145,7 @@ func TestCmdDiscoveryAndInProcessBatchCommit(t *testing.T) {
 
 func TestModeLabFineGrainedAsterCmdShield(t *testing.T) {
 	dir := t.TempDir()
-	docPath := filepath.Join(dir, "run.asterml")
+	docPath := filepath.Join(dir, "run.md")
 	if err := os.WriteFile(docPath, []byte("# Run\n\nBody\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -209,7 +209,7 @@ func TestBuiltinWorkspaceReads(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	expPath := filepath.Join(dir, "exp-if.asterml")
+	expPath := filepath.Join(dir, "exp-if.md")
 	expBody := "---\ntitle: IF Staining\ndate: " + today + "\n---\n# IF Staining\n"
 	if err := os.WriteFile(expPath, []byte(expBody), 0o644); err != nil {
 		t.Fatal(err)
@@ -250,7 +250,7 @@ func TestBuiltinWorkspaceReads(t *testing.T) {
 	if err != nil {
 		t.Fatalf("calendar://upcoming: %v", err)
 	}
-	if !strings.Contains(calJSON, "exp-if.asterml") || !strings.Contains(calJSON, "Anti-CD31") {
+	if !strings.Contains(calJSON, "exp-if.md") || !strings.Contains(calJSON, "Anti-CD31") {
 		t.Fatalf("unexpected calendar://upcoming output:\n%s", calJSON)
 	}
 
@@ -258,7 +258,7 @@ func TestBuiltinWorkspaceReads(t *testing.T) {
 	if err != nil {
 		t.Fatalf("vault://index: %v", err)
 	}
-	if !strings.Contains(idxJSON, "exp-if.asterml") {
+	if !strings.Contains(idxJSON, "exp-if.md") {
 		t.Fatalf("unexpected vault://index output:\n%s", idxJSON)
 	}
 }
@@ -276,7 +276,7 @@ func TestCamelCasePantryJSONLZeroStrippedFields(t *testing.T) {
 		`{"type":"reagent","id":"reag-1","labelCode":"PN-012","projectId":"proj-1","name":"Anti-CD31 Rabbit","location":"-20C Freezer","purchasedOn":"2026-01-10","openedOn":"2026-02-01","shelfLifeDays":365,"openedShelfLifeDays":90,"exhausted":false,"revision":4,"createdAt":"2026-01-10T08:00:00Z","updatedAt":"2026-03-01T12:00:00Z","meta":{"catalogNo":"ab28364","lotNo":"GR3456-1","remainingQty":15,"qtyUnit":"uL","lowStockThreshold":20,"boxId":"B-01","boxSlot":"A1","boxSlots":["A1","A2"],"expiresOn":"` + in5Days + `","notes":"Aliquot at -20C"}}`,
 		`{"type":"meta","id":"reag-1","meta":{"catalogNo":"ab28364","lotNo":"GR3456-1","remainingQty":12,"qtyUnit":"uL","lowStockThreshold":20,"boxId":"B-01","boxSlot":"A2","expiresOn":"` + in5Days + `","notes":"Updated after dispense"}}`,
 		`{"type":"box","id":"B-01","name":"Cryo Box 1","kind":"cryo_9x9","zoneKey":"-80C","shelfPos":"Rack 2 / Shelf 3","rows":9,"cols":9,"notes":"Primary Abs"}`,
-		`{"type":"vivarium","id":"viv-1","name":"C57BL/6J Cohort A","cageCode":"C-104","species":"mouse","strain":"C57BL/6J","genotype":"WT","maleCount":3,"femaleCount":2,"facilityGrade":"SPF","room":"Room 204","rackPos":"Rack B / Row 2","dob":"2026-10-01","arrivedOn":"2026-10-28","quarantineDays":7,"weightG":23.4,"iacucNo":"IACUC-2026-08","iacucExpiresOn":"` + in5Days + `","vendor":"Jackson","certNo":"CERT-99","idMethod":"ear_notch","animalIds":"1,2,3,4,5","status":"active","experimentRef":"exp-01.asterml","healthNotes":"Healthy","updatedAt":"2026-12-20T09:00:00Z"}`,
+		`{"type":"vivarium","id":"viv-1","name":"C57BL/6J Cohort A","cageCode":"C-104","species":"mouse","strain":"C57BL/6J","genotype":"WT","maleCount":3,"femaleCount":2,"facilityGrade":"SPF","room":"Room 204","rackPos":"Rack B / Row 2","dob":"2026-10-01","arrivedOn":"2026-10-28","quarantineDays":7,"weightG":23.4,"iacucNo":"IACUC-2026-08","iacucExpiresOn":"` + in5Days + `","vendor":"Jackson","certNo":"CERT-99","idMethod":"ear_notch","animalIds":"1,2,3,4,5","status":"active","experimentRef":"exp-01.md","healthNotes":"Healthy","updatedAt":"2026-12-20T09:00:00Z"}`,
 	}, "\n") + "\n"
 	if err := os.WriteFile(filepath.Join(metaDir, "pantry.jsonl"), []byte(lines), 0o644); err != nil {
 		t.Fatal(err)

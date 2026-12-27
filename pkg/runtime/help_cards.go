@@ -46,7 +46,7 @@ var builtinCardSpecs = []CardHelpSpec{
 		Purpose:        "Miniature 6/12/24/48/96-well plate grid with KPI strip and optional PBS edge moat.",
 		RequiredFields: []string{"kind", "format (6|12|24|48|96)"},
 		OptionalFields: []string{"title", "mode (edge_pbs_moat|standard)", "replicates", "overage_pct", "groups"},
-		CardActions:    []string{"插入笔记 (inserts fenced block into active .asterml)"},
+		CardActions:    []string{"插入笔记 (inserts fenced block into active .md)"},
 		Template: "```asterlab\n" +
 			"kind: plate_layout\n" +
 			"title: 96孔板 CCK-8 铺板方案\n" +
@@ -216,10 +216,10 @@ var builtinCardSpecs = []CardHelpSpec{
 		Scope:          "chat_only",
 		Aliases:        []string{"design_note"},
 		Fence:          "asterlab",
-		Purpose:        "Chat-only structured experimental design brief (NEVER write protocol_brief into .asterml files; use pure # / ## / ### Markdown there).",
+		Purpose:        "Chat-only structured experimental design brief (NEVER write protocol_brief into .md files; use pure # / ## / ### Markdown there).",
 		RequiredFields: []string{"kind", "objective (or summary|goal) and/or sections: [{title, items}]"},
 		OptionalFields: []string{"title", "tags (or badges)", "sections[].items (or points|bullets|content)"},
-		CardActions:    []string{"chat display only (write pure Markdown headings into .asterml)"},
+		CardActions:    []string{"chat display only (write pure Markdown headings into .md)"},
 		Template: "```asterlab\n" +
 			"kind: protocol_brief\n" +
 			"title: 免疫荧光实验设计摘要\n" +
@@ -326,8 +326,8 @@ var builtinNativeFenceSpecs = []CardHelpSpec{
 		RequiredFields: []string{"unified diff hunks (--- a/file, +++ b/file, @@ ... @@, -old, +new)"},
 		CardActions:    []string{"源码/预览 toggle", "复制"},
 		Template: "```diff\n" +
-			"--- a/protocol.asterml\n" +
-			"+++ b/protocol.asterml\n" +
+			"--- a/protocol.md\n" +
+			"+++ b/protocol.md\n" +
 			"@@ -1,2 +1,2 @@\n" +
 			"-replicates: 3\n" +
 			"+replicates: 4\n" +
@@ -381,7 +381,7 @@ func allCardKindNames() []string {
 
 // RenderHelpCardsIndex returns a compact 1-screen index of all native
 // ```asterlab visual card kinds plus svg/diff/csv fences, clearly separating
-// chat-only visual cards from .asterml document syntax.
+// chat-only visual cards from .md notebook syntax.
 func RenderHelpCardsIndex() (string, error) {
 	type cardSummary struct {
 		Kind    string   `json:"kind"`
@@ -410,7 +410,7 @@ func RenderHelpCardsIndex() (string, error) {
 		"uri":             "help://cards",
 		"hint":            `read("help://cards/<kind>") for YAML template & actions`,
 		"chat_only_cards": chatOnlyCardKinds,
-		"asterml_syntax":  `Notebooks (.md default; .asterml identical): # / ## / ### are outline only (no heading-kb). Steps use <step day="0" at="09:00" duration="30m" mode="hands_on|wait">...</step> (attrs optional; inherit day); frontmatter date/start_time/duration (e.g. 14d). Registered asterdoc modules (plate, calculator, timer, checklist, data_table, group_table, param_table, readout, figure, step, workflow, material, sample, assay, experiment, reference) need id:+schema: 1. Never write chat-only cards (e.g. protocol_brief) into .md/.asterml.`,
+		"asterml_syntax":  `Notebooks (.md): # / ## / ### are outline only (no heading-kb). Steps use <step day="0" at="09:00" duration="30m" mode="hands_on|wait">...</step> (attrs optional; inherit day); frontmatter date/start_time/duration (e.g. 14d). Registered asterdoc modules (plate, calculator, timer, checklist, data_table, group_table, param_table, readout, figure, step, workflow, material, sample, assay, experiment, reference) need id:+schema: 1. Never write chat-only cards (e.g. protocol_brief) into .md.`,
 		"asterlab_cards":  asterlabCards,
 		"native_fences":   nativeFences,
 	})
@@ -436,7 +436,7 @@ func RenderHelpCardDetail(kind string) (string, error) {
 	}
 	if sp.Scope == "chat_only" {
 		payload["asterml_warning"] = fmt.Sprintf(
-			"Chat-only visual card: render ```asterlab kind: %s in chat replies ONLY. NEVER write %s@1 into .md/.asterml files; notebooks use pure # / ## / ### Markdown outline + paired <step ...>...</step> + registered asterdoc modules with id: and schema: 1.",
+			"Chat-only visual card: render ```asterlab kind: %s in chat replies ONLY. NEVER write %s@1 into .md files; notebooks use pure # / ## / ### Markdown outline + paired <step ...>...</step> + registered asterdoc modules with id: and schema: 1.",
 			sp.Kind, sp.Kind,
 		)
 	}
@@ -470,24 +470,24 @@ func RenderHelpURIs() (string, error) {
 		"nouns": map[string]string{
 			"vivarium": "cages / cage",
 			"pantry":   "items / item, boxes / box",
-			"calendar": "events / event (calendar.create_event with experiment_ref appends <step> to that .md/.asterml doc)",
+			"calendar": "events / event (calendar.create_event with experiment_ref appends <step> to that .md doc)",
 			"gallery":  "photos / photo (import vault image via act gallery.import -> gallery://photos)",
 			"krt":      "rows / row (also krt://, krt://all, krt://table)",
 			"timer":    "timers / timer",
 			"run":      "runs / run, steps / step",
-			"vault":    "files / file (.md default, .asterml identical), assets / asset (import data via act vault.import_asset)",
+			"vault":    "files / file (.md scientific notebooks), assets / asset (import data via act vault.import_asset)",
 			"cfg":      "settings / setting, keys / key",
 		},
 	})
 }
 
 // RenderHelpEdit returns an ultra-concise cheat-sheet for OMP-aligned `edit`
-// (replace mode + hashline patch mode) so models edit .md/.asterml notebooks in 2 calls.
+// (replace mode + hashline patch mode) so models edit .md notebooks in 2 calls.
 func RenderHelpEdit() (string, error) {
 	guide := strings.Join([]string{
-		"# edit() Guide (.md default + .asterml | Replace + Hashline)",
+		"# edit() Guide (.md | Replace + Hashline)",
 		`1. Read: read("asterml://current/raw") or read("vault://<path>.md") -> "[file#TAG]" + "N#HH| line".`,
-		`2. Replace: edit({uri:"asterml://current", edits:[{old_text:"value: 3", new_text:"value: 4"}]}) (also vault://<path>.md/.asterml).`,
+		`2. Replace: edit({uri:"asterml://current", edits:[{old_text:"value: 3", new_text:"value: 4"}]}) (also vault://<path>.md).`,
 		`3. Shorthand/append: edit({old_text:"...", new_text:"..."}) (old_text:"" appends; all:true replaces all).`,
 		`4. Hashline patch: edit({uri:"asterml://current", patch:"[#TAG]\nPUT 14#a3:\n+value: 4\nPUT >$:\n+# Day 2\nCUT 20.=22"})`,
 		`   Ops: PUT N:, PUT N.=M:, PUT <N:, PUT >N:, PUT >$:, CUT N.=M.`,

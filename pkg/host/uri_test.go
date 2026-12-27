@@ -33,7 +33,7 @@ func TestParseWorkspaceURI_FiveSelectors(t *testing.T) {
 		{name: "pantry single item", raw: "pantry://item/PN-012", wantScheme: "pantry", wantSelector: SelectorSingle, wantColl: "items", wantType: "item", wantID: "PN-012"},
 		{name: "pantry single box", raw: "pantry://box/B-01", wantScheme: "pantry", wantSelector: SelectorSingle, wantColl: "boxes", wantType: "box", wantID: "B-01"},
 		{name: "gallery single photo", raw: "gallery://photo/IMG_001", wantScheme: "gallery", wantSelector: SelectorSingle, wantColl: "photos", wantType: "photo", wantID: "IMG_001"},
-		{name: "vault file with anchor", raw: "vault://exp/if_stain.asterml#L42", wantScheme: "vault", wantSelector: SelectorSingle, wantColl: "files", wantType: "file", wantID: "exp/if_stain.asterml", wantAnchor: "L42"},
+		{name: "vault file with anchor", raw: "vault://exp/if_stain.md#L42", wantScheme: "vault", wantSelector: SelectorSingle, wantColl: "files", wantType: "file", wantID: "exp/if_stain.md", wantAnchor: "L42"},
 
 		// 3. SubResource & slice
 		{name: "vivarium animals slice", raw: "vivarium://cage/C-104/animals/1,2,4", wantScheme: "vivarium", wantSelector: SelectorSubResource, wantColl: "cages", wantType: "cage", wantID: "C-104", wantSub: "animals", wantSlice: []string{"1", "2", "4"}},

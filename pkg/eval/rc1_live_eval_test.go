@@ -87,7 +87,7 @@ func resolveLiveConfig(t *testing.T) (apiKey, baseURL, modelID string, dialect a
 func openLiveEvalSession(t *testing.T, taskID, goal, apiKey, baseURL, modelID string, dialect asternous.ModelDialect, exaKey string) (*asternous.Session, string) {
 	t.Helper()
 	vault := t.TempDir()
-	docPath := filepath.Join(vault, taskID+".asterml")
+	docPath := filepath.Join(vault, taskID+".md")
 	docSrc := fmt.Sprintf("---\nasterml: \"2.1\"\nkind: experiment\nid: %s\ntitle: %s\n---\n\n```step\nid: step-1\ntitle: %s\n```\n", taskID, goal, goal)
 	if err := os.WriteFile(docPath, []byte(docSrc), 0o644); err != nil {
 		t.Fatalf("write doc: %v", err)

@@ -24,7 +24,7 @@ import (
 func TestStrictEditValidation_ZeroSilentDeletionAndUnknownKeys(t *testing.T) {
 	ctx := context.Background()
 	vault := t.TempDir()
-	docPath := filepath.Join(vault, "strict.asterml")
+	docPath := filepath.Join(vault, "strict.md")
 	initial := "---\nasterml: \"2.1\"\nkind: experiment\nid: exp-strict\ntitle: Strict Edit Test\n---\n\n# Day 1\nIncubate at 37 C for 30 min.\n"
 	if err := os.WriteFile(docPath, []byte(initial), 0o644); err != nil {
 		t.Fatal(err)

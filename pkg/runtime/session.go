@@ -2404,7 +2404,7 @@ func (s *Session) TraceSummary() (tx.TraceSummary, error) {
 }
 
 // PatchDraftWidget recomputes a session-scoped Chat trial widget (0 LLM calls)
-// without touching the formal .asterml document.
+// without touching the formal .md document.
 func (s *Session) PatchDraftWidget(draftID string, patch map[string]any) (*aci.DraftWidget, error) {
 	if s.Harness == nil || s.Harness.ACI == nil {
 		return nil, codedErr("NO_ACI_SERVICE", "ACI service is not enabled on this session", "open session with ACIMode enabled")
@@ -2412,7 +2412,7 @@ func (s *Session) PatchDraftWidget(draftID string, patch map[string]any) (*aci.D
 	return s.Harness.ACI.RecomputeDraftWidget(draftID, patch)
 }
 
-// CommitDraftWidget promotes a Chat trial DraftWidget into the formal .asterml
+// CommitDraftWidget promotes a Chat trial DraftWidget into the formal .md
 // document via HarnessGate after explicit user confirmation (B4).
 func (s *Session) CommitDraftWidget(ctx context.Context, draftID string) (aci.Response, error) {
 	if s.Harness == nil || s.Harness.ACI == nil {

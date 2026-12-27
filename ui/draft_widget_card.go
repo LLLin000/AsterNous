@@ -30,7 +30,7 @@ var (
 
 // DraftWidgetCardState wraps a session-scoped Chat DraftWidget and mounts the
 // matching authoritative AsterCore/vizui production component without touching
-// the formal .asterml document until explicit user confirmation.
+// the formal .md document until explicit user confirmation.
 type DraftWidgetCardState struct {
 	DraftID   string
 	Widget    *ui.Signal[*asternous.DraftWidget]
@@ -39,11 +39,12 @@ type DraftWidgetCardState struct {
 	Expanded  *ui.Signal[bool]
 	Copied    *ui.Signal[bool]
 	DebugMode *ui.Signal[bool]
-	OnPatch      func(draftID string, patch map[string]any) (*asternous.DraftWidget, error)
-	OnCommit     func(draftID string) (asternous.ACIResponse, error)
-	OnCopy       func(summary string)
-	OnSaveCustom func()
-	OnAskAI      func()
+	OnPatch       func(draftID string, patch map[string]any) (*asternous.DraftWidget, error)
+	OnCommit      func(draftID string) (asternous.ACIResponse, error)
+	OnCopy        func(summary string)
+	OnSaveCustom  func()
+	OnAskAI       func()
+	OnDocIRAction func(actionID string, payload map[string]any)
 
 	syncing     bool
 	docIR       *DocumentIRCardState
@@ -71,6 +72,19 @@ func NewDraftWidgetCardState(w *asternous.DraftWidget) *DraftWidgetCardState {
 	}
 	st.hydrateFromWidget(&cp)
 	return st
+}
+
+// BindDocIRAction connects st.OnDocIRAction onto the embedded DocumentIRCardState
+// when present without clobbering test-injected docIR.OnAction handlers.
+func (st *DraftWidgetCardState) BindDocIRAction() {
+	if st == nil || st.docIR == nil || st.OnDocIRAction == nil {
+		return
+	}
+	st.docIR.OnAction = func(actionID string, payload map[string]any) {
+		if st.OnDocIRAction != nil {
+			st.OnDocIRAction(actionID, payload)
+		}
+	}
 }
 
 // ApplyDraftUpdate refreshes the widget signal and re-syncs the embedded
@@ -125,6 +139,7 @@ func (st *DraftWidgetCardState) hydrateFromWidget(w *asternous.DraftWidget) {
 			st.docIR.Expanded = st.Expanded
 			st.docIR.SyncDoc(cleanTitle, docIR)
 		}
+		st.BindDocIRAction()
 		return
 	}
 	switch w.Component {
@@ -756,6 +771,31 @@ func renderDraftCardFooter(tok tokens.Tokens, st *DraftWidgetCardState, w *aster
 					})
 			}
 
+			ui.Show(st.Copied, func() {
+				ui.Row().Style(
+					s.Align(s.Center),
+					s.Gap(float32(tok.Spacing4)),
+					s.Padding(0, float32(tok.Spacing8)),
+					s.MinHeight(float32(tok.Spacing24)),
+					s.Radius(float32(tok.ControlRadius)),
+					s.Background(tok.SuccessBg),
+					s.NoShrink(true),
+				).Children(func() {
+					ui.Icon(lucide.Check()).Style(
+						s.Width(float32(tok.IconSm)),
+						s.Height(float32(tok.IconSm)),
+						s.TextColor(tok.SuccessText),
+						s.NoShrink(true),
+					)
+					ui.Text("已复制").Style(
+						s.FontSize(float32(tok.TextMeta)),
+						s.FontWeight(s.Medium),
+						s.TextColor(tok.SuccessText),
+						s.SingleLine(true),
+					)
+				})
+			})
+
 			moreBtn := ui.ButtonBase().
 				Label("更多操作").
 				Style(
@@ -785,9 +825,11 @@ func renderDraftCardFooter(tok tokens.Tokens, st *DraftWidgetCardState, w *aster
 				})
 			moreBtn.PopoverMenuButton(func(m *ui.Menu) {
 				m.Style(
+					craft.ElevationStyle(tok, craft.LevelFloating),
 					motion.AnchoredPopoverTransition(),
 					s.Background(tok.Surface),
-					tokens.TopLitBorder(tok, 1),
+					s.BorderWidth(1),
+					s.BorderColor(tok.Line2),
 					s.Radius(float32(tok.PanelRadius)),
 					s.Padding(float32(tok.Spacing4)),
 					s.TextColor(tok.Text),
@@ -796,6 +838,7 @@ func renderDraftCardFooter(tok tokens.Tokens, st *DraftWidgetCardState, w *aster
 					s.Padding(float32(tok.Spacing4), float32(tok.Spacing8)),
 					s.Radius(tok.InnerPanelRadius(tok.Spacing4)),
 					s.FontSize(float32(tok.TextData)),
+					s.Hover(s.Background(tok.ElementHover)),
 				)
 				m.SeparatorStyle(
 					s.Height(1),
@@ -808,7 +851,7 @@ func renderDraftCardFooter(tok tokens.Tokens, st *DraftWidgetCardState, w *aster
 				}
 				m.Item(copyLabel).OnClick(func() {
 					summary := FormatDraftSummary(st, w)
-					if c := ui.Current(); c != nil {
+					if c := tryCurrentUIContext(); c != nil {
 						c.WriteClipboard(summary)
 					}
 					if st.OnCopy != nil {

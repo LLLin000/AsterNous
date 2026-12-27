@@ -264,7 +264,7 @@ func (t *ReadTool) InvokableRun(ctx context.Context, argsJSON string, _ ...tool.
 		return "", t.Telemetry.record("read", argsJSON, start, codedErr("INVALID_ARGS", "malformed JSON arguments: "+err.Error(), "resend read args as a JSON object with uri"))
 	}
 	if req.URI == "" {
-		return "", t.Telemetry.record("read", argsJSON, start, codedErr("INVALID_ARGS", "uri is required", `set uri, e.g. "vault://exp.asterml"`))
+		return "", t.Telemetry.record("read", argsJSON, start, codedErr("INVALID_ARGS", "uri is required", `set uri, e.g. "vault://exp.md"`))
 	}
 	if req.URI == "source://" || req.URI == "source://search" || req.URI == "source://search/" {
 		return "", t.Telemetry.record("read", argsJSON, start, codedErr("INVALID_URI", fmt.Sprintf("incomplete source URI %q", req.URI), "use source://search/web?q=<query> for web/datasheet search or source://search/lit?q=<query> for literature search"))
@@ -398,7 +398,7 @@ func (t *ReadTool) InvokableRun(ctx context.Context, argsJSON string, _ ...tool.
 
 	if strings.HasPrefix(req.URI, "asterml://") {
 		normURI := strings.TrimSuffix(strings.TrimSpace(req.URI), "/")
-		if normURI == "asterml://current" || strings.HasSuffix(normURI, ".asterml") || strings.HasSuffix(normURI, ".md") {
+		if normURI == "asterml://current" || strings.HasSuffix(normURI, ".md") {
 			req.URI = "asterml://current/raw"
 			normURI = req.URI
 		}
@@ -407,7 +407,7 @@ func (t *ReadTool) InvokableRun(ctx context.Context, argsJSON string, _ ...tool.
 			if err == nil && normURI == "asterml://current/raw" {
 				name := filepath.Base(t.Docs.Path())
 				if name == "" || name == "." {
-					name = "current.asterml"
+					name = "current.md"
 				}
 				rawSrc := StripHashlinePrefixes(out)
 				_, out = formatHashlinesRangeWithHeader(name, rawSrc, req.Offset, req.Limit)
@@ -420,7 +420,7 @@ func (t *ReadTool) InvokableRun(ctx context.Context, argsJSON string, _ ...tool.
 		if normURI == "asterml://current/raw" {
 			name := filepath.Base(t.Doc.Path)
 			if name == "" || name == "." {
-				name = "current.asterml"
+				name = "current.md"
 			}
 			_, out := formatHashlinesRangeWithHeader(name, t.Doc.Buffer, req.Offset, req.Limit)
 			return out, t.Telemetry.record("read", argsJSON, start, nil)
@@ -544,7 +544,7 @@ func isEditableTextVaultURI(uri string) bool {
 	}
 	clean = strings.ToLower(clean)
 	switch filepath.Ext(clean) {
-	case ".asterml", ".md", ".markdown", ".txt", ".yaml", ".yml", ".json", ".csv", ".tsv":
+	case ".md", ".markdown", ".txt", ".yaml", ".yml", ".json", ".csv", ".tsv":
 		return true
 	default:
 		return false
@@ -1300,7 +1300,7 @@ func (t *EditTool) Info(context.Context) (*schema.ToolInfo, error) {
 		Name: "edit",
 		Desc: "Atomic hybrid & semantic document edit (in-process astercmd command_id batches, ledger://current state ops, line:hash anchors, or target_block_id patches) governed by Harness Gate + Intent WAL",
 		ParamsOneOf: schema.NewParamsOneOfByParams(map[string]*schema.ParameterInfo{
-			"uri":             {Type: schema.String, Required: true, Desc: "Target document URI (e.g. vault://exp.asterml or ledger://current)"},
+			"uri":             {Type: schema.String, Required: true, Desc: "Target document URI (e.g. vault://exp.md or ledger://current)"},
 			"expected_hash":   {Type: schema.String, Required: true, Desc: "SHA-256 of current on-disk content the edit is based on (optional for ledger://current)"},
 			"idempotency_key": {Type: schema.String, Required: true, Desc: "Idempotency key unique per edit intent"},
 			"ops": {

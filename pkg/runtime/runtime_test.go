@@ -58,7 +58,7 @@ const sampleAsterML = `# 免疫荧光实验
 func setupRuntimeEnv(t *testing.T) (string, string, *tx.LiveDocument, *tx.HarnessGate, *source.Router) {
 	t.Helper()
 	vault := t.TempDir()
-	docPath := filepath.Join(vault, "exp.asterml")
+	docPath := filepath.Join(vault, "exp.md")
 	if err := os.WriteFile(docPath, []byte(sampleAsterML), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -112,7 +112,7 @@ func TestRuntime_EndToEnd_FourPrimitives_ApproveAndResumeFromDisk(t *testing.T) 
 	vault, docPath, doc, gate, router := setupRuntimeEnv(t)
 	ctx := context.Background()
 
-	editArgs := fmt.Sprintf(`{"uri":"vault://exp.asterml","expected_hash":%q,"idempotency_key":"idem-rt-1","ops":[{"TargetBlockID":"calc-1","Field":"replicates","Value":"4"}]}`, doc.DiskHash)
+	editArgs := fmt.Sprintf(`{"uri":"vault://exp.md","expected_hash":%q,"idempotency_key":"idem-rt-1","ops":[{"TargetBlockID":"calc-1","Field":"replicates","Value":"4"}]}`, doc.DiskHash)
 	vizArgs := `{"action":"compose","scene_id":"s1","spec":{"ID":"dose","Title":"用量","Groups":["Control","Low"],"Inputs":[{"ID":"groups","Value":2,"Unit":"group"},{"ID":"replicates","Value":4,"Unit":"well"},{"ID":"vol","Value":100,"Unit":"uL"}],"Derived":[{"ID":"total","Expr":"groups * replicates * vol","DisplayUnit":"uL"}]}}`
 
 	llm1 := &scriptedModel{steps: []*schema.Message{
@@ -168,7 +168,7 @@ func TestRuntime_EndToEnd_FourPrimitives_ApproveAndResumeFromDisk(t *testing.T) 
 	}
 	got, _ := os.ReadFile(docPath)
 	if !strings.Contains(string(got), "replicates: 4") {
-		t.Fatalf("unexpected .asterml content:\n%s", string(got))
+		t.Fatalf("unexpected .md content:\n%s", string(got))
 	}
 	sum, err := h2.Trace.Summarize()
 	if err != nil || sum.ToolCalls == 0 {
@@ -216,11 +216,11 @@ func TestRuntime_DoomLoop_Compact_And_ReadOnlySubContext(t *testing.T) {
 	// 3. ReadOnlyResearchSubContext runs with read+calc only.
 	subLLM := &scriptedModel{steps: []*schema.Message{
 		schema.AssistantMessage("", []schema.ToolCall{
-			{ID: "sr1", Function: schema.FunctionCall{Name: "read", Arguments: `{"uri":"vault://exp.asterml"}`}},
+			{ID: "sr1", Function: schema.FunctionCall{Name: "read", Arguments: `{"uri":"vault://exp.md"}`}},
 		}),
-		schema.AssistantMessage("Verified evidence: replicates=3, 100 uL [vault://exp.asterml]", nil),
+		schema.AssistantMessage("Verified evidence: replicates=3, 100 uL [vault://exp.md]", nil),
 	}}
-	out, err := RunResearchSubContext(ctx, subLLM, router, h.Skills, "verify exp.asterml parameters")
+	out, err := RunResearchSubContext(ctx, subLLM, router, h.Skills, "verify exp.md parameters")
 	if err != nil || !strings.Contains(out, "Verified evidence") {
 		t.Fatalf("RunResearchSubContext failed: out=%q err=%v", out, err)
 	}
@@ -232,7 +232,7 @@ func TestRuntime_EditRejected_And_Guards(t *testing.T) {
 
 	gate.ModeLab = true
 	et := &EditTool{Doc: doc, Gate: gate}
-	args := fmt.Sprintf(`{"uri":"vault://exp.asterml","expected_hash":%q,"idempotency_key":"idem-rt-2","ops":[{"TargetBlockID":"calc-1","Field":"replicates","Value":"9"}]}`, doc.DiskHash)
+	args := fmt.Sprintf(`{"uri":"vault://exp.md","expected_hash":%q,"idempotency_key":"idem-rt-2","ops":[{"TargetBlockID":"calc-1","Field":"replicates","Value":"9"}]}`, doc.DiskHash)
 	if _, err := et.InvokableRun(ctx, args); !errors.Is(err, tx.ErrModeLabShield) {
 		t.Fatalf("expected ErrModeLabShield, got %v", err)
 	}

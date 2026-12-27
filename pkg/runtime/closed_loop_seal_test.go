@@ -28,7 +28,7 @@ func (s *spyWorkspaceReader) ReadWorkspace(uri, query string, offset, limit int)
 	if uri == "vault://files" || strings.HasPrefix(uri, "vault://files?") {
 		b, _ := json.Marshal(map[string]any{
 			"engine": "spy",
-			"files":  []string{"exp1.asterml", "notes.md"},
+			"files":  []string{"exp1.md", "notes.md"},
 			"query":  query,
 		})
 		return string(b), nil
@@ -66,7 +66,7 @@ func TestClosedLoop_VaultFilesAndFileRoutingAnd64KBHashlines(t *testing.T) {
 
 	ws := &spyWorkspaceReader{
 		files: map[string]string{
-			"exp1.asterml": "---\nasterml: \"2.1\"\n---\n# Step 1\n",
+			"exp1.md": "---\nasterml: \"2.1\"\n---\n# Step 1\n",
 		},
 	}
 	router := source.NewRouter(source.RouterConfig{VaultRoot: vaultDir})
@@ -80,17 +80,17 @@ func TestClosedLoop_VaultFilesAndFileRoutingAnd64KBHashlines(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read(vault://files?q=exp) failed: %v", err)
 	}
-	if ws.lastURI != "vault://files?q=exp" || !strings.Contains(outFiles, "exp1.asterml") {
+	if ws.lastURI != "vault://files?q=exp" || !strings.Contains(outFiles, "exp1.md") {
 		t.Fatalf("expected workspace routing for vault://files, got uri=%q out=%s", ws.lastURI, outFiles)
 	}
 
 	// 2. vault://file/<path> routes through WorkspaceHost and enriches editable text with Hashlines.
-	outFile, err := rt.InvokableRun(context.Background(), `{"uri":"vault://file/exp1.asterml"}`)
+	outFile, err := rt.InvokableRun(context.Background(), `{"uri":"vault://file/exp1.md"}`)
 	if err != nil {
-		t.Fatalf("read(vault://file/exp1.asterml) failed: %v", err)
+		t.Fatalf("read(vault://file/exp1.md) failed: %v", err)
 	}
 	if !strings.Contains(outFile, `"hashline_tag"`) || !strings.Contains(outFile, `"hashlines"`) {
-		t.Fatalf("expected enriched hashlines on vault://file/exp1.asterml, got: %s", outFile)
+		t.Fatalf("expected enriched hashlines on vault://file/exp1.md, got: %s", outFile)
 	}
 
 	// 3. Direct vault://<relpath> > 8 KB still gets Hashlines under 64 KB cap.
@@ -105,7 +105,7 @@ func TestClosedLoop_VaultFilesAndFileRoutingAnd64KBHashlines(t *testing.T) {
 
 func TestClosedLoop_AsterMLCurrentRawPagingPreservesLineNumbers(t *testing.T) {
 	docDir := t.TempDir()
-	docPath := filepath.Join(docDir, "paged.asterml")
+	docPath := filepath.Join(docDir, "paged.md")
 	src := "line1\nline2\nline3\nline4\nline5\n"
 	if err := os.WriteFile(docPath, []byte(src), 0o644); err != nil {
 		t.Fatal(err)
@@ -235,7 +235,7 @@ func TestClosedLoop_PromptAndDiscoveryHygieneAndErrorHints(t *testing.T) {
 
 	// 5. ModeLab and UnsavedDraft errors in resolveOMPTarget include [CODE] + | hint: while preserving errors.Is.
 	docDir := t.TempDir()
-	docPath := filepath.Join(docDir, "exp.asterml")
+	docPath := filepath.Join(docDir, "exp.md")
 	_ = os.WriteFile(docPath, []byte("# Title\n"), 0o644)
 	ld, _ := tx.OpenLiveDocument(docPath)
 	_, errMode := resolveOMPTarget(&EditTool{Doc: ld, Gate: &tx.HarnessGate{ModeLab: true}}, docDir, "asterml://current")

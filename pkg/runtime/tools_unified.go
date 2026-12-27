@@ -73,7 +73,7 @@ func (s *AgentStore) ListIDs() []string {
 // buildUnifiedTools constructs the converged 6 minimal scientific primitives:
 //
 //  1. read     (pure URL read via SchemeRegistry: asterml/obj/ledger/vault/pantry/vivarium/calendar/timer/run/labguide/gallery/krt/ui/app/cfg/help/skill/source/capability/agent/cmd/doi/pmid/pmc/mcp/rrid/pubchem/reagent/scheme/https)
-//  2. edit     (atomic .asterml document & ledger mutations + backward-compatible legacy workspace URI edits)
+//  2. edit     (atomic .md document & ledger mutations + backward-compatible legacy workspace URI edits)
 //  3. act      (domain-scoped app & workspace control across vivarium, pantry, calendar, gallery, krt, timer, run, vault, ui, cfg)
 //  4. eval     (desktop native Python/R/Shell under ApprovalMode with seamless pure-Go goja JS fallback; mobile pure-Go goja JS only; side-channel media artifact discovery)
 //  5. delegate (first-class read-only subagent reusing runLoop)
@@ -546,7 +546,7 @@ func runUnifiedRead(ctx context.Context, h *ScientificHarness, rt *ReadTool, arg
 func unifiedEditToolInfo() *schema.ToolInfo {
 	return &schema.ToolInfo{
 		Name: "edit",
-		Desc: `Atomic edit for .asterml/Markdown (approval-gated) or ledger://current. Prefer edits:[{old_text,new_text,all?}] (old_text:"" appends), old_text/new_text shorthand, or hashline patch (PUT/CUT). See read("help://edit").`,
+		Desc: `Atomic edit for .md scientific notebooks (approval-gated) or ledger://current. Prefer edits:[{old_text,new_text,all?}] (old_text:"" appends), old_text/new_text shorthand, or hashline patch (PUT/CUT). See read("help://edit").`,
 		ParamsOneOf: schema.NewParamsOneOfByParams(map[string]*schema.ParameterInfo{
 			"uri": {Type: schema.String, Desc: `Default "asterml://current"; also vault://<path>, ledger://current`},
 			"edits": {
@@ -630,7 +630,7 @@ func buildUnifiedEditTool(h *ScientificHarness, et *EditTool, info *schema.ToolI
 				}
 			}
 
-			// 1. Ledger edits execute immediately (do not touch .asterml).
+			// 1. Ledger edits execute immediately (do not touch the formal .md note).
 			if strings.HasPrefix(probe.URI, "ledger://") || probe.Action == "ledger" {
 				if len(probe.Ops) == 0 {
 					return nil, codedErr("INVALID_ARGS", "non-empty ops are required for ledger edit", "provide ledger.upsert, ledger.resolve, or ledger.remove ops")

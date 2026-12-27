@@ -226,7 +226,7 @@ func runSingleTask(ctx context.Context, cfg RunConfig, task TaskSpec) (TaskTelem
 	}
 	defer os.RemoveAll(vault)
 
-	docPath := filepath.Join(vault, task.ID+".asterml")
+	docPath := filepath.Join(vault, task.ID+".md")
 	if err := os.WriteFile(docPath, []byte(task.InitialDoc), 0o644); err != nil {
 		return tel, err
 	}

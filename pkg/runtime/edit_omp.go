@@ -762,7 +762,7 @@ var (
 // ApplyHashlinePatch applies an OMP hashline patch over 1-indexed original lines
 // (never hunk-shifted when multiple operations appear in one patch):
 //
-//	[protocol.asterml#A1B2]      (optional snapshot tag check)
+//	[protocol.md#A1B2]           (optional snapshot tag check)
 //	PUT 14.=15:                  (replace lines 14..15; optional N#HH.=M#KK hashes)
 //	+    value: 4
 //	+    unit: wells
@@ -1113,7 +1113,7 @@ func BuildUnifiedDiff(oldSrc, newSrc, path string) string {
 	}
 	name := strings.TrimSpace(path)
 	if name == "" {
-		name = "document.asterml"
+		name = "document.md"
 	}
 	name = filepath.Base(name)
 
@@ -1651,7 +1651,7 @@ type ompTarget struct {
 
 func isScientificNotebookFile(name string) bool {
 	low := strings.ToLower(strings.TrimSpace(name))
-	return strings.HasSuffix(low, ".asterml") || strings.HasSuffix(low, ".md")
+	return strings.HasSuffix(low, ".md")
 }
 
 func resolveOMPTarget(et *EditTool, vaultRoot, rawURI string) (ompTarget, error) {
@@ -1730,7 +1730,7 @@ func resolveOMPTarget(et *EditTool, vaultRoot, rawURI string) (ompTarget, error)
 				return ompTarget{}, err
 			}
 		} else {
-			return ompTarget{}, codedErr("EDIT_UNAVAILABLE", "no active document attached", "open a session with an active .md or .asterml document")
+			return ompTarget{}, codedErr("EDIT_UNAVAILABLE", "no active document attached", "open a session with an active .md document")
 		}
 
 		src, curHash, docPath, err := readActiveDocSource(et)

@@ -49,7 +49,7 @@
 4. **```` ```diff ````（代码与文档差异）**：经 `Options.Code["diff"]` 复用 `editor.ParsePatch` 渲染语义着色 Diff。
 5. **表格与 ```` ```csv ````/```` ```tsv ````**：GFM 表格原生排版 + CSV/TSV 围栏渲染为可横向滚动的紧凑数据表。
 6. **Obsidian Callout（`> [!NOTE]`/`[!WARNING]`/`[!CAUTION]`）**：经 `Options.Block` 渲染为克制单侧色条提示块（不引入非标准 `:::tabs`/`:::columns` 指令）。
-7. **科学证据芯片与跳转（`doi://`、`pmid://`、`vault://`、`pantry://`、`file.asterml:L42`）**：经 `Options.Preview` 悬停预览、`LinkIcon`、`LinkColor` 与 `CodeLink` 统一承接，点击在右侧 `SidePeek`（桌面）或 `MobileSheet`（移动）打开。
+7. **科学证据芯片与跳转（`doi://`、`pmid://`、`vault://`、`pantry://`、`file.md:L42`）**：经 `Options.Preview` 悬停预览、`LinkIcon`、`LinkColor` 与 `CodeLink` 统一承接，点击在右侧 `SidePeek`（桌面）或 `MobileSheet`（移动）打开。
 
 ### 3.2 侧通道媒体与高自由度逃生舱（Tern `media` + `minis://` 范式）
 

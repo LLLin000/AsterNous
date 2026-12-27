@@ -132,7 +132,7 @@ func TestRC1_VizToolSchemaAcrossDialects(t *testing.T) {
 func TestRC1_VizStrictSchemaErrorAndCatalog(t *testing.T) {
 	ctx := context.Background()
 	dir := t.TempDir()
-	docPath := filepath.Join(dir, "exp.asterml")
+	docPath := filepath.Join(dir, "exp.md")
 	if err := os.WriteFile(docPath, []byte("---\nasterml: \"2.1\"\nkind: experiment\nid: exp-rc1\ntitle: RC1\n---\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -185,7 +185,7 @@ func TestRC1_VizStrictSchemaErrorAndCatalog(t *testing.T) {
 func TestRC1_LedgerToolingTailReminderAndMutateSceneRestart(t *testing.T) {
 	ctx := context.Background()
 	vault := t.TempDir()
-	docPath := filepath.Join(vault, "exp.asterml")
+	docPath := filepath.Join(vault, "exp.md")
 	docSrc := `---
 asterml: "2.1"
 kind: experiment

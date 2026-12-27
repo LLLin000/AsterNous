@@ -201,7 +201,7 @@ func TestAlwaysAskEditGatesAllWriteTools(t *testing.T) {
 		},
 	})
 	editArgs, _ := json.Marshal(map[string]any{
-		"uri":             "vault://exp.asterml",
+		"uri":             "vault://exp.md",
 		"expected_hash":   doc.DiskHash,
 		"idempotency_key": "idem-ask-edit",
 		"ops":             []map[string]any{{"TargetBlockID": "calc-1", "Field": "replicates", "Value": "6"}},

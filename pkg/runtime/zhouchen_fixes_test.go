@@ -25,7 +25,7 @@ import (
 func TestZhouChen_EditInvalidArgsCircuitBreaker(t *testing.T) {
 	ctx := context.Background()
 	tmp := t.TempDir()
-	docPath := filepath.Join(tmp, "protocol.asterml")
+	docPath := filepath.Join(tmp, "protocol.md")
 	if err := os.WriteFile(docPath, []byte("# Protocol\nreplicates: 3\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -256,7 +256,7 @@ drainLoop:
 //   - vivarium.create / update / split include group in ParamsHint
 //   - gallery.import is registered as WriteTierAuto on gallery://photos and executes via act()
 //   - help://actions/gallery includes gallery.import
-//   - help://cards and help://cards/protocol_brief clearly separate chat-only cards from .asterml syntax
+//   - help://cards and help://cards/protocol_brief clearly separate chat-only cards from .md syntax
 //   - help://uris lists krt://, krt://table, and gallery.import
 func TestZhouChen_ActionRegistryAndHelpClarity(t *testing.T) {
 	ctx := context.Background()
@@ -310,7 +310,7 @@ func TestZhouChen_ActionRegistryAndHelpClarity(t *testing.T) {
 		t.Fatalf("help://actions/gallery missing gallery.import: %s", galHelp)
 	}
 
-	// 4. help://cards separates chat-only visual cards from .asterml syntax
+	// 4. help://cards separates chat-only visual cards from .md syntax
 	cardsHelp, err := rt.InvokableRun(ctx, `{"uri":"help://cards"}`)
 	if err != nil {
 		t.Fatalf("read(help://cards): %v", err)
@@ -348,7 +348,7 @@ func TestZhouChen_ActionRegistryAndHelpClarity(t *testing.T) {
 		t.Fatalf("read(help://cards/protocol_brief): %v", err)
 	}
 	if !strings.Contains(pbDetail, "asterml_warning") || !strings.Contains(pbDetail, "protocol_brief@1") {
-		t.Fatalf("help://cards/protocol_brief must warn against writing protocol_brief@1 into .asterml: %s", pbDetail)
+		t.Fatalf("help://cards/protocol_brief must warn against writing protocol_brief@1 into .md: %s", pbDetail)
 	}
 
 	// 5. help://uris lists krt://, krt://table, and gallery.import

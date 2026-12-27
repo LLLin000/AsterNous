@@ -65,13 +65,13 @@ func TestRepeatCallGuardStripsVolatileTimestamps(t *testing.T) {
 	out2 := `{"ok":true,"data":{"rows":4},"durationMs":49,"updatedAt":"2026-12-25T10:00:05Z"}`
 	out3 := `{"ok":true,"data":{"rows":4},"durationMs":91,"updatedAt":"2026-12-25T10:00:09Z"}`
 
-	if tripped, _ := g.Record("read", `{"uri":"vault://a.asterml"}`, false, out1); tripped {
+	if tripped, _ := g.Record("read", `{"uri":"vault://a.md"}`, false, out1); tripped {
 		t.Fatal("should not trip on 1st call")
 	}
-	if tripped, _ := g.Record("read", `{"uri": "vault://a.asterml"}`, false, out2); tripped {
+	if tripped, _ := g.Record("read", `{"uri": "vault://a.md"}`, false, out2); tripped {
 		t.Fatal("should not trip on 2nd call")
 	}
-	tripped, hint := g.Record("read", `{"uri":"vault://a.asterml"}`, false, out3)
+	tripped, hint := g.Record("read", `{"uri":"vault://a.md"}`, false, out3)
 	if !tripped || !strings.Contains(hint, "repeatcall") {
 		t.Fatalf("expected repeatcall trip on 3rd identical success call, got (%v, %q)", tripped, hint)
 	}

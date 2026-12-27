@@ -17,7 +17,7 @@ import (
 
 func TestAsterCoreHostInspectComputeAndViz(t *testing.T) {
 	dir := t.TempDir()
-	docPath := filepath.Join(dir, "exp.asterml")
+	docPath := filepath.Join(dir, "exp.md")
 	docSrc := `---
 asterml: "2.1"
 kind: experiment

@@ -53,14 +53,14 @@ func TestAudit59_EventApprovalRequired_Dedup_ModeLabScope_ForceApprovalUI(t *tes
 	}
 
 	// 3. ModeLab scoping: benchtop URIs (pantry://, vivarium://, run://, timer://, eval://)
-	//    are NOT blocked, while .asterml protocol docs ARE blocked.
+	//    and non-protocol assets are NOT blocked, while .md protocol docs ARE blocked.
 	for _, benchURI := range []string{
 		"pantry://item/PN-01",
 		"vivarium://cage/C-104",
 		"run://current",
 		"timer://bench",
 		"eval://python",
-		"vault://notes.md",
+		"vault://assets/data.csv",
 	} {
 		if isProtocolDocWriteURI(benchURI) {
 			t.Errorf("isProtocolDocWriteURI(%q) = true, want false", benchURI)
@@ -69,9 +69,9 @@ func TestAudit59_EventApprovalRequired_Dedup_ModeLabScope_ForceApprovalUI(t *tes
 	for _, docURI := range []string{
 		"asterml://current",
 		"asterml://current/raw",
-		"vault://protocol.asterml",
-		"vault://sub/exp.asterml#L12",
-		"exp.asterml",
+		"vault://protocol.md",
+		"vault://sub/exp.md#L12",
+		"exp.md",
 	} {
 		if !isProtocolDocWriteURI(docURI) {
 			t.Errorf("isProtocolDocWriteURI(%q) = false, want true", docURI)
@@ -133,7 +133,7 @@ func TestAudit59_EventApprovalRequired_Dedup_ModeLabScope_ForceApprovalUI(t *tes
 	storeRev := NewChatStore()
 	storeRev.HydratePending(&asternous.ApprovalReq{
 		InterruptID: "int-rev-1",
-		URI:         "vault://exp.asterml",
+		URI:         "vault://exp.md",
 		DiffPreview: "-a\n+b",
 	})
 	storeRev.ApplyEvent(control.HarnessEvent{
@@ -141,7 +141,7 @@ func TestAudit59_EventApprovalRequired_Dedup_ModeLabScope_ForceApprovalUI(t *tes
 		TurnID:      "turn-live-rev",
 		ToolName:    "edit",
 		InterruptID: "int-rev-1",
-		URI:         "vault://exp.asterml",
+		URI:         "vault://exp.md",
 		DiffPreview: "-a\n+b",
 	})
 	activeApprovals := 0

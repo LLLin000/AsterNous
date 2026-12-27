@@ -37,8 +37,8 @@ func TestFormatHashlinesAndStripPrefixes(t *testing.T) {
 	}
 
 	// FormatHashlinesWithHeader + StripHashlinePrefixes round-trip preserves exact indentation.
-	_, withHdr := FormatHashlinesWithHeader("protocol.asterml", src)
-	if !strings.HasPrefix(withHdr, "[protocol.asterml"+tag+"]\n") {
+	_, withHdr := FormatHashlinesWithHeader("protocol.md", src)
+	if !strings.HasPrefix(withHdr, "[protocol.md"+tag+"]\n") {
 		t.Fatalf("unexpected header:\n%s", withHdr)
 	}
 	stripped := StripHashlinePrefixes(withHdr)
@@ -157,7 +157,7 @@ func TestApplyHashlinePatch_AllOpsAndStaleGuards(t *testing.T) {
 	// - Insert after line 3
 	// - Cut lines 4..5 with hash checks
 	// - Append at tail (>$)
-	patch := fmt.Sprintf(`[notes.asterml%s]
+	patch := fmt.Sprintf(`[notes.md%s]
 PUT <1:
 +header0
 PUT 2#%s:
@@ -180,7 +180,7 @@ PUT >$:
 	}
 
 	// Stale snapshot tag rejected with STALE_HASH.
-	_, err = ApplyHashlinePatch(src, "[notes.asterml#0000]\nPUT 1:\n+x\n")
+	_, err = ApplyHashlinePatch(src, "[notes.md#0000]\nPUT 1:\n+x\n")
 	if err == nil || !strings.Contains(err.Error(), "STALE_HASH") {
 		t.Fatalf("expected STALE_HASH on bad snapshot tag, got: %v", err)
 	}
@@ -217,8 +217,8 @@ func TestBuildUnifiedDiff_MultiHunk(t *testing.T) {
 	newLines[1] = "line 02 UPDATED"
 	newLines = append(newLines, "line 21 APPENDED")
 
-	diff := BuildUnifiedDiff(strings.Join(oldLines, "\n")+"\n", strings.Join(newLines, "\n")+"\n", "/tmp/protocol.asterml")
-	if !strings.Contains(diff, "--- a/protocol.asterml\n+++ b/protocol.asterml\n") {
+	diff := BuildUnifiedDiff(strings.Join(oldLines, "\n")+"\n", strings.Join(newLines, "\n")+"\n", "/tmp/protocol.md")
+	if !strings.Contains(diff, "--- a/protocol.md\n+++ b/protocol.md\n") {
 		t.Fatalf("missing unified diff header:\n%s", diff)
 	}
 	if strings.Count(diff, "@@ ") != 2 {
@@ -271,7 +271,7 @@ func TestUnifiedEditSchemaSlimAndHelpEdit(t *testing.T) {
 func TestUnifiedOMPEdit_EndToEnd_TwoCallsReplacePatchCutAndGuards(t *testing.T) {
 	ctx := context.Background()
 	vault := t.TempDir()
-	docPath := filepath.Join(vault, "protocol.asterml")
+	docPath := filepath.Join(vault, "protocol.md")
 	initial := `---
 asterml: "2.1"
 kind: experiment
@@ -322,9 +322,9 @@ Keep final line
 					{ID: "c1", Type: "function", Function: schema.FunctionCall{Name: "read", Arguments: `{"uri":"asterml://current/raw"}`}},
 				})
 			case 1:
-				// Verify read("asterml://current/raw") returned OMP [protocol.asterml#TAG] + N#HH| lines!
+				// Verify read("asterml://current/raw") returned OMP [protocol.md#TAG] + N#HH| lines!
 				lastTool := msgs[len(msgs)-1].Content
-				if !strings.HasPrefix(lastTool, "[protocol.asterml#") || !strings.Contains(lastTool, "|     value: 3") {
+				if !strings.HasPrefix(lastTool, "[protocol.md#") || !strings.Contains(lastTool, "|     value: 3") {
 					t.Errorf("read(asterml://current/raw) did not return OMP hashline format:\n%s", lastTool)
 				}
 				return schema.AssistantMessage("", []schema.ToolCall{
@@ -411,7 +411,7 @@ Keep final line
 	}
 	cutArgs, _ := json.Marshal(map[string]any{
 		"uri":   "asterml://current",
-		"patch": fmt.Sprintf("[protocol.asterml%s]\nCUT %d#%s.=%d#%s\n", tagNow, cutStart, LineHash("Old temporary line 1"), cutEnd, LineHash("Old temporary line 2")),
+		"patch": fmt.Sprintf("[protocol.md%s]\nCUT %d#%s.=%d#%s\n", tagNow, cutStart, LineHash("Old temporary line 1"), cutEnd, LineHash("Old temporary line 2")),
 	})
 	pwCut, err := editLoopTool.PrepareWrite(ctx, "cut-1", string(cutArgs))
 	if err != nil {
@@ -610,7 +610,7 @@ func TestTextEditAndOMPEditArgs_AliasesAndAppendShorthand(t *testing.T) {
 func TestUnifiedOMPEdit_BatchAliasesAppendAndExplicitInvalidArgs(t *testing.T) {
 	ctx := context.Background()
 	vault := t.TempDir()
-	docPath := filepath.Join(vault, "protocol.asterml")
+	docPath := filepath.Join(vault, "protocol.md")
 	initial := `---
 asterml: "2.1"
 kind: experiment

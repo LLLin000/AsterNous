@@ -100,7 +100,7 @@ func TestAudit84_P0_1_UpdateContextPreservesPendingAskUserAndStreaming(t *testin
 	ctrl.UpdateContext(LiveContext{
 		VaultRoot:       vault,
 		DocID:           "pantry-tab",
-		DocPath:         filepath.Join(vault, "other.asterml"),
+		DocPath:         filepath.Join(vault, "other.md"),
 		ActiveSelection: "reagent-bsa",
 	})
 
@@ -129,7 +129,7 @@ func TestAudit84_P0_1_UpdateContextPreservesPendingAskUserAndStreaming(t *testin
 	ctrl.UpdateContext(LiveContext{
 		VaultRoot:       vault,
 		DocID:           "calendar-tab",
-		DocPath:         filepath.Join(vault, "calendar.asterml"),
+		DocPath:         filepath.Join(vault, "calendar.md"),
 		ActiveSelection: "day-2",
 	})
 	if ctrl.session() != origSess {
@@ -229,7 +229,7 @@ func TestAudit84_P0_1_RespondApprovalRecoversNilSessionAndReportsFailure(t *test
 	}
 	storeErr := NewChatStore()
 	uiMu.Lock()
-	storeErr.HydratePending(&asternous.ApprovalReq{InterruptID: "int-nokey", URI: "vault://exp.asterml", DiffPreview: "x"})
+	storeErr.HydratePending(&asternous.ApprovalReq{InterruptID: "int-nokey", URI: "vault://exp.md", DiffPreview: "x"})
 	uiMu.Unlock()
 	ctrlErr := NewLiveController(storeErr, ControllerConfig{
 		VaultRoot: t.TempDir(),

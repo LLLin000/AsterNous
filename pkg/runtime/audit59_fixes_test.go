@@ -43,9 +43,9 @@ func TestApprovalAutoEdit_WorkspaceURIsAndForceApprovalGuards(t *testing.T) {
 		"cfg://settings",
 		"eval://python",
 		"act://pantry.dispense",
-		"vault://exp.asterml",
-		"vault://sub/exp.asterml",
-		"exp.asterml",
+		"vault://exp.md",
+		"vault://sub/exp.md",
+		"exp.md",
 	}
 	for _, u := range allowed {
 		if !isURIWithinVault(tmpVault, u) {
@@ -56,7 +56,7 @@ func TestApprovalAutoEdit_WorkspaceURIsAndForceApprovalGuards(t *testing.T) {
 	disallowed := []string{
 		"vault://../secret.txt",
 		"VAULT://..\\secret.txt",
-		"../outside.asterml",
+		"../outside.md",
 		"ask_user://prompt",
 		"https://example.com/file",
 		"http://localhost/test",

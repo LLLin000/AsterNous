@@ -65,7 +65,7 @@ func TestPendingApprovalHydrationAndClear(t *testing.T) {
 	store := NewChatStore()
 	store.HydratePending(&asternous.ApprovalReq{
 		InterruptID:  "int-42",
-		URI:          "vault://exp.asterml",
+		URI:          "vault://exp.md",
 		ExpectedHash: "abcdef1234567890",
 		DiffPreview:  "--- a\n+++ b\n-replicates: 3\n+replicates: 4\n",
 	})

@@ -260,7 +260,7 @@ func (s *Service) UpdateComponent(_ context.Context, req UpdateComponentReq) Res
 }
 
 // CommitDraftWidget promotes a session-scoped Chat DraftWidget into the formal
-// .asterml document via HarnessGate ONLY after explicit user confirmation (B4).
+// .md document via HarnessGate ONLY after explicit user confirmation (B4).
 func (s *Service) CommitDraftWidget(ctx context.Context, draftID string, expectedHash string) Response {
 	if s.modeLab() {
 		return blockedResp("commit_draft_widget", "MODE_BLOCKED", tx.ErrModeLabShield.Error(), "switch to Edit Mode before committing draft widgets to the formal document")

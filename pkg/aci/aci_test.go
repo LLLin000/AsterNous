@@ -17,7 +17,7 @@ import (
 func openTestService(t *testing.T, initial string, modeLab bool) (*Service, string, func() string) {
 	t.Helper()
 	vault := t.TempDir()
-	docPath := filepath.Join(vault, "exp.asterml")
+	docPath := filepath.Join(vault, "exp.md")
 	if err := os.WriteFile(docPath, []byte(initial), 0o644); err != nil {
 		t.Fatalf("write doc: %v", err)
 	}
@@ -129,7 +129,7 @@ func TestAll12ScientificACIActionsAndDraftCommit(t *testing.T) {
 	}
 
 	// 6. calculate_seeding (bound to plate via OperationTargetRef -> 27 non-blank wells)
-	// First check chat_draft does NOT touch disk .asterml!
+	// First check chat_draft does NOT touch disk .md!
 	beforeDisk := readDisk()
 	seed := svc.CalculateSeeding(ctx, CalculateSeedingReq{
 		Title:              "HUVEC Seeding",
@@ -146,7 +146,7 @@ func TestAll12ScientificACIActionsAndDraftCommit(t *testing.T) {
 		t.Fatalf("calculate_seeding draft failed: %+v", seed)
 	}
 	if readDisk() != beforeDisk {
-		t.Fatal("chat_draft seeding unexpectedly mutated formal .asterml")
+		t.Fatal("chat_draft seeding unexpectedly mutated formal .md")
 	}
 
 	// Recompute draft widget (0 LLM calls) and verify formal doc still untouched.
@@ -155,7 +155,7 @@ func TestAll12ScientificACIActionsAndDraftCommit(t *testing.T) {
 		t.Fatalf("RecomputeDraftWidget failed: %v", err)
 	}
 	if readDisk() != beforeDisk {
-		t.Fatal("RecomputeDraftWidget unexpectedly mutated formal .asterml")
+		t.Fatal("RecomputeDraftWidget unexpectedly mutated formal .md")
 	}
 
 	// Explicit commit of draft widget -> writes calculator@1 to formal doc!
@@ -164,7 +164,7 @@ func TestAll12ScientificACIActionsAndDraftCommit(t *testing.T) {
 		t.Fatalf("CommitDraftWidget failed: %+v (err=%+v)", cResp, cResp.Error)
 	}
 	if readDisk() == beforeDisk {
-		t.Fatal("CommitDraftWidget did not persist to formal .asterml")
+		t.Fatal("CommitDraftWidget did not persist to formal .md")
 	}
 
 	// 7. prepare_solution (1:N + C1V1 with μL normalization)

@@ -229,7 +229,7 @@ func TestAudit106_P0_2_SessionManagerPreservesHostHooks(t *testing.T) {
 	var refHits, mediaHits atomic.Int32
 	directStore.Hooks.OnQueryReferences = func(scope, query string) []ReferenceCandidate {
 		refHits.Add(1)
-		return []ReferenceCandidate{{Kind: "vault", Label: "demo.asterml", URI: "vault://demo.asterml"}}
+		return []ReferenceCandidate{{Kind: "vault", Label: "demo.md", URI: "vault://demo.md"}}
 	}
 	directStore.Hooks.OnOpenMediaArtifact = func(path string) {
 		mediaHits.Add(1)

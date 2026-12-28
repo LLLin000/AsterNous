@@ -41,8 +41,8 @@ func makeTestPNG(t *testing.T, w, h int) []byte {
 	return buf.Bytes()
 }
 
-// 1. Pillar 1: SessionManager background lifecycle, AggregateAttention priority,
-//    MarkSessionRead, CloseTab keeping running stream/approval alive, RenderSessionTabBar.
+//  1. Pillar 1: SessionManager background lifecycle, AggregateAttention priority,
+//     MarkSessionRead, CloseTab keeping running stream/approval alive, RenderSessionTabBar.
 func TestHarnessInfra_1_SessionManagerBackgroundAndAttention(t *testing.T) {
 	vault := t.TempDir()
 	mgr := NewSessionManager(ControllerConfig{
@@ -159,9 +159,9 @@ func TestHarnessInfra_1_SessionManagerBackgroundAndAttention(t *testing.T) {
 	assertNoUntracked(t, "RenderSessionTabBar", tt)
 }
 
-// 2. Pillar 2: Live EntryID branch/rewind, Rename/Delete/Search/ListBranches,
-//    LoadEntries reminder stripping + diff/usage/ask_user/cancel/subagent restore,
-//    cross-session telemetry isolation, and /clear, /compact <focus>, /rename, /delete, /copy, /export.
+//  2. Pillar 2: Live EntryID branch/rewind, Rename/Delete/Search/ListBranches,
+//     LoadEntries reminder stripping + diff/usage/ask_user/cancel/subagent restore,
+//     cross-session telemetry isolation, and /clear, /compact <focus>, /rename, /delete, /copy, /export.
 func TestHarnessInfra_2_SessionPolishReloadFidelityAndSlash(t *testing.T) {
 	vault := t.TempDir()
 	sid1 := "sess-reload-1"
@@ -464,7 +464,8 @@ func TestHarnessInfra_2_SessionPolishReloadFidelityAndSlash(t *testing.T) {
 }
 
 // 3 & 4. Pillars 3 & 4: Active Page Context Pill (desktop & mobile, detach/re-attach),
-//        URI-native @ reference picker, per-draft token map materialization, and Safe Attachment Chips.
+//
+//	URI-native @ reference picker, per-draft token map materialization, and Safe Attachment Chips.
 func TestHarnessInfra_3_4_PageContextAtRefsAndSafeAttachments(t *testing.T) {
 	store := NewChatStore()
 	store.SetActivePageContext(runtime.ActivePageContext{
@@ -576,6 +577,15 @@ func TestHarnessInfra_3_4_PageContextAtRefsAndSafeAttachments(t *testing.T) {
 	if sc, q := ParseAtMentionQuery("@cal:周三"); sc != "calendar" || q != "周三" {
 		t.Fatalf("ParseAtMentionQuery(@cal:周三) = (%q, %q)", sc, q)
 	}
+	if sc, q := ParseAtMentionQuery("@paper:GelMA"); sc != "paper" || q != "GelMA" {
+		t.Fatalf("ParseAtMentionQuery(@paper:GelMA) = (%q, %q)", sc, q)
+	}
+	if sc, q := ParseAtMentionQuery("@文献:水凝胶"); sc != "paper" || q != "水凝胶" {
+		t.Fatalf("ParseAtMentionQuery(@文献:水凝胶) = (%q, %q)", sc, q)
+	}
+	if got := refKindGroupTitleZH("paper"); got != "文献" {
+		t.Fatalf("refKindGroupTitleZH(paper) = %q, want 文献", got)
+	}
 	roles, refs := QueryAtReferences(store, cb, "@cage:C-04")
 	if len(roles) != 0 || len(refs) != 1 || refs[0].URI != "vivarium://cage/C-04" {
 		t.Fatalf("unexpected scoped @cage query result: roles=%+v refs=%+v", roles, refs)
@@ -594,8 +604,9 @@ func TestHarnessInfra_3_4_PageContextAtRefsAndSafeAttachments(t *testing.T) {
 }
 
 // 5 & 6. Pillars 5 & 6: Prompt history ↑/↓, drafts persistence, Steer/Queue drain & recall,
-//        mobile "排队", calm context.Canceled (never StatusFailed/ErrorBanner), EventRetry HUD,
-//        4-level combined [深度环 | 模型名 ▾] chip, Alma Context Ring popover, telemetry CostUSD/TPS.
+//
+//	mobile "排队", calm context.Canceled (never StatusFailed/ErrorBanner), EventRetry HUD,
+//	4-level combined [深度环 | 模型名 ▾] chip, Alma Context Ring popover, telemetry CostUSD/TPS.
 func TestHarnessInfra_5_6_HistorySteerCancelRetryAndTelemetry(t *testing.T) {
 	store := NewChatStore()
 	store.DraftStoragePath = filepath.Join(t.TempDir(), "drafts.json")
@@ -713,8 +724,8 @@ func TestHarnessInfra_5_6_HistorySteerCancelRetryAndTelemetry(t *testing.T) {
 	assertNoUntracked(t, "composer telemetry & mobile queue", tt)
 }
 
-// 7. Pillar 7: Subagent live streaming capsule, plain Chinese title (never raw sub-N),
-//    expanded card with CancelSubagent, and in-place breadcrumb drill-down (never aborts on return).
+//  7. Pillar 7: Subagent live streaming capsule, plain Chinese title (never raw sub-N),
+//     expanded card with CancelSubagent, and in-place breadcrumb drill-down (never aborts on return).
 func TestHarnessInfra_7_SubagentCapsuleAndBreadcrumbDrillDown(t *testing.T) {
 	store := NewChatStore()
 	var cancelledID string

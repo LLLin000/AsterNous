@@ -117,6 +117,8 @@ func ParseAtMentionQuery(raw string) (scope, query string) {
 			return "krt", rest
 		case "ledger":
 			return "ledger", rest
+		case "paper", "papers", "文献":
+			return "paper", rest
 		}
 	}
 	return "", trimmed
@@ -225,6 +227,8 @@ func refKindGroupTitleZH(kind string) string {
 		return "关键资源表"
 	case "ledger":
 		return "本次设计摘要"
+	case "paper", "papers":
+		return "文献"
 	default:
 		return "工作区对象"
 	}
@@ -248,6 +252,8 @@ func refKindIcon(kind string) *ui.SVG {
 		return lucide.Table2()
 	case "ledger":
 		return lucide.Bookmark()
+	case "paper", "papers":
+		return lucide.BookOpen()
 	default:
 		return lucide.AtSign()
 	}

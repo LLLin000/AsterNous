@@ -12,6 +12,57 @@ import (
 	"github.com/LLLin000/AsterNous/pkg/model"
 )
 
+// RoleModelBindings stores explicit user-assigned model IDs for each semantic role.
+// Struct (rather than map) keeps SettingsState comparable and safe to copy by value.
+type RoleModelBindings struct {
+	Default   string `json:"default,omitempty"`
+	Fast      string `json:"fast,omitempty"`
+	Deep      string `json:"deep,omitempty"`
+	Research  string `json:"research,omitempty"`
+	Translate string `json:"translate,omitempty"`
+	OCR       string `json:"ocr,omitempty"`
+}
+
+// Get returns the explicitly bound model ID for role, or "" when using auto-recommend.
+func (b RoleModelBindings) Get(role string) string {
+	switch strings.ToLower(strings.TrimSpace(role)) {
+	case "default":
+		return strings.TrimSpace(b.Default)
+	case "fast":
+		return strings.TrimSpace(b.Fast)
+	case "deep":
+		return strings.TrimSpace(b.Deep)
+	case "research":
+		return strings.TrimSpace(b.Research)
+	case "translate":
+		return strings.TrimSpace(b.Translate)
+	case "ocr", "vision":
+		return strings.TrimSpace(b.OCR)
+	default:
+		return ""
+	}
+}
+
+// With returns a copy of b with role bound to modelID (empty string clears override).
+func (b RoleModelBindings) With(role, modelID string) RoleModelBindings {
+	id := strings.TrimSpace(modelID)
+	switch strings.ToLower(strings.TrimSpace(role)) {
+	case "default":
+		b.Default = id
+	case "fast":
+		b.Fast = id
+	case "deep":
+		b.Deep = id
+	case "research":
+		b.Research = id
+	case "translate":
+		b.Translate = id
+	case "ocr", "vision":
+		b.OCR = id
+	}
+	return b
+}
+
 // SettingsState holds persisted UI & harness configuration. Raw API keys are
 // write-only: once saved they are cleared from draft inputs and never echoed.
 type SettingsState struct {
@@ -19,6 +70,7 @@ type SettingsState struct {
 	BaseURL        string
 	ModelID        string
 	FailoverModel  string
+	RoleModels     RoleModelBindings `json:"role_models,omitempty"`
 	APIKeySet      bool
 	APIKeyMasked   string
 	SearchProvider string // "exa" | "duckduckgo"

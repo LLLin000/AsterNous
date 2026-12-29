@@ -346,6 +346,20 @@ var builtinNativeFenceSpecs = []CardHelpSpec{
 			"Treated,C2,0.415\n" +
 			"```",
 	},
+	{
+		Kind:           "mermaid",
+		Aliases:        []string{"mmd", "sankey", "radar"},
+		Fence:          "mermaid",
+		Purpose:        "Native GPU Mermaid (22+ kinds; non-quantitative XC-2026-007, else workflow_dag/qc_gate).",
+		RequiredFields: []string{"valid header + body across flowchart, sequence, state, gantt, pie, mindmap, class, er, timeline, xychart-beta, quadrantChart, gitGraph, sankey-beta, radar-beta, treemap-beta, journey, kanban, block-beta, architecture-beta, packet-beta, C4*, requirementDiagram (check via act mermaid.validate)"},
+		OptionalFields: []string{"theme (light|warm|dark|oled)", "container_width (auto-flips LR/RL->TD below 540px)"},
+		CardActions:    []string{"悬停路径高亮", "缩放/重置", "自动适配↔锁定横向", "复制 SVG/PNG", "源码/图形 toggle", "插入笔记"},
+		Template: "```mermaid\n" +
+			"flowchart LR\n" +
+			"  A[\"样本接收\"] --> B[\"质控筛选\"]\n" +
+			"  B --> C[\"上机检测\"]\n" +
+			"```",
+	},
 }
 
 func lookupCardSpec(kind string) (CardHelpSpec, bool) {
@@ -517,7 +531,7 @@ func RenderHelpURI(uri string) (string, error) {
 		return marshalHelpJSON(map[string]any{
 			"uri": "help://",
 			"topics": []map[string]string{
-				{"uri": "help://cards", "desc": "Index of 10 native ```asterlab visual cards + svg/diff/csv"},
+				{"uri": "help://cards", "desc": "Index of 11 native ```asterlab visual cards + svg/diff/csv/mermaid"},
 				{"uri": "help://cards/<kind>", "desc": "Exact YAML template, fields, and actions for one card kind"},
 				{"uri": "help://actions", "desc": "Index of act() domains and verbs"},
 				{"uri": "help://actions/<domain>", "desc": "Exact act() targets, params, and write tiers for one domain"},

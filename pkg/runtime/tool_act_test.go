@@ -266,8 +266,8 @@ func TestReadTool_HelpActionsProgressiveDisclosure(t *testing.T) {
 	if err := json.Unmarshal([]byte(allJSON), &overview); err != nil {
 		t.Fatalf("unmarshal help://actions: %v", err)
 	}
-	if overview.TotalActions < 60 || len(overview.Domains) != 10 {
-		t.Fatalf("expected >=60 actions across 10 domains, got %d across %d", overview.TotalActions, len(overview.Domains))
+	if overview.TotalActions < 60 || len(overview.Domains) != 11 {
+		t.Fatalf("expected >=60 actions across 11 domains (incl. mermaid), got %d across %d", overview.TotalActions, len(overview.Domains))
 	}
 
 	// 2. Domain detail: read("help://actions/vivarium")

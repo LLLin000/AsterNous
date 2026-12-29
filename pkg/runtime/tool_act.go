@@ -622,6 +622,22 @@ func buildDefaultActionRegistry() *ActionRegistry {
 			TargetHint:  "cfg://settings or cfg://key/<name>",
 			ParamsHint:  "key, value (secret keys/API tokens are always rejected)",
 		},
+		// --- mermaid (2 in-process actions; XC-2026-007 non-quantitative) ---
+		{
+			Action:      "mermaid.validate",
+			Domain:      "mermaid",
+			Description: "In-process 30us syntax/layout check for all 22+ Mermaid diagram kinds (flowchart, sequenceDiagram, stateDiagram-v2, gantt, pie, mindmap, classDiagram, erDiagram, timeline, xychart-beta, quadrantChart, gitGraph, sankey-beta, radar-beta, treemap-beta, journey, kanban, block-beta, architecture-beta, packet-beta, C4*, requirementDiagram). XC-2026-007: use Mermaid for static/conceptual diagrams & CONSORT flows; use workflow_dag/qc_gate for executable steps/QC blocking; never disguise Mermaid as quantitative statistics.",
+			WriteTier:   WriteTierAuto,
+			ParamsHint:  "source (required), container_width (e.g. 360 drawer / 402 mobile), auto_direction (bool), direction_breakpoint (default 540), max_nodes (<=400), max_edges (<=1200), include_svg (bool)",
+		},
+		{
+			Action:      "mermaid.render",
+			Domain:      "mermaid",
+			Description: "Compile, validate, and render a sanitized XSS-free pure-vector SVG from Mermaid source; optionally export .svg into vault assets/. XC-2026-007: non-quantitative illustration only (never cite Mermaid text/charts as measured quantitative results).",
+			WriteTier:   WriteTierAuto,
+			TargetHint:  "optional vault://assets/<name>.svg",
+			ParamsHint:  "source (required), theme (light|warm|dark|oled), container_width, auto_direction, direction_breakpoint, show_dot_grid (bool), include_background (bool), export_path (relative .svg; bare filename -> assets/)",
+		},
 	}
 
 	reg := &ActionRegistry{
@@ -780,10 +796,10 @@ func renderHelpActionsURI(uri string) (string, error) {
 func actToolInfo() *schema.ToolInfo {
 	return &schema.ToolInfo{
 		Name: "act",
-		Desc: `Execute a domain-scoped application control action across AsterLab (vivarium.*, pantry.*, calendar.*, gallery.*, krt.*, timer.*, run.*, vault.*, ui.*, cfg.*). Call read("help://actions") or read("help://actions/<domain>") for exact actions, targets, and params. Daily workspace actions execute directly under default ApprovalAutoEdit; irreversible/destructive actions (vault.seal, run.unblind, vault.delete, pantry.delete, pantry.box_delete, vivarium.delete, vivarium.attrition) ALWAYS require explicit approval.`,
+		Desc: `Execute a domain-scoped application control action across AsterLab (vivarium.*, pantry.*, calendar.*, gallery.*, krt.*, timer.*, run.*, vault.*, ui.*, cfg.*, mermaid.*). Call read("help://actions") or read("help://actions/<domain>") for exact actions, targets, and params. mermaid.validate / mermaid.render run in-process for all 22+ Mermaid kinds (XC-2026-007: static/conceptual diagrams & CONSORT flows only; use workflow_dag/qc_gate for executable steps/QC gates; never disguise Mermaid as quantitative stats). Daily workspace actions execute directly under default ApprovalAutoEdit; irreversible/destructive actions (vault.seal, run.unblind, vault.delete, pantry.delete, pantry.box_delete, vivarium.delete, vivarium.attrition) ALWAYS require explicit approval.`,
 		ParamsOneOf: schema.NewParamsOneOfByParams(map[string]*schema.ParameterInfo{
-			"action": {Type: schema.String, Required: true, Desc: "Namespaced action verb <domain>.<verb>, e.g. vivarium.weigh, pantry.dispense, calendar.reschedule, timer.start, ui.open"},
-			"target": {Type: schema.String, Desc: "Optional workspace URI target (e.g. vivarium://cage/C-104, pantry://item/PN-012, pantry://box/B-01/slots/A1..A6, vault://exp.md)"},
+			"action": {Type: schema.String, Required: true, Desc: "Namespaced action verb <domain>.<verb>, e.g. vivarium.weigh, pantry.dispense, calendar.reschedule, timer.start, ui.open, mermaid.validate, mermaid.render"},
+			"target": {Type: schema.String, Desc: "Optional workspace URI target (e.g. vivarium://cage/C-104, pantry://item/PN-012, pantry://box/B-01/slots/A1..A6, vault://exp.md, vault://assets/diagram.svg)"},
 			"params": {Type: schema.Object, Desc: "Optional domain-specific parameters object for the action"},
 		}),
 	}
@@ -798,6 +814,13 @@ type actToolArgs struct {
 // buildActTool constructs the 6th unified primitive `act(action, target, params)`
 // backed by host.WorkspaceActionHost and governed by DefaultActionRegistry().
 func buildActTool(ws host.WorkspaceHost) LoopTool {
+	return buildActToolWithVault(ws, "")
+}
+
+// buildActToolWithVault constructs `act(action, target, params)` with an optional
+// vaultRoot so in-process `mermaid.render` can export sanitized SVG files into
+// `<vaultRoot>/assets/` even when no WorkspaceActionHost is attached.
+func buildActToolWithVault(ws host.WorkspaceHost, vaultRoot string) LoopTool {
 	reg := DefaultActionRegistry()
 	return LoopTool{
 		Name:       "act",
@@ -827,6 +850,24 @@ func buildActTool(ws host.WorkspaceHost) LoopTool {
 					}
 					return nil, codedErr("INVALID_URI", err.Error(), hint)
 				}
+			}
+
+			if spec.Domain == "mermaid" {
+				outJSON, merr := runMermaidAct(spec, target, req.Params, vaultRoot)
+				if merr != nil {
+					return nil, merr
+				}
+				effectiveURI := target
+				if effectiveURI == "" {
+					effectiveURI = "act://" + spec.Action
+				}
+				return &PendingWrite{
+					ToolName:      "act",
+					CallID:        callID,
+					ArgsJSON:      argsJSON,
+					URI:           effectiveURI,
+					BlockedOutput: outJSON,
+				}, nil
 			}
 
 			if spec.Action == "cfg.set" {

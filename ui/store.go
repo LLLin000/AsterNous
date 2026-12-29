@@ -391,6 +391,7 @@ type ChatStore struct {
 	OnInsertAsterML        func(string)
 	OnInsertAsterMLChecked func(string) bool
 	OnTestConnection       func(SettingsState)
+	OnSettingsMutated      func(SettingsState)
 	OnPatchScene           func(sceneID, inputID string, value float64) (string, error)
 	OnPatchSceneState      func(sceneID, stateID string, value any) (string, error)
 	OnMutateScene          func(sceneID, snapshotJSON string) error

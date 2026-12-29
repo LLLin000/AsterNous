@@ -168,7 +168,7 @@ func buildUnifiedTools(h *ScientificHarness, cfg HarnessConfig, effectiveHost *h
 			},
 		},
 		buildUnifiedEditTool(h, editTool, editInfo, cfg),
-		buildActTool(effectiveHost.Workspace),
+		buildActToolWithVault(effectiveHost.Workspace, cfg.VaultRoot),
 		buildEvalTool(cfg),
 		buildDelegateTool(h, cfg, readTool, readInfo),
 		buildAskUserTool(cfg.AskUserHandler, onAskConfirmed),

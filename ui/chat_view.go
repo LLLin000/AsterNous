@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/LLLin000/AsterCore/mermaid"
 	"github.com/LLLin000/AsterCore/vizui/chatfence"
 	"github.com/LLLin000/AsterUI/agent"
 	"github.com/LLLin000/AsterUI/components"
@@ -45,6 +46,9 @@ type ChatCallbacks struct {
 	OnInsertAsterML        func(asterml string)
 	OnInsertAsterMLChecked func(asterml string) bool
 	OnZoomSVG              func(svgSource string)
+	OnExpandMermaid        func(sg *mermaid.SceneGraph, pal mermaid.Palette, source string)
+	OnToast                func(message string)
+	MermaidContainerWidth  float32
 	OnAct                  func(action, targetURI string, params map[string]any)
 	LoadImage              func(url string) (ui.ImageSource, error)
 	ScrollOffset           *ui.Signal[float32]
@@ -96,6 +100,41 @@ func RenderChat(store *ChatStore, cb ChatCallbacks) ui.Element {
 			return loadLocalMarkdownImage(store.VaultRoot, rawURL)
 		}
 	}
+	insertFn := cb.OnInsertAsterML
+	if insertFn == nil && store != nil {
+		insertFn = store.OnInsertAsterML
+	}
+	mermaidAssetsDir := ""
+	if store != nil && strings.TrimSpace(store.VaultRoot) != "" {
+		mermaidAssetsDir = filepath.Join(store.VaultRoot, "assets")
+	}
+	var insertMermaid func(string)
+	if insertFn != nil {
+		insertMermaid = func(md string) {
+			if store != nil && !store.CanInsertIntoActiveNote() {
+				return
+			}
+			insertFn(md)
+		}
+	}
+	var insertMermaidChecked func(string) bool
+	if insertChecked != nil {
+		insertMermaidChecked = func(md string) bool {
+			if store != nil && !store.CanInsertIntoActiveNote() {
+				return false
+			}
+			return insertChecked(md)
+		}
+	}
+	expandMermaid := cb.OnExpandMermaid
+	if expandMermaid == nil && cb.OnZoomSVG != nil {
+		zoomSVG := cb.OnZoomSVG
+		expandMermaid = func(sg *mermaid.SceneGraph, pal mermaid.Palette, _ string) {
+			if sg != nil {
+				zoomSVG(sg.ToSVG(pal))
+			}
+		}
+	}
 	mdOpts := chatfence.Apply(&markdown.Options{
 		Theme: &markdown.Theme{
 			TableBorder:      tok.Line1,
@@ -140,14 +179,21 @@ func RenderChat(store *ChatStore, cb ChatCallbacks) ui.Element {
 			if store != nil && !store.CanInsertIntoActiveNote() {
 				return
 			}
-			if cb.OnInsertAsterML != nil {
-				cb.OnInsertAsterML(md)
+			if insertFn != nil {
+				insertFn(md)
 			}
 		},
 		OnInsertAsterMLChecked: insertChecked,
 		OnZoomSVG:              cb.OnZoomSVG,
 		OnAct:                  cb.OnAct,
 		LoadImage:              imgLoader,
+		MermaidAssetsDir:       mermaidAssetsDir,
+		MermaidShowDotGrid:     true,
+		MermaidContainerWidth:  cb.MermaidContainerWidth,
+		OnExpandMermaid:        expandMermaid,
+		OnInsertMermaid:        insertMermaid,
+		OnInsertMermaidChecked: insertMermaidChecked,
+		OnToast:                cb.OnToast,
 		OnOpenLink: func(dest string) {
 			if cb.OnOpenCitation != nil {
 				cb.OnOpenCitation(agent.CitationItem{

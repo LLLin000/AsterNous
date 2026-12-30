@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/LLLin000/AsterUI/agent"
@@ -88,8 +89,9 @@ type ManagedSession struct {
 // SessionManager coordinates multiple isolated AsterNous sessions with Alma-style
 // tab strip ergonomics and non-destructive background streaming/approval lifecycle.
 type SessionManager struct {
-	mu          sync.Mutex
-	baseCfg     ControllerConfig
+	mu      sync.Mutex
+	uiCtx   atomic.Pointer[ui.Context]
+	baseCfg ControllerConfig
 	maxTabs     int
 	nextSeq     int
 	sessions    map[string]*ManagedSession
@@ -174,6 +176,7 @@ func (m *SessionManager) AttachExistingSession(sessionID string, store *ChatStor
 	tabs := append([]string(nil), m.openOrder...)
 	m.mu.Unlock()
 
+	m.captureUIContext()
 	m.postUI(func() {
 		m.OpenTabIDs.Set(tabs)
 		m.ActiveID.Set(sid)
@@ -181,6 +184,15 @@ func (m *SessionManager) AttachExistingSession(sessionID string, store *ChatStor
 		m.Version.Set(m.Version.Peek() + 1)
 	})
 	return ms
+}
+
+func (m *SessionManager) captureUIContext() {
+	if m == nil {
+		return
+	}
+	if c := tryCurrentUIContext(); c != nil {
+		m.uiCtx.Store(c)
+	}
 }
 
 func (m *SessionManager) postUI(fn func()) {
@@ -191,7 +203,7 @@ func (m *SessionManager) postUI(fn func()) {
 		m.baseCfg.PostFn(fn)
 		return
 	}
-	if c := tryCurrentUIContext(); c != nil {
+	if c := m.uiCtx.Load(); c != nil {
 		c.Post(fn)
 		return
 	}
@@ -251,6 +263,9 @@ func (m *SessionManager) wireSessionHooks(ms *ManagedSession) {
 func (m *SessionManager) createSessionLocked(sid, customTitle string) *ManagedSession {
 	cfg := m.baseCfg
 	cfg.SessionID = sid
+	if cfg.PostFn == nil {
+		cfg.PostFn = m.postUI
+	}
 
 	st := NewChatStore()
 	st.initializing = true
@@ -468,6 +483,7 @@ func (m *SessionManager) NewSessionTab(title ...string) *ManagedSession {
 	tabs := append([]string(nil), m.openOrder...)
 	m.mu.Unlock()
 
+	m.captureUIContext()
 	m.postUI(func() {
 		m.OpenTabIDs.Set(tabs)
 		m.ActiveID.Set(sid)
@@ -924,6 +940,7 @@ func (m *SessionManager) CloseAll() error {
 	if m == nil {
 		return nil
 	}
+	m.uiCtx.Store(nil)
 	m.mu.Lock()
 	list := make([]*ManagedSession, 0, len(m.sessions))
 	for _, ms := range m.sessions {
@@ -947,6 +964,7 @@ func RenderSessionTabBar(tok tokens.Tokens, mgr *SessionManager, cb ChatCallback
 	if mgr == nil {
 		return ui.Box()
 	}
+	mgr.captureUIContext()
 	return ui.Column().Style(
 		s.Width(s.Fill),
 		s.NoShrink(true),
@@ -1073,10 +1091,35 @@ func clearManagedSession(mgr *SessionManager, ms *ManagedSession) {
 	}
 	store := ms.Store
 	sid := ms.ID
+	if mgr != nil {
+		mgr.captureUIContext()
+	}
+	var uiCtx *ui.Context
+	if mgr == nil {
+		uiCtx = tryCurrentUIContext()
+	}
+	post := func(fn func()) {
+		if fn == nil {
+			return
+		}
+		if mgr != nil {
+			mgr.postUI(fn)
+			return
+		}
+		if store.PostFn != nil {
+			store.PostFn(fn)
+			return
+		}
+		if uiCtx != nil {
+			uiCtx.Post(fn)
+			return
+		}
+		fn()
+	}
 	if store.Hooks.OnClearHistory != nil {
 		go func() {
 			err := store.Hooks.OnClearHistory()
-			store.MarshalUI(func() {
+			post(func() {
 				if err != nil {
 					store.SetLastError("CLEAR", err.Error())
 					return
@@ -1095,7 +1138,7 @@ func clearManagedSession(mgr *SessionManager, ms *ManagedSession) {
 		ctrl := ms.Controller
 		go func() {
 			err := ctrl.ClearHistory(context.Background())
-			store.MarshalUI(func() {
+			post(func() {
 				if err != nil {
 					store.SetLastError("CLEAR", err.Error())
 					return

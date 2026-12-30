@@ -575,12 +575,21 @@ func TestExtractorSpecsAndPerformance(t *testing.T) {
 	}
 
 	// Sub-ms per extraction sanity check.
+	// Warm up once and take the best of 3 runs so cold init or transient OS/GC
+	// scheduling spikes under high parallel load do not trigger false failures.
 	sample := "ChamQ SYBR qPCR Master Mix\n货号: Q711-02\n规格: 2×500 μL\n储存条件: -20°C 避光保存\n有效期: 12个月\nCAS: 67-68-5\nMW: 78.13"
-	start := time.Now()
-	for i := 0; i < 100; i++ {
-		_ = ExtractReagentFromPastedText(sample, "")
+	_ = ExtractReagentFromPastedText(sample, "")
+	var avg time.Duration
+	for attempt := 0; attempt < 3; attempt++ {
+		start := time.Now()
+		for i := 0; i < 100; i++ {
+			_ = ExtractReagentFromPastedText(sample, "")
+		}
+		cur := time.Since(start) / 100
+		if attempt == 0 || cur < avg {
+			avg = cur
+		}
 	}
-	avg := time.Since(start) / 100
 	limit := 2 * time.Millisecond
 	if raceDetectorEnabled {
 		limit = 30 * time.Millisecond

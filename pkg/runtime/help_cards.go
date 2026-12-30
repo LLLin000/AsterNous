@@ -362,12 +362,109 @@ var builtinNativeFenceSpecs = []CardHelpSpec{
 	},
 }
 
+// builtinMinimalBlockSpecs documents XC-2026-013 minimal notebook YAML blocks
+// served via help://cards/<kind> without bloating the 1-screen help://cards index.
+var builtinMinimalBlockSpecs = []CardHelpSpec{
+	{
+		Kind:           "centrifuge",
+		Aliases:        []string{"rcf", "rpm"},
+		Fence:          "asterlab",
+		Purpose:        "Minimal SC-15 bidirectional RPM <-> ×g block (zero formula/result_unit boilerplate).",
+		RequiredFields: []string{"kind: calculator", "id", "schema: 1", "mode: centrifuge", "rotor (f45|a462|fa45|a2mtp) or r_mm", "rcf OR rpm"},
+		OptionalFields: []string{"title", "temp_c", "duration_min", "max_rotor_rpm", "max_rotor_rcf"},
+		CardActions:    []string{"插入笔记"},
+		Template: "```asterlab\n" +
+			"id: cent-min-1\n" +
+			"kind: calculator\n" +
+			"schema: 1\n" +
+			"mode: centrifuge\n" +
+			"rotor: f45\n" +
+			"rcf: 12000\n" +
+			"temp_c: 4\n" +
+			"duration_min: 15\n" +
+			"```",
+	},
+	{
+		Kind:           "molarity",
+		Aliases:        []string{"molar_prep"},
+		Fence:          "asterlab",
+		Purpose:        "Minimal SC-16 molar/mass-volume block (mode inferred from filled target field).",
+		RequiredFields: []string{"kind: calculator", "id", "schema: 1", "mode: molarity", "solute (NaCl|Tris|BSA|EtOH) or mw", "vol_ml", "one of conc_mm|mass_mg|percent_wv|conc_mg_ml"},
+		OptionalFields: []string{"title", "purity_pct", "salt_factor", "density_g_ml"},
+		CardActions:    []string{"插入笔记"},
+		Template: "```asterlab\n" +
+			"id: mol-min-1\n" +
+			"kind: calculator\n" +
+			"schema: 1\n" +
+			"mode: molarity\n" +
+			"solute: NaCl\n" +
+			"vol_ml: 500\n" +
+			"conc_mm: 150\n" +
+			"```",
+	},
+	{
+		Kind:           "group_mastermix",
+		Aliases:        []string{"mm"},
+		Fence:          "asterlab",
+		Purpose:        "Minimal SC-12 pooled Master Mix block (comp_mode inferred from unit/role; single source of truth).",
+		RequiredFields: []string{"kind: calculator", "id", "schema: 1", "mode: group_mastermix", "reaction_count (or plate_ref)", "reaction_vol_ul", "components"},
+		OptionalFields: []string{"title", "overage_pct (default 10)"},
+		CardActions:    []string{"插入笔记"},
+		Template: "```asterlab\n" +
+			"id: mm-min-1\n" +
+			"kind: calculator\n" +
+			"schema: 1\n" +
+			"mode: group_mastermix\n" +
+			"reaction_count: 16\n" +
+			"reaction_vol_ul: 20\n" +
+			"overage_pct: 10\n" +
+			"components:\n" +
+			"  - {name: 2X SYBR Mix, stock: 2, target: 1, unit: X}\n" +
+			"  - {name: RNase-free Water, role: water}\n" +
+			"```",
+	},
+	{
+		Kind:           "reagent_budget",
+		Aliases:        []string{"budget"},
+		Fence:          "asterlab",
+		Purpose:        "Minimal SC-17 stock sufficiency table (default columns auto-injected; stock_unit preserved).",
+		RequiredFields: []string{"kind: data_table", "id", "schema: 1", "schema_id: reagent_budget", "rows"},
+		OptionalFields: []string{"title"},
+		CardActions:    []string{"插入笔记"},
+		Template: "```asterlab\n" +
+			"id: bud-min-1\n" +
+			"kind: data_table\n" +
+			"schema: 1\n" +
+			"schema_id: reagent_budget\n" +
+			"rows:\n" +
+			"  - {name: PBS, required_qty: 50, unit: mL, available_stock: 0.25, stock_unit: L}\n" +
+			"```",
+	},
+	{
+		Kind:           "aliquot_transfer",
+		Aliases:        []string{"aliquot"},
+		Fence:          "asterlab",
+		Purpose:        "Minimal SC-19 1->N aliquot transfer table (default columns auto-injected; dest_count derived from dest_ids).",
+		RequiredFields: []string{"kind: data_table", "id", "schema: 1", "schema_id: aliquot_transfer", "rows"},
+		OptionalFields: []string{"title", "source_ref"},
+		CardActions:    []string{"插入笔记"},
+		Template: "```asterlab\n" +
+			"id: aliq-min-1\n" +
+			"kind: data_table\n" +
+			"schema: 1\n" +
+			"schema_id: aliquot_transfer\n" +
+			"rows:\n" +
+			"  - {source_id: Lysate-WT-1, stock_vol_ul: 300, dead_vol_ul: 15, aliquot_vol_ul: 80, dest_ids: [WT-A, WT-B, WT-C]}\n" +
+			"```",
+	},
+}
+
 func lookupCardSpec(kind string) (CardHelpSpec, bool) {
 	q := strings.ToLower(strings.TrimSpace(kind))
 	if q == "" {
 		return CardHelpSpec{}, false
 	}
-	for _, list := range [][]CardHelpSpec{builtinCardSpecs, builtinNativeFenceSpecs} {
+	for _, list := range [][]CardHelpSpec{builtinCardSpecs, builtinNativeFenceSpecs, builtinMinimalBlockSpecs} {
 		for _, sp := range list {
 			if sp.Kind == q {
 				return sp, true

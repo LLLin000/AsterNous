@@ -231,6 +231,18 @@ func condenseResultForModel(action string, raw any) any {
 		}
 		return out
 
+	case "centrifuge", "reagent_budget", "aliquot_transfer":
+		return m
+	case "group_mastermix":
+		return map[string]any{
+			"reaction_count":      m["reaction_count"],
+			"reaction_vol_ul":     m["reaction_vol_ul"],
+			"overage_pct":         m["overage_pct"],
+			"master_mix_per_well": m["master_mix_per_well"],
+			"master_mix_total_ul": m["master_mix_total_ul"],
+			"low_volume_warn":     m["low_volume_warn"],
+			"component_count":     m["component_count"],
+		}
 	case "calculate_seeding":
 		out := map[string]any{
 			"target_wells": m["target_wells"],

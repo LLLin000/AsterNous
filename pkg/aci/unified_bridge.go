@@ -63,7 +63,8 @@ func (s *Service) PrepareAction(ctx context.Context, action, argsJSON string) (*
 		return nil, fmt.Errorf("ACI service is nil")
 	}
 	switch action {
-	case "prepare_solution", "calculate_seeding", "serial_dilution", "fit_standard_curve":
+	case "prepare_solution", "calculate_seeding", "serial_dilution", "fit_standard_curve",
+		"centrifuge", "group_mastermix", "reagent_budget", "aliquot_transfer":
 		var probe struct {
 			Commit bool `json:"commit"`
 		}
@@ -280,6 +281,42 @@ func (s *Service) runComputeInternal(ctx context.Context, action, argsJSON strin
 			req.Commit = false
 		}
 		return s.FitStandardCurve(ctx, req), nil
+	case "centrifuge":
+		var req CentrifugeReq
+		if err := json.Unmarshal([]byte(argsJSON), &req); err != nil {
+			return Response{}, err
+		}
+		if forceDraft {
+			req.Commit = false
+		}
+		return s.Centrifuge(ctx, req), nil
+	case "group_mastermix":
+		var req MasterMixReq
+		if err := json.Unmarshal([]byte(argsJSON), &req); err != nil {
+			return Response{}, err
+		}
+		if forceDraft {
+			req.Commit = false
+		}
+		return s.GroupMasterMix(ctx, req), nil
+	case "reagent_budget":
+		var req ReagentBudgetReq
+		if err := json.Unmarshal([]byte(argsJSON), &req); err != nil {
+			return Response{}, err
+		}
+		if forceDraft {
+			req.Commit = false
+		}
+		return s.ReagentBudget(ctx, req), nil
+	case "aliquot_transfer":
+		var req AliquotTransferReq
+		if err := json.Unmarshal([]byte(argsJSON), &req); err != nil {
+			return Response{}, err
+		}
+		if forceDraft {
+			req.Commit = false
+		}
+		return s.AliquotTransfer(ctx, req), nil
 	default:
 		return Response{}, fmt.Errorf("unsupported compute action %q", action)
 	}

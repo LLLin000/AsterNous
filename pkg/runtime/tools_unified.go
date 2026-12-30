@@ -194,6 +194,7 @@ func isLegacyComputeAlias(name string) bool {
 	switch strings.TrimSpace(name) {
 	case "create_plate", "assign_samples",
 		"prepare_solution", "serial_dilution", "calculate_seeding", "fit_standard_curve",
+		"centrifuge", "group_mastermix", "reagent_budget", "aliquot_transfer",
 		"analyze_readout":
 		return true
 	default:
@@ -232,7 +233,7 @@ func extractComputeAction(argsJSON string) (string, error) {
 	}
 	act := strings.TrimSpace(probe.Action)
 	if !isLegacyComputeAlias(act) {
-		return "", codedErr("INVALID_ARGS", fmt.Sprintf("unsupported compute action %q", act), "set action to one of: create_plate, assign_samples, prepare_solution, serial_dilution, calculate_seeding, fit_standard_curve, analyze_readout")
+		return "", codedErr("INVALID_ARGS", fmt.Sprintf("unsupported compute action %q", act), "set action to one of: create_plate, assign_samples, prepare_solution, serial_dilution, calculate_seeding, fit_standard_curve, centrifuge, group_mastermix, reagent_budget, aliquot_transfer, analyze_readout")
 	}
 	return act, nil
 }
@@ -240,9 +241,9 @@ func extractComputeAction(argsJSON string) (string, error) {
 func computeToolInfo() *schema.ToolInfo {
 	return &schema.ToolInfo{
 		Name: "compute",
-		Desc: "Unified typed scientific computation & plate layout primitive. Dispatches by required 'action': (1) create_plate (SC-01/07, commits via approval gate: title, format, topology, direction, edge_blank, groups), (2) assign_samples (SC-01/07, commits via approval gate: plate_id, group_id/group_name, wells, role, samples, replicates, pinned_wells), (3) prepare_solution (SC-11, Draft-first: mode=ratio_dilution|c1v1|mass_conc|molarity, ratio_denom, volume_per_target_ul, target_count, overage_pct, plate_id, target_scope, group_ids, stock_conc/unit, target_conc/unit, final_volume/unit, mw, commit), (4) serial_dilution (SC-13, Draft-first: top_concentration, concentration_unit, dilution_factor, steps, volume_per_well_ul, replicates_per_concentration, dead_volume_per_step_ul, include_zero, mode, commit), (5) calculate_seeding (SC-14, Draft-first: target_well_count/plate_id, target_cells_per_well, volume_per_well_ul, overage_pct, actual_stock_cells_per_ml, square_counts, dead_counts, dilution_factor, commit), (6) fit_standard_curve (SC-25, Draft-first: model=ols|wls_1_x|wls_1_x2|4pl, conc_unit, signal_label, standards, unknowns, commit), (7) analyze_readout (SC-24/26/28, read-only: kind=cck8|dose_response|qpcr|plate_heatmap, data_table_id, plate_id, value_column, control_group, blank_mode, blank_group, blank_value, sample_linkage, normalization_mode, target_gene, reference_gene, calibrator_sample, group, dose_unit, cells, dose_points).",
+		Desc: "Unified typed scientific computation & plate layout primitive. Dispatches by required 'action': (1) create_plate, (2) assign_samples, (3) prepare_solution (SC-11, Draft-first), (4) serial_dilution (SC-13, Draft-first), (5) calculate_seeding (SC-14, Draft-first), (6) fit_standard_curve (SC-25, Draft-first), (7) centrifuge (SC-15, Draft-first: rotor=f45|a462|fa45|a2mtp or r_mm, plus rcf OR rpm), (8) group_mastermix (SC-12, Draft-first: reaction_count/plate_id, reaction_vol_ul, overage_pct, components=[{name,stock,target,unit,role,exclude_from_mastermix}]), (9) reagent_budget (SC-17, Draft-first: items=[{name,required_qty,available_stock,unit,stock_unit,critical}]), (10) aliquot_transfer (SC-19, Draft-first: rows=[{source_id,stock_vol_ul,dead_vol_ul,aliquot_vol_ul,dest_ids}]), (11) analyze_readout (SC-24/26/28, read-only).",
 		ParamsOneOf: schema.NewParamsOneOfByParams(map[string]*schema.ParameterInfo{
-			"action":                       {Type: schema.String, Required: true, Desc: "One of: create_plate | assign_samples | prepare_solution | serial_dilution | calculate_seeding | fit_standard_curve | analyze_readout"},
+			"action":                       {Type: schema.String, Required: true, Desc: "create_plate | assign_samples | prepare_solution | serial_dilution | calculate_seeding | fit_standard_curve | centrifuge | group_mastermix | reagent_budget | aliquot_transfer | analyze_readout"},
 			"draft_id":                     {Type: schema.String, Desc: "Optional existing draft ID for in-place revision (prepare_solution/serial_dilution/calculate_seeding)"},
 			"title":                        {Type: schema.String, Desc: "Human-readable title"},
 			"step_id":                      {Type: schema.String, Desc: "Optional enclosing step ID"},
@@ -320,6 +321,17 @@ func computeToolInfo() *schema.ToolInfo {
 			"dose_unit":                    {Type: schema.String},
 			"cells":                        {Type: schema.Array, Desc: "analyze_readout: [{plate_id, group, sample_id, gene, value, status}]", ElemInfo: &schema.ParameterInfo{Type: schema.Object}},
 			"dose_points":                  {Type: schema.Array, Desc: "analyze_readout: [{dose, response, group, replicate, excluded}]", ElemInfo: &schema.ParameterInfo{Type: schema.Object}},
+			"rotor":                        {Type: schema.String, Desc: "centrifuge preset: f45 | a462 | fa45 | a2mtp"},
+			"r_mm":                         {Type: schema.Number, Desc: "centrifuge rotor radius (mm)"},
+			"rpm":                          {Type: schema.Number, Desc: "centrifuge speed (RPM)"},
+			"rcf":                          {Type: schema.Number, Desc: "centrifuge force (×g)"},
+			"temp_c":                       {Type: schema.Number, Desc: "centrifuge temperature (°C)"},
+			"duration_min":                 {Type: schema.Number, Desc: "centrifuge duration (min)"},
+			"reaction_count":               {Type: schema.Integer, Desc: "group_mastermix reaction count"},
+			"reaction_vol_ul":              {Type: schema.Number, Desc: "group_mastermix volume per reaction (uL)"},
+			"components":                   {Type: schema.Array, Desc: "group_mastermix: [{name, stock, target, unit, stock_unit, role, exclude_from_mastermix}]", ElemInfo: &schema.ParameterInfo{Type: schema.Object}},
+			"items":                        {Type: schema.Array, Desc: "reagent_budget: [{name, required_qty, available_stock, unit, stock_unit, critical}]", ElemInfo: &schema.ParameterInfo{Type: schema.Object}},
+			"rows":                         {Type: schema.Array, Desc: "aliquot_transfer: [{source_id, stock_vol_ul, dead_vol_ul, aliquot_vol_ul, dest_ids}]", ElemInfo: &schema.ParameterInfo{Type: schema.Object}},
 		}),
 	}
 }
@@ -354,7 +366,8 @@ func buildUnifiedComputeTool(h *ScientificHarness) LoopTool {
 				}
 				return &PendingWrite{ToolName: "compute", CallID: callID, ArgsJSON: argsJSON, BlockedOutput: out}, nil
 
-			case "prepare_solution", "serial_dilution", "calculate_seeding", "fit_standard_curve":
+			case "prepare_solution", "serial_dilution", "calculate_seeding", "fit_standard_curve",
+				"centrifuge", "group_mastermix", "reagent_budget", "aliquot_transfer":
 				var probe struct {
 					Commit bool `json:"commit"`
 				}
